@@ -55,6 +55,7 @@ impl Accessor {
     }
 
     /// The getter, which a NativeAccessor makes now if it was not made yet.
+    #[inline]
     pub fn getter(&self, vm: &Vm) -> Option<Gc<FunctionObject>> {
         if self.flags.get() & accessor_flag::LAZY_GETTER != 0 {
             self.make_lazy_part(vm, AccessorPart::Getter);
@@ -69,6 +70,7 @@ impl Accessor {
     }
 
     /// The setter, which a NativeAccessor makes now if it was not made yet.
+    #[inline]
     pub fn setter(&self, vm: &Vm) -> Option<Gc<FunctionObject>> {
         if self.flags.get() & accessor_flag::LAZY_SETTER != 0 {
             self.make_lazy_part(vm, AccessorPart::Setter);
@@ -97,6 +99,12 @@ impl Accessor {
     /// accessor has no functions, and Object::own_accessor() replaces it in a property before anything makes them.
     pub fn is_shared(&self) -> bool {
         self.flags.get() & accessor_flag::SHARED != 0
+    }
+
+    /// Whether the accessor is a shared one or one of whose functions was not made yet, so that reading its functions
+    /// for a descriptor makes something.
+    pub fn has_unmade_functions(&self) -> bool {
+        self.flags.get() & (accessor_flag::SHARED | accessor_flag::LAZY_GETTER | accessor_flag::LAZY_SETTER) != 0
     }
 
     /// Whether the accessor stands in a property for a native method that no lookup has made yet.

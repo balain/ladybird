@@ -10,6 +10,7 @@
 //! place, for as long as it borrows a field, and swaps the strings of the fields it writes, see their replace().
 
 use ak::Utf16StringUnits;
+use ak::character_types::is_ascii_space;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 
@@ -23,7 +24,7 @@ pub struct FlyStringField(UnsafeCell<usize>);
 impl FlyStringField {
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
-    pub(super) fn from_owned(value: ak::Utf16FlyString) -> Self {
+    pub(crate) fn from_owned(value: ak::Utf16FlyString) -> Self {
         Self(UnsafeCell::new(value.into_raw()))
     }
 
@@ -61,7 +62,7 @@ impl FlyStringField {
     ///
     /// The field must hold a live AK::Utf16FlyString, which nothing reads after this.
     #[inline(always)]
-    pub(super) unsafe fn take(&self) -> ak::Utf16FlyString {
+    pub(crate) unsafe fn take(&self) -> ak::Utf16FlyString {
         // SAFETY: Guaranteed by the caller.
         unsafe { ak::Utf16FlyString::from_raw_owned(*self.0.get()) }
     }
@@ -294,6 +295,12 @@ impl<'a> BorrowedString<'a> {
         Self(raw, PhantomData)
     }
 
+    /// The interned string `string`, a constant: a short string, or a static string.
+    pub const fn constant(string: &str) -> BorrowedString<'static> {
+        let raw = ak::utf16_constant_fly_string_raw(string).expect("the string is a constant fly string");
+        BorrowedString(raw, PhantomData)
+    }
+
     /// The string `string` lends for as long as it is borrowed.
     #[inline(always)]
     pub fn of(string: &'a impl RawString) -> Self {
@@ -301,7 +308,7 @@ impl<'a> BorrowedString<'a> {
     }
 
     #[inline(always)]
-    pub fn raw(self) -> usize {
+    pub const fn raw(self) -> usize {
         self.0
     }
 
@@ -353,6 +360,23 @@ pub unsafe fn raw_strings_equal(a: usize, b: usize) -> bool {
     }
     // SAFETY: Both words name live strings, see the safety section.
     unsafe { units_equal(ak::utf16_string_units(&a), ak::utf16_string_units(&b)) }
+}
+
+/// The code units of the view C++ passes for `latin1`, `utf16` and `length`: `length` Latin-1 code units at `latin1`
+/// where it is not null, and UTF-16 code units at `utf16` otherwise.
+///
+/// # Safety
+///
+/// The code units must be live for the lifetime the caller picks.
+#[inline(always)]
+pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        match latin1.is_null() {
+            false => Utf16StringUnits::Latin1(ak::slice_from_raw_parts(latin1, length)),
+            true => Utf16StringUnits::Utf16(ak::slice_from_raw_parts(utf16, length)),
+        }
+    }
 }
 
 /// Whether two strings have the same code units, however AK stores them.
@@ -433,6 +457,21 @@ pub fn units_contain_ascii(string: Utf16StringUnits<'_>, ascii: u8) -> bool {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.contains(&ascii),
         Utf16StringUnits::Utf16(units) => units.contains(&u16::from(ascii)),
     }
+}
+
+/// Whether every code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_are_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    match string {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            units.iter().all(|&unit| is_ascii_space(unit))
+        }
+        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| is_ascii_space(unit)),
+    }
+}
+
+/// Whether the last code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_end_in_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    !string.is_empty() && is_ascii_space(string.code_unit_at(string.len() - 1))
 }
 
 /// The raw word of the string kept in place whose raw word is `raw`, in ASCII lowercase.

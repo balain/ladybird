@@ -13,7 +13,7 @@ use libweb_rust::dom::bindings::OnMainThread;
 
 use libweb_rust::dom::bindings::{TreeLink, tree_link};
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::observer_geometry::{BoxSize, ObservedBox, calculate_box_size};
+use libweb_rust::dom::observer_geometry::{BoxSize, ObservedBox, calculate_box_size, is_in_skipped_contents};
 
 use super::resize_observer::ResizeObserverBoxOptions;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
@@ -42,12 +42,11 @@ pub(crate) fn element_node_cell(target: &CppCell) -> &NodeCell {
 pub(crate) fn calculate_depth_for_node(node: &CppCell, cx: impl OnMainThread) -> usize {
     // 1. Let p be the parent-traversal path from node to a root Element of this element’s flattened DOM tree.
     // 2. Return number of nodes in p.
-    let mut depth = 0;
-    let mut current = Some(element_node_cell(node));
-    while let Some(node) = current {
+    let mut depth = 1;
+    let mut parent = tree_link(cx, element_node_cell(node), TreeLink::Parent);
+    while let Some(node) = parent {
         depth += 1;
-        // SAFETY: The walk calls into no C++, so the ancestors of the node stay alive while it runs.
-        current = unsafe { tree_link(cx, node, TreeLink::Parent) };
+        parent = tree_link(cx, node.cell(), TreeLink::Parent);
     }
     depth
 }
@@ -110,6 +109,14 @@ impl ResizeObservation {
         let Some(target) = self.target.get() else {
             return false;
         };
+
+        // https://drafts.csswg.org/css-contain-2/#cv-notes
+        // "From the perspective of a ResizeObserver, the skipped contents of an element never change their size. If
+        //  these elements become non-skipped later, the resize observation will be delivered if the new size differs
+        //  from the last size used to notify the resize observer."
+        if is_in_skipped_contents(cx, element_node_cell(&target)) {
+            return false;
+        }
 
         // 1. Set currentSize by calculate box size given target and observedBox.
         let current_size = compute_box_size(&target, self.observed_box, cx);

@@ -18,7 +18,9 @@ use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::{FfiFlexOverlayInput, FfiGridOverlayInput};
 use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
-use crate::painting::record::inputs::{InspectorHighlight, OverlayLabelFonts};
+use crate::painting::record::inputs::InspectorHighlight;
+use crate::platform::font_plugin::FontPlugin;
+use libgfx_rust::font::FontHandle;
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntPoint, IntRect, LineStyle};
 
 pub(crate) fn record_inspector_overlays<O: Observer>(recorder: &mut PaintRecorder<'_, O>) {
@@ -34,15 +36,31 @@ pub(crate) fn record_inspector_overlays<O: Observer>(recorder: &mut PaintRecorde
             paint_flex_overlay(recorder, paintable, input);
         });
     }
-    if let Some(grid) = &inputs.grid_overlays {
-        for input in &grid.inputs {
+    if !inputs.grid_overlays.is_empty() {
+        let fonts = OverlayLabelFonts::of_size(10.0, inputs.device_pixels_per_css_pixel);
+        for input in &inputs.grid_overlays {
             with_highlight_context(recorder, input.paintable, |recorder, paintable| {
-                paint_grid_overlay(recorder, paintable, input, &grid.fonts);
+                paint_grid_overlay(recorder, paintable, input, &fonts);
             });
         }
     }
     if let Some(rect) = inputs.caret_debug_rect {
         paint_caret_debug_marker(recorder, rect);
+    }
+}
+
+/// The default font of the platform at the CSS size of a label, and at that size in device pixels.
+struct OverlayLabelFonts {
+    css_font: FontHandle,
+    device_font: FontHandle,
+}
+
+impl OverlayLabelFonts {
+    fn of_size(css_size: f32, device_pixels_per_css_pixel: f64) -> Self {
+        Self {
+            css_font: FontPlugin::the().default_font(css_size),
+            device_font: FontPlugin::the().default_font(css_size * device_pixels_per_css_pixel as f32),
+        }
     }
 }
 
@@ -94,7 +112,8 @@ fn paint_box_model_highlight<O: Observer>(
     paint_inspector_rect(recorder, content_rect, Color::from_rgb(255, 0, 255));
 
     let text: Vec<u16> = highlight.label.encode_utf16().collect();
-    let label = shape_overlay_label(recorder, &text, &highlight.fonts);
+    let fonts = OverlayLabelFonts::of_size(12.0, recorder.inputs.device_pixels_per_css_pixel);
+    let label = shape_overlay_label(recorder, &text, &fonts);
     let mut size_text_rect = border_rect;
     size_text_rect.y = border_rect.y + border_rect.height;
     size_text_rect.width = CssPixels::nearest_value_for_f32(label.css_width) + CssPixels::from_integer(4);
@@ -269,7 +288,7 @@ fn paint_grid_overlay<O: Observer>(
     };
     let viewport_rect = recorder.inputs.css_viewport_rect;
     let color = input.color;
-    let label_height = CssPixels::nearest_value_for_f32(input.label_css_pixel_size) + CssPixels::from_integer(4);
+    let label_height = CssPixels::nearest_value_for_f32(fonts.css_font.facts().pixel_size) + CssPixels::from_integer(4);
     let two = CssPixels::from_integer(2);
 
     let converter = recorder.converter;
@@ -490,8 +509,8 @@ fn shape_overlay_label<O: Observer>(
         libgfx_rust::text_layout::ShapingLanguage::default(),
     );
     let blob_bounds = libgfx_rust::text_layout::glyph_run_bounding_box(device_font, shaped.glyphs(), 1.0);
-    let device_ascent = device_font.facts().ascent;
-    let device_descent = device_font.facts().descent;
+    let device_ascent = device_font.facts().metrics.ascent;
+    let device_descent = device_font.facts().metrics.descent;
     let font_id = recorder.register_font(device_font);
     OverlayLabel {
         font_id,
@@ -531,6 +550,7 @@ fn draw_label<O: Observer>(recorder: &mut PaintRecorder<'_, O>, label: &OverlayL
         GlyphRunForRecording {
             font_smoothing: crate::css::css_enums::font_smoothing::AUTO,
             font_id: FontResourceId(label.font_id),
+            horizontal_scale: 1.0,
             glyphs: label.glyphs.placed().map(DisplayListGlyph::from),
         },
         color,

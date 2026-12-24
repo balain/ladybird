@@ -24,6 +24,8 @@ mod planned_style_fact {
     /// The box has size containment or is a size container, which a box's replaced content facts follow.
     pub(crate) const HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER: u32 = 1 << 9;
     pub(crate) const POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK: u32 = 1 << 10;
+    /// The style has `auto` in contain-intrinsic-size, so the box is to remember its size.
+    pub(crate) const HAS_AUTO_CONTAIN_INTRINSIC_SIZE: u32 = 1 << 11;
     /// Where the SVG paint resource kinds the row enrolls start, in the bits above the others.
     pub(crate) const SVG_PAINT_RESOURCE_KINDS_SHIFT: u32 = 16;
 }
@@ -46,6 +48,9 @@ pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
     }
     if style.content_visibility() == crate::css::css_enums::content_visibility::AUTO {
         facts |= HAS_AUTO_CONTENT_VISIBILITY;
+    }
+    if style.contain_intrinsic_width_has_auto() || style.contain_intrinsic_height_has_auto() {
+        facts |= HAS_AUTO_CONTAIN_INTRINSIC_SIZE;
     }
     if style.misc_interaction().scroll_snap_strictness != crate::css::css_enums::scroll_snap_strictness::NONE {
         facts |= HAS_SCROLL_SNAP_AREA;
@@ -187,14 +192,16 @@ fn planned_row_needs_containing_block_flags(row: &NodeData, style_facts: u32) ->
 /// whose facts are `style_facts` (see [`planned_style_facts_for_kind`]), tells the rest of the document with
 /// [`LayoutNodeArena::note_planned_element_row_style`], or derive what attaching it derives with
 /// [`LayoutNodeArena::note_planned_child_attached_with_derived_facts`]: a row whose containing block flags depend
-/// on the attached box, is absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines, is a
-/// scroll container or is the document element's. Any other row of a planned parent takes nothing from either.
+/// on the attached box, is absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines,
+/// remembers its size, is a scroll container or is the document element's. Any other row of a planned parent takes
+/// nothing from either.
 pub(crate) fn planned_element_row_notes_its_style(row: &NodeData, style_facts: u32) -> bool {
     use planned_style_fact::*;
     style_facts
         & (IS_ABSOLUTELY_POSITIONED
             | HAS_TEXT_BOX_TRIM
             | MAKES_SCROLL_CONTAINER
+            | HAS_AUTO_CONTAIN_INTRINSIC_SIZE
             | (u32::from(u8::MAX) << SVG_PAINT_RESOURCE_KINDS_SHIFT))
         != 0
         || row.flags.get() & NodeFlag::IsDocumentElement as u32 != 0
@@ -236,6 +243,10 @@ impl LayoutNodeArena {
         if style_facts & HAS_TEXT_BOX_TRIM != 0 {
             self.pending_text_box_trim.insert(slot);
         }
+        if style_facts & HAS_AUTO_CONTAIN_INTRINSIC_SIZE != 0 {
+            self.rows_remembering_their_size.insert(slot);
+            self.rows_enrolled_since_sizes_were_recorded.insert(slot);
+        }
         if self.data(slot).flags.get() & NodeFlag::IsDocumentElement as u32 != 0 {
             let viewport = self.bound_viewport_row();
             if !viewport.is_invalid() {
@@ -266,6 +277,7 @@ impl LayoutNodeArena {
                 position += 1;
             }
         }
+        self.forget_last_remembered_size_axes_of_planned_rows(rows);
     }
 
     /// Binds the rows of `rows` as [`Self::bind_planned_rows`] does, as long as no row carries their nodes and they
@@ -378,19 +390,21 @@ impl LayoutNodeArena {
             self.pre_order_labels.reserve_log(rows);
         }
         for group in reused {
-            for (offset, &slot) in group.slots.iter().enumerate() {
-                debug_assert_eq!(group.rows.len(), group.slots.len());
+            assert_eq!(group.rows.len(), group.slots.len());
+            for (&slot, row) in group.slots.iter().zip(group.rows) {
                 let index = slot.slot_index();
                 let metadata = self.metadata_mut(index);
                 assert!(!metadata.occupied(), "a tree build filled a slot that is live");
                 metadata.generation = slot.generation();
                 metadata.set_occupied(true);
-                *self.data_mut(index) = group.rows[offset].clone();
-                // NB: A chunk the arena had is not marked for publication as a new one is.
-                self.write_shape(slot).mark_identity();
-                self.adopt_row_columns(slot, &group.columns[offset]);
+                if row.data.slot_generation.get() != slot.generation() {
+                    stale_slot_access(slot, row.data.slot_generation.get(), "wrote")
+                }
+                // data_mut marks the row and its chunk for publication and advances the identity version.
+                *self.data_mut(index) = row.data;
+                self.adopt_row_columns(slot, &row.columns);
                 if let Some(labels) = labels {
-                    self.set_node_pre_order_label(slot, labels.label(group.columns[offset].pre_order_position));
+                    self.set_node_pre_order_label(slot, labels.label(row.columns.pre_order_position));
                 }
                 self.note_tree_build_allocation(slot);
             }
@@ -525,7 +539,7 @@ impl LayoutNodeArena {
         for (row, text) in texts {
             self.set_generated_text(*row, ak::Utf16String::from_utf16(text));
         }
-        self.enroll_built_text_rows_for_content_sync(rows.iter().copied());
+        self.enroll_built_text_rows_for_content_sync(rows);
     }
 
     /// Links `previous` and `next`, rows a planned build made, as siblings, `next` after `previous`.
@@ -660,13 +674,14 @@ impl LayoutNodeArena {
     /// Whether `row` is an anonymous box that the child list it is in made around entries of the list, and which a build
     /// of that list makes again: a wrapper around a run of inline boxes, a box a button or fieldset lays its contents
     /// out in, or a box table fixup made. The anonymous boxes that belong to one entry are not: a table's wrapper, the
-    /// inline box a text renders in below a `display: contents` element, the box of a writing suggestion, and every
-    /// box of a pseudo-element.
+    /// anonymous box a text renders in (see [`crate::layout::tree_plan::TextWrapperKind`]), the box of a writing
+    /// suggestion, and every box of a pseudo-element.
     pub(crate) fn is_list_closure_wrapper(&self, row: NodeSlotId) -> bool {
         let data = self.data(row);
         let kind = data.kind.get();
         if !crate::layout::node_facts::has_flag(data, NodeFlag::Anonymous)
             || data.generated_for.get() != 0
+            || self.text_wrapper_kind(row).is_some()
             || kind == NodeKind::InlineNode
             || crate::layout::node_facts::kind_is_text(kind)
         {
@@ -686,7 +701,7 @@ impl LayoutNodeArena {
     }
 
     /// The top row of the entry of a child list the box `row` is the box of: the wrapper table fixup made around it
-    /// for a table, the anonymous inline box a text renders in below a `display: contents` element, or the row.
+    /// for a table, the anonymous box a text renders in (see [`crate::layout::tree_plan::TextWrapperKind`]), or the row.
     pub(crate) fn list_entry_top_row(&self, row: NodeSlotId) -> NodeSlotId {
         let parent = self.data(row).parent.get();
         if parent.is_invalid() {
@@ -695,9 +710,9 @@ impl LayoutNodeArena {
         let parent_data = self.data(parent);
         let is_entry_wrapper = match parent_data.kind.get() {
             NodeKind::TableWrapper => parent_data.first_child.get() == row && !self.is_list_made_table(row),
-            NodeKind::InlineNode => {
+            NodeKind::InlineNode | NodeKind::BlockContainer => {
                 crate::layout::node_facts::has_flag(parent_data, NodeFlag::Anonymous)
-                    && self.is_display_contents_text_wrapper(parent)
+                    && self.text_wrapper_kind(parent).is_some()
             }
             _ => false,
         };
@@ -717,11 +732,6 @@ impl LayoutNodeArena {
             ancestor = self.data(ancestor).parent.get();
         }
         true
-    }
-
-    /// Whether `row` is the anonymous inline box a text renders in below a `display: contents` element.
-    pub(crate) fn is_display_contents_text_wrapper(&self, row: NodeSlotId) -> bool {
-        self.display_contents_text_wrappers.contains_key(&row)
     }
 
     /// Links `row` as a child list planned again places it, writing only the links that change.

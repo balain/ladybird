@@ -76,6 +76,10 @@ struct InstalledExtension {
     bool is_loaded { false };
     Optional<String> load_error;
     bool can_review { false };
+    // Whether the extension may not run, as it is unsigned.
+    bool is_blocked { false };
+    // Whether an extension that is loaded from a folder runs with the ID, which keeps this one from loading.
+    bool is_folder_copy_loaded { false };
     u64 install_time { 0 };
     bool is_update_pending { false };
     // Marked removed, as while it was loaded.
@@ -131,6 +135,25 @@ public:
     // --forget-extension.
     ErrorOr<void, String> forget(StringView id);
 
+    void reserve_browser_shortcuts(Vector<String> const&);
+    struct Shortcuts {
+        Vector<String> normal;
+        Vector<String> private_windows;
+    };
+    Shortcuts shortcuts() const;
+
+    struct CommandTarget {
+        String extension_id;
+        String name;
+    };
+    Optional<CommandTarget> command_target(StringView shortcut) const;
+
+    struct CommandResponse {
+        String result;
+        String change;
+    };
+    ErrorOr<CommandResponse, String> command_request(StringView id, StringView function, StringView arguments);
+
     // Whether the toolbar button of the extension with the ID shows in the toolbar, rather than only in the extensions
     // menu. Each one does until the user takes it off.
     bool is_pinned_to_toolbar(StringView id) const;
@@ -169,6 +192,9 @@ public:
     // The warnings about the list of installed extensions, given once. See installed.rs.
     Vector<String> take_installed_warnings();
     void set_allow_unsigned(bool);
+    // Disables the unsigned installed extensions if they are blocked now. Gives the IDs of those that run, which the
+    // caller unloads.
+    Vector<String> disable_blocked_unsigned();
     // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
     // those that the user removed, and the packages of installs that were never answered.
     Vector<String> prepare_installed_for_start(ProfileOwnership, Vector<String>& warnings);
@@ -181,6 +207,8 @@ public:
     };
     ErrorOr<InstallAnswer, ExtensionError> answer_install(u64 request_id, bool accepted);
     Vector<InstalledExtension> installed() const;
+    // Describes the extensions that are loaded from folders, for about:extensions.
+    Vector<JsonObject> folder_extensions() const;
     // What the user is asked before the extension gets the permissions, as JSON that permissions.request() made, or
     // nothing if it gets them without asking. Returns false if the JSON is not that. See permissions.rs.
     bool permission_prompt(Extension const&, StringView permissions_json, Optional<ExtensionPermissionPrompt>&) const;
@@ -190,10 +218,12 @@ public:
     ErrorOr<String> change_granted_permissions(Extension&, StringView permissions_json, bool is_grant);
     // What the installed extension with the ID may do, in plain words, as its package tells.
     ErrorOr<Vector<ExtensionPermissionGroup>, String> installed_permissions(StringView id) const;
-    ErrorOr<InstalledExtensionChange, String> set_installed_enabled(StringView id, bool enabled);
+    ErrorOr<InstalledExtensionChange, ExtensionError> set_installed_enabled(StringView id, bool enabled);
     ErrorOr<InstalledExtensionChange, String> remove_installed(StringView id);
     // Lets the extension run in private windows or not. A loaded one is to be loaded again, which ReloadNow says.
     ErrorOr<InstalledExtensionChange, String> set_private_browsing_allowed(StringView id, bool allowed);
+    // The same for the installed extension, even while one that is loaded from a folder runs with its ID.
+    ErrorOr<InstalledExtensionChange, String> set_installed_private_browsing_allowed(StringView id, bool allowed);
 
     // Runs management.getAll() or management.get() for the extension. See management.rs.
     struct ManagementAnswer {

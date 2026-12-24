@@ -57,8 +57,7 @@ struct TabMove {
 };
 
 // What the Hub asks the UI to do with its tabs and windows for extensions. The UI does it, reports each window that
-// changed, and then answers once with window_request_done(), with an error if it could not, and with the key of the new
-// window for OpenWindow.
+// changed, then answers with an error if it could not, or with the key of the new window for OpenWindow.
 struct WindowRequest {
     enum class Kind : u8 {
         MoveTabs,
@@ -71,7 +70,6 @@ struct WindowRequest {
         RemoveWindow,
     };
     Kind kind { Kind::MoveTabs };
-    u64 id { 0 };
     Vector<TabMove> moves;
     // The tab that ActivateTab shows, that SetTabPinned pins, and that OpenWindow moves.
     Optional<u64> view_id;
@@ -116,22 +114,22 @@ bool is_tab_of(Extension const&, ViewImplementation const&);
 Vector<u64> tab_ids(IsPrivate);
 // The tabs that the extension sees.
 WEBVIEW_API Vector<u64> tab_ids_of(Extension const&);
-bool when_placed(WebContentPage&, ReadonlySpan<u64> tab_ids, Function<void()> callback);
+bool when_placed(WebContentPage&, ReadonlySpan<u64> tab_ids, Function<void()>&& callback);
 
 // The window of the view that extensions see: the window of a tab or of the tab of an extension's popup, or for a
 // background page, the window that had the focus last, which it acts from.
 Optional<ViewImplementation&> active_tab_of(u64 window_id);
 WEBVIEW_API Optional<u64> window_id_of(ViewImplementation const&);
 WEBVIEW_API Optional<u64> window_key_of(u64 window_id);
+// The window that has the focus, if one has.
+Optional<u64> focused_window();
 
 // The UI reported one of its windows. Returns whether the Hub took the report.
 WEBVIEW_API bool window_did_report(WindowReport const&);
 
-// Sends the requests of extensions to the UI, which connected, or with no function, disconnected, which rejects the
-// requests that it did not answer.
-WEBVIEW_API void set_ui_window_request_handler(Function<void(WindowRequest const&)>);
-// The UI did the request with the ID, or failed to with the error.
-WEBVIEW_API void window_request_done(u64 request_id, Optional<String> error, Optional<u64> window_key);
+using WindowRequestCallback = Function<void(Optional<String> error, Optional<u64> window_key)>;
+using WindowRequestHandler = Function<void(WindowRequest const&, WindowRequestCallback)>;
+WEBVIEW_API void set_ui_window_request_handler(WindowRequestHandler);
 
 // Plays the part of the UI for the tests of the page in the view, which does the requests for the windows that it
 // reported. With "window-report", it reports a window as the UI would, from the JSON of
@@ -151,10 +149,10 @@ Optional<String> tab_json(Extension const&, ViewImplementation const& tab);
 void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)>);
 
 // Opens the options page of the extension in a new tab, from the view that asked for it, or shows the tab that has it
-// already. Calls `on_open` once the UI was asked to show the tab.
+// already.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/openOptionsPage
 // FIXME: Show an options page that does not ask to open in a tab as part of about:extensions, rather than in a tab.
-ErrorOr<void, String> open_options_page(Extension const&, Optional<ViewImplementation&> opener, Function<void()> on_open = {});
+ErrorOr<void, String> open_options_page(Extension const&, Optional<ViewImplementation&> opener);
 
 // The JSON of the tab that the page is part of, as the extension sees it, if the page is part of a tab.
 Optional<String> tab_json_of_page(Extension const&, WebContentPage const&);
@@ -170,7 +168,7 @@ void extension_did_load(Extension&);
 
 // Runs the function of the tabs API that the document of the extension in the navigable called, with its arguments as
 // a JSON array, and answers the page.
-void handle_request(WebContentPage&, Extension const&, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
+void handle_request(WebContentPage&, Extension const&, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, ExtensionAPIReply reply, StringView function_name, StringView arguments_json);
 
 // What views tell of themselves, for the events of tabs.
 void view_did_open(ViewImplementation&);

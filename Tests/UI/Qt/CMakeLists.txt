@@ -32,20 +32,22 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
     LIBS LibThreading ladybird_impl
 )
 
-ladybird_test("TestKeyEventModifiers.cpp" UI/Qt LIBS ladybird_impl)
-
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
     TestBookmarkStore.cpp
     TestChromeIcons.cpp
     TestClipboardItem.cpp
+    TestDisplaySourcePicker.cpp
     TestDownloadPresentation.cpp
     TestHiddenPageSizing.cpp
+    TestInputMethodModules.cpp
     TestJavaScriptDialog.cpp
+    TestKeyEventModifiers.cpp
     TestLadybirdMenu.cpp
     TestLocationEdit.cpp
     TestNativeTextEditingLineEdit.cpp
     TestNativeWindowContainerFocus.cpp
+    TestPageCover.cpp
     TestPasskeyPopover.cpp
     TestPermissionPromptPopover.cpp
     TestPopoverFading.cpp
@@ -60,10 +62,13 @@ set(TEST_SOURCES
     TestStringUtils.cpp
     TestSync.cpp
     TestTabBar.cpp
+    TestVulkanWindowGeometry.cpp
+    TestWaylandSurfaceGeometry.cpp
     TestWebCompatReportReview.cpp
     TestWebContentViewInputMethod.cpp
     TestWheelInput.cpp
     TestWindowCloseCoordinator.cpp
+    TestWindowControlButton.cpp
 )
 
 # Crash reports are only saved on macOS and Linux.
@@ -79,18 +84,35 @@ if (LINUX AND NOT ANDROID)
         TestSystemAppearance.cpp
     )
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
-    target_link_libraries(TestUIQt PRIVATE PkgConfig::GIO)
+    pkg_check_modules(WAYLAND_TEST IMPORTED_TARGET wayland-client wayland-scanner wayland-server)
+    if (WAYLAND_TEST_FOUND)
+        list(APPEND TEST_SOURCES
+            TestWaylandOutputScale.cpp
+        )
+        target_link_libraries(TestUIQt PRIVATE LibThreading PkgConfig::WAYLAND_TEST)
+    endif()
 endif()
 
 target_sources(TestUIQt PRIVATE ${TEST_SOURCES})
-set_property(SOURCE TestProcessManagerWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
+set_property(SOURCE TestChromeIcons.cpp TestProcessManagerWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
 
 # QtTestMain runs on the offscreen platform plugin. Static Qt needs it imported explicitly, and Windows needs it
 # copied alongside the default platform plugin deployed by the ladybird target.
 ladybird_import_qt_plugin(TestUIQt QOffscreenIntegrationPlugin)
 if (TARGET Qt6::QOffscreenIntegrationPlugin)
     add_test(NAME TestUIQt COMMAND TestUIQt WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+    if (LINUX AND NOT ANDROID)
+        find_program(DBUS_DAEMON dbus-daemon)
+        if (DBUS_DAEMON)
+            ladybird_test("TestSettingsPortal.cpp" UI/Qt LIBS ladybird_impl Qt::DBus)
+            ladybird_import_qt_plugin(TestSettingsPortal QOffscreenIntegrationPlugin)
+            ladybird_test("TestExternalURLHandler.cpp" UI/Qt
+                CUSTOM_MAIN "$<TARGET_OBJECTS:QtEventLoopTestMain>"
+                LIBS LibThreading LibURL LibWebView ladybird_impl Qt::DBus
+            )
+        endif()
+    endif()
 
     if (WIN32)
         add_custom_command(TARGET TestUIQt POST_BUILD
@@ -104,12 +126,25 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
 
     # FIXME: On Windows, UBSan stops browser startup when Qt stores a captureless action callback.
     if (APPLE OR LINUX)
-        ladybird_test("TestBrowserUI.cpp" UI/Qt CUSTOM_MAIN LibMain LIBS ladybird_impl)
-        ladybird_import_qt_plugin(TestBrowserUI QOffscreenIntegrationPlugin)
-        add_dependencies(TestBrowserUI ladybird_build_resource_files ${ladybird_helper_processes})
+        foreach(target IN ITEMS TestBrowserUI TestBrowserPermissions)
+            ladybird_test("${target}.cpp" UI/Qt CUSTOM_MAIN LibMain LIBS ladybird_impl)
+            ladybird_import_qt_plugin(${target} QOffscreenIntegrationPlugin)
+            add_dependencies(${target} ladybird_build_resource_files ${ladybird_helper_processes})
+            if (APPLE)
+                target_compile_definitions(${target} PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+            endif()
+        endforeach()
+
         if (APPLE)
-            target_compile_definitions(TestBrowserUI PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+            target_sources(TestBrowserUI PRIVATE TestVerticalTextCursorMac.mm)
+            if (ENABLE_ADDRESS_SANITIZER)
+                # When AppKit loads the cursor image, ASan's strict string checks read past CoreGraphics' strndup length.
+                set_tests_properties(TestBrowserUI PROPERTIES ENVIRONMENT_MODIFICATION "ASAN_OPTIONS=string_append::strict_string_checks=0")
+            endif()
         endif()
+
+        add_test(NAME TestBrowserWithoutLocationSource COMMAND TestBrowserPermissions initial_geolocation_permission)
+        set_tests_properties(TestBrowserWithoutLocationSource PROPERTIES ENVIRONMENT "LADYBIRD_TEST_NO_LOCATION_SOURCE=1")
 
         target_sources(TestUIQt PRIVATE TestNewPrivateWindow.cpp)
         set_property(SOURCE TestNewPrivateWindow.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_EXECUTABLE="$<TARGET_FILE:ladybird>")
@@ -144,9 +179,11 @@ if (APPLE AND LADYBIRD_ENABLE_SPARKLE)
     find_package(unofficial-sparkle CONFIG REQUIRED)
     get_target_property(sparkle_framework unofficial::sparkle::Sparkle IMPORTED_LOCATION)
     get_filename_component(sparkle_frameworks_directory "${sparkle_framework}" DIRECTORY)
-    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce TestAppKitView TestKeyEventModifiers
+    set_property(TARGET TestUIQt TestEventLoopImplementation TestFullscreenDebounce TestAppKitView
         APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
-    if (TARGET TestBrowserUI)
-        set_property(TARGET TestBrowserUI APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
-    endif()
+    foreach(target IN ITEMS TestBrowserUI TestBrowserPermissions)
+        if (TARGET ${target})
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "${sparkle_frameworks_directory}")
+        endif()
+    endforeach()
 endif()

@@ -9,6 +9,7 @@
 
 //! Creating an element, https://dom.spec.whatwg.org/#concept-create-element.
 
+use crate::dom::entry_node::EntryNode;
 use core::ptr::NonNull;
 
 use super::attributes::release_qualified_name;
@@ -18,6 +19,7 @@ use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_interface::html_element_interface;
 use super::element_interface::mathml_element_interface;
 use super::element_interface::svg_element_interface;
+use super::element_objects::ElementConstructor;
 use super::element_objects::create_element_of_class;
 use super::hooks::custom_element_hooks;
 use super::node::NodeCell;
@@ -39,8 +41,6 @@ use crate::html::custom_element_registry::set_custom_element_registry;
 use crate::html::custom_element_registry::set_is_value;
 use crate::namespace;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The custom element registry to create an element with.
 #[derive(Clone, Copy)]
@@ -132,7 +132,7 @@ pub(crate) fn with_qualified_name<R>(
 fn create_an_element_internal(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    interface: NodeClassId,
+    interface: ElementConstructor<'_>,
     name: &QualifiedNameImpl,
     state: u8,
     is: Option<&ak::Utf16FlyString>,
@@ -163,13 +163,12 @@ fn create_an_element_internal(
     element
 }
 
-/// Creates an element in the HTML namespace as [`create_an_element`] does, where its name has no prefix and is not a
-/// valid custom element name, and there is no is value, so that no custom element definition applies to it. `interface`
-/// is the element interface for the name.
-pub(crate) fn create_an_uncustomized_html_element(
+/// Creates an element as [`create_an_element`] does when no custom element definition applies, its state is
+/// "uncustomized" and there is no is value. `interface` is the element interface for the name and namespace.
+pub(crate) fn create_an_uncustomized_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    interface: NodeClassId,
+    interface: ElementConstructor<'_>,
     name: &QualifiedNameImpl,
     registry: ElementRegistry,
 ) -> NodeRef {
@@ -230,7 +229,7 @@ pub(crate) fn create_an_element(
             let result = create_an_element_internal(
                 main_thread,
                 document,
-                interface,
+                interface.into(),
                 name,
                 CUSTOM_ELEMENT_STATE_UNDEFINED,
                 is,
@@ -282,7 +281,7 @@ pub(crate) fn create_an_element(
                 None => create_an_element_internal(
                     main_thread,
                     document,
-                    NodeClassId::HTMLUnknownElement,
+                    NodeClassId::HTMLUnknownElement.into(),
                     name,
                     CUSTOM_ELEMENT_STATE_FAILED,
                     None,
@@ -297,7 +296,7 @@ pub(crate) fn create_an_element(
         let result = create_an_element_internal(
             main_thread,
             document,
-            NodeClassId::HTMLElement,
+            NodeClassId::HTMLElement.into(),
             name,
             CUSTOM_ELEMENT_STATE_UNDEFINED,
             None,
@@ -335,7 +334,7 @@ pub(crate) fn create_an_element(
         };
 
     // 7. Return result.
-    create_an_element_internal(main_thread, document, interface, name, state, is, registry)
+    create_an_element_internal(main_thread, document, interface.into(), name, state, is, registry)
 }
 
 /// The names of the elements that Rust creates through [`create_html_element`]: those that the methods of tables, table
@@ -456,15 +455,14 @@ pub(crate) fn create_element_in_html_namespace(
 /// word of a live interned string, `registry` null or live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_an_element(
-    document: &NodeCell,
+    document: EntryNode<'_>,
     name: &QualifiedNameImpl,
     is: usize,
     synchronous_custom_elements: bool,
     registry_is_default: bool,
     registry: RawCustomElementRegistry,
 ) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    let (mut main_thread, document) = document.enter();
     // SAFETY: Guaranteed by the caller.
     let is = (is != 0).then(|| unsafe { ak::Utf16FlyString::from_raw_borrowed(is) });
     let registry = match registry_is_default {

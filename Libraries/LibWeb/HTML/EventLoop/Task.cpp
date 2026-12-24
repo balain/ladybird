@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2021-2024, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -8,8 +9,11 @@
 #include <AK/IDAllocator.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/Node.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 
@@ -134,6 +138,70 @@ TaskID ParallelQueue::enqueue(GC::Ref<GC::Function<void()>> algorithm)
     auto task = HTML::Task::create(m_task_source.source, nullptr, algorithm);
     event_loop.task_queue().add(task);
     return task->id();
+}
+
+}
+
+namespace Web::DOM::RustFFI {
+
+static_assert(to_underlying(TaskSource::DOMManipulation) == to_underlying(HTML::Task::Source::DOMManipulation));
+static_assert(to_underlying(TaskSource::UserInteraction) == to_underlying(HTML::Task::Source::UserInteraction));
+static_assert(to_underlying(TaskSource::Networking) == to_underlying(HTML::Task::Source::Networking));
+static_assert(to_underlying(TaskSource::Embed) == to_underlying(HTML::Task::Source::Embed));
+
+static_assert(to_underlying(TaskRetention::DroppedWithDocument) == to_underlying(HTML::Task::Retention::DroppedWithDocument));
+static_assert(to_underlying(TaskRetention::KeptUntilRunnable) == to_underlying(HTML::Task::Retention::KeptUntilRunnable));
+static_assert(to_underlying(TaskRetention::KeptUntilNodeDocumentIsFullyActive) == to_underlying(HTML::Task::Retention::KeptUntilNodeDocumentIsFullyActive));
+
+namespace {
+
+class OwnedNodeTaskSteps {
+    AK_MAKE_NONCOPYABLE(OwnedNodeTaskSteps);
+
+public:
+    GC_HOLDS_NO_CELL_EDGES;
+
+    explicit OwnedNodeTaskSteps(void* steps)
+        : m_steps(steps)
+    {
+    }
+
+    OwnedNodeTaskSteps(OwnedNodeTaskSteps&& other)
+        : m_steps(exchange(other.m_steps, nullptr))
+    {
+    }
+
+    ~OwnedNodeTaskSteps()
+    {
+        if (m_steps)
+            rust_html_drop_node_task_steps(m_steps);
+    }
+
+    void run(Node& node) { rust_html_run_node_task_steps(&node, exchange(m_steps, nullptr)); }
+
+private:
+    void* m_steps { nullptr };
+};
+
+}
+
+void web_html_queue_a_global_task(Node* node, TaskSource task_source, void* steps, void* discard_steps)
+{
+    auto create_steps = [&](void* steps) {
+        return GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
+            steps.run(node);
+        });
+    };
+    HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), HTML::relevant_settings_object(*node), create_steps(steps), HTML::Task::Priority::Normal, discard_steps ? create_steps(discard_steps).ptr() : nullptr);
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
+void web_html_queue_a_media_element_task(Node* element, TaskRetention retention, void* steps)
+{
+    HTML::queue_a_media_element_task(as<HTML::HTMLMediaElement>(*element), GC::create_function(GC::Heap::the(), GC::captures(OwnedNodeTaskSteps { steps }), [](OwnedNodeTaskSteps& steps, HTML::HTMLMediaElement& element) {
+        steps.run(element);
+    }),
+        static_cast<HTML::Task::Retention>(retention));
 }
 
 }

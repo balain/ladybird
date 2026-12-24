@@ -6,9 +6,11 @@
 
 use super::*;
 use crate::connection::scripted_peer::{
-    close_connection_unnoticed, send_from_server, take_posted, take_posted_message_ids,
+    close_connection_unnoticed, send_from_server, send_response_from_server, take_posted, take_posted_message_ids,
+    take_request_ids,
 };
 use crate::event_loop::testing::{pump, pump_until};
+use crate::remote_live_audio_source::RemoteLiveAudioSource;
 use libipc_rust::wire::Utf16String;
 use libmedia_rust::decoder_error::DecoderErrorCategory;
 use libmedia_rust::media_time::MediaTimeProgression;
@@ -158,16 +160,26 @@ fn a_skipped_seek_leaves_the_state_the_server_was_in() {
     })));
 
     playback_manager.seek(seconds(4), SeekMode::FastBefore);
-    let first_seek = take_posted::<media_server::messages::Seek>()[0].seek_request_id;
+    let first_seek = take_request_ids::<media_server::messages::Seek>()[0];
     playback_manager.seek(seconds(5), SeekMode::Accurate);
-    let second_seek = take_posted::<media_server::messages::Seek>()[0].seek_request_id;
+    let second_seek = take_request_ids::<media_server::messages::Seek>()[0];
 
     // Only the decision for the latest seek counts.
-    playback_manager.seek_decided(first_seek, SeekDecision::Skip);
+    let skipped = || media_server::messages::SeekResponse {
+        decision: SeekDecision::Skip,
+    };
+    send_response_from_server(first_seek, skipped());
+    // The duration change tells us that the client has handled the first reply.
+    send_from_server(media_client::messages::PlaybackSessionDurationChanged {
+        session_id: playback_manager.session_id(),
+        duration: seconds(60),
+    });
+    assert!(pump_until(|| playback_manager.duration() == seconds(60)));
     assert!(decisions.borrow().is_empty());
     assert_eq!(playback_manager.state(), PlaybackState::BeginningSeek);
 
-    playback_manager.seek_decided(second_seek, SeekDecision::Skip);
+    send_response_from_server(second_seek, skipped());
+    assert!(pump_until(|| !decisions.borrow().is_empty()));
     assert_eq!(*decisions.borrow(), [SeekDecision::Skip]);
     assert_eq!(playback_manager.state(), PlaybackState::Starting);
 }
@@ -350,6 +362,35 @@ fn a_refused_session_fails_what_waits_on_it() {
     drop(live_source);
     drop(playback_manager);
     assert!(take_posted_message_ids().is_empty());
+}
+
+#[test]
+fn ending_a_live_source_settles_its_addition_only_if_the_server_never_heard_of_it() {
+    let playback_manager = RemotePlaybackManager::create(PlaybackGroupId::new(1), PlaybackMode::Live);
+    let audio_source = RemoteLiveAudioSource::create(playback_manager.client().unwrap(), Box::new(|| {})).unwrap();
+    let never_played = RemoteLiveSource::create(&playback_manager);
+    let played = RemoteLiveSource::create(&playback_manager);
+    played.play_audio_source(&audio_source, 48000, 2, Utf16String::from("label"));
+    let video = RemoteLiveSource::create_for_video(&playback_manager, Utf16String::from("label"));
+    take_posted_message_ids();
+
+    never_played.end();
+    assert!(never_played.added().is_rejected());
+    assert!(take_posted_message_ids().is_empty());
+
+    for (source, r#type) in [(&played, TrackType::Audio), (&video, TrackType::Video)] {
+        source.end();
+        assert!(!source.added().is_rejected());
+        assert_eq!(
+            take_posted::<media_server::messages::EndLiveSource>()[0].source_id,
+            source.id()
+        );
+        playback_manager.live_source_added(source.id(), track(r#type, 0));
+        assert!(source.added().is_resolved());
+        source.end();
+        assert!(!source.added().is_rejected());
+        take_posted_message_ids();
+    }
 }
 
 #[test]

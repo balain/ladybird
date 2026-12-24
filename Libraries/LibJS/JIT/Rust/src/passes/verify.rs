@@ -45,7 +45,6 @@ use crate::bytecode::RESERVED_REGISTER_COUNT;
 use crate::code::Repr;
 use crate::debug_text::DebugText;
 use crate::ir::BlockId;
-use crate::ir::ElementsKind;
 use crate::ir::Graph;
 use crate::ir::Locations;
 use crate::ir::NodeId;
@@ -439,14 +438,7 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
             }
             // NB: Typed-array element accesses take the storage offset from
             //     its load or the check that it is valid, which they rely on.
-            if let Op::LoadElementAt {
-                kind: ElementsKind::TypedArray(_),
-            }
-            | Op::StoreElementAt {
-                kind: ElementsKind::TypedArray(_),
-            } = node.op
-                && graph.node(node.inputs[0]).op != Op::TypedArrayDataAddress
-            {
+            if node.op.accesses_view_storage() && graph.node(node.inputs[0]).op != Op::TypedArrayDataAddress {
                 write!(
                     errors,
                     "v{} ({}) takes no typed array data address",
@@ -457,14 +449,7 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
             // NB: A data address keeps no typed array alive, and the garbage
             //     collector knows no such address, so nothing but the
             //     accesses that take the typed array with it may use one.
-            let accesses_typed_array = matches!(
-                node.op,
-                Op::LoadElementAt {
-                    kind: ElementsKind::TypedArray(_),
-                } | Op::StoreElementAt {
-                    kind: ElementsKind::TypedArray(_),
-                }
-            );
+            let accesses_typed_array = node.op.accesses_view_storage();
             for (index, input) in node.inputs.iter().enumerate() {
                 if graph.node(*input).op == Op::TypedArrayDataAddress && !(accesses_typed_array && index == 0) {
                     write!(
@@ -476,34 +461,36 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
                     );
                 }
             }
-            if let Op::LoadElementAt {
-                kind: ElementsKind::TypedArray(_),
-            }
-            | Op::StoreElementAt {
-                kind: ElementsKind::TypedArray(_),
-            } = node.op
+            if node.op.accesses_view_storage()
                 && let Some(&array) = node.inputs.last()
             {
                 // NB: The typed array an address is of: the value it is the
                 //     cell address of, whatever refines it, or the constant
                 //     address itself.
                 let typed_array_at = |address: NodeId| match graph.node(address).op {
-                    Op::CellAddress => Some(graph.unrefined(graph.node(address).inputs[0])),
-                    Op::Constant(_) => Some(address),
+                    Op::CellAddress => {
+                        let object = graph.unrefined(graph.node(address).inputs[0]);
+                        let constant = graph.constant_value(object).map(|bits| graph.cell_address_of(bits));
+                        Some((object, constant))
+                    }
+                    Op::Constant(bits) => Some((address, Some(bits))),
                     _ => None,
                 };
-                let same_typed_array = |a: NodeId, b: NodeId| {
-                    a == b
-                        || graph
-                            .constant_value(a)
-                            .is_some_and(|bits| graph.constant_value(b) == Some(bits))
+                let same_typed_array = |(a, a_address): (NodeId, Option<u64>),
+                                        (b, b_address): (NodeId, Option<u64>)| {
+                    a == b || a_address.is_some() && a_address == b_address
                 };
                 // NB: The data address is of a storage offset, which is
                 //     loaded from the typed array (see the check below).
                 let data = graph.node(node.inputs[0]);
                 let accessed = (data.op == Op::TypedArrayDataAddress)
                     .then(|| graph.node(graph.unrefined(data.inputs[0])))
-                    .filter(|offset| offset.op == Op::LoadTypedArrayDataOffset)
+                    .filter(|offset| {
+                        matches!(
+                            offset.op,
+                            Op::LoadTypedArrayDataOffset | Op::LoadAtomicTypedArrayDataOffset
+                        )
+                    })
                     .and_then(|offset| typed_array_at(offset.inputs[0]));
                 match (typed_array_at(array), accessed) {
                     (None, _) => {
@@ -528,7 +515,11 @@ fn verify_nodes<'w>(graph: &Graph, places: &[Option<Place>], work: &'w Zone) -> 
             if node.op == Op::TypedArrayDataAddress
                 && !matches!(
                     graph.node(node.inputs[0]).op,
-                    Op::LoadTypedArrayDataOffset | Op::CheckTypedArrayStorage
+                    Op::LoadTypedArrayDataOffset
+                        | Op::LoadAtomicTypedArrayDataOffset
+                        | Op::CheckTypedArrayStorage
+                        // NB: The code depends on constant offsets (see `Dependency::TypedArrayStorage`).
+                        | Op::Constant(_)
                 )
             {
                 write!(errors, "v{} (TypedArrayDataAddress) takes no storage offset", node_id.0);

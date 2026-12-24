@@ -17,7 +17,7 @@ use crate::painting::{paintable_geometry, style_queries};
 use libgfx_rust::path::Path;
 use libgfx_rust::{FloatPoint, FloatSize, WindingRule};
 
-pub(super) mod basic_shape_kind {
+pub(crate) mod basic_shape_kind {
     pub const INSET: u8 = 0;
     pub const CIRCLE: u8 = 3;
     pub const ELLIPSE: u8 = 4;
@@ -187,6 +187,9 @@ fn ellipse_corner_shape(center: CssPixelPoint, reference_box: CssPixelRect, take
     if height == CssPixels::from_raw(0) {
         return CssPixelSize::new(CssPixels::from_raw(i32::MAX), CssPixels::from_raw(1));
     }
+    if width == CssPixels::from_raw(0) {
+        return CssPixelSize::new(CssPixels::from_raw(1), CssPixels::from_raw(i32::MAX));
+    }
 
     let aspect_ratio = crate::css::css_pixels::CssPixelFraction::ratio_of(width, height);
     let p_x = corner.x - center.x;
@@ -290,9 +293,13 @@ fn inset_to_path(
     if resolved_top + resolved_bottom > reference_box.height.to_float()
         || resolved_left + resolved_right > reference_box.width.to_float()
     {
-        let s_vertical = resolved_top + resolved_bottom;
-        let s_horizontal = resolved_left + resolved_right;
-        let f = (reference_box.height.to_float() / s_vertical).min(reference_box.width.to_float() / s_horizontal);
+        // NB: Only a pair that adds up to more than its dimension lowers the factor, which a pair with a negative inset
+        //     might otherwise turn negative.
+        let factor_of = |sum: f32, size: f32| if sum > size { size / sum } else { 1.0 };
+        let f = factor_of(resolved_top + resolved_bottom, reference_box.height.to_float()).min(factor_of(
+            resolved_left + resolved_right,
+            reference_box.width.to_float(),
+        ));
         resolved_top *= f;
         resolved_right *= f;
         resolved_bottom *= f;
@@ -334,7 +341,20 @@ fn inset_to_path(
     rounded_rect_path(top_edge, right_edge, bottom_edge, left_edge, radii)
 }
 
-fn rounded_rect_path(top_edge: f32, right_edge: f32, bottom_edge: f32, left_edge: f32, radii: BorderRadii) -> Path {
+pub(crate) fn rounded_rect_path(
+    top_edge: f32,
+    right_edge: f32,
+    bottom_edge: f32,
+    left_edge: f32,
+    mut radii: BorderRadii,
+) -> Path {
+    // https://drafts.csswg.org/css-backgrounds-3/#corner-shaping
+    // If either length is zero, the corner is square, not rounded.
+    for corner in radii.values.as_chunks_mut::<2>().0 {
+        if corner[0] <= CssPixels::default() || corner[1] <= CssPixels::default() {
+            corner.fill(CssPixels::default());
+        }
+    }
     if !radii.has_any_radius() {
         return path_from_resolved_rect(top_edge, right_edge, bottom_edge, left_edge);
     }
@@ -925,7 +945,7 @@ fn used_geometry_box(geometry_box: u16) -> u16 {
 // border-radius/margin is 1 or more, or margin is negative or zero, then the margin box corner radius is
 // max(border-radius + margin, 0). The margin box's corners are outset-adjusted given the element's border box,
 // border-radius, and the margin.
-fn margin_box_border_radii(
+pub(crate) fn margin_box_border_radii(
     border_box: CssPixelRect,
     radii: BorderRadii,
     [top, right, bottom, left]: [CssPixels; 4],
@@ -978,6 +998,24 @@ fn margin_box_border_radii(
     }
 }
 
+// https://github.com/w3c/csswg-drafts/issues/6383
+// AD-HOC: The CSSWG resolved that clip-path follows box-decoration-break like backgrounds. Engines don't implement
+// that rule, so use the first fragment for both slice and clone.
+fn first_inline_border_box(arena: &impl PaintRead, slot: NodeSlotId) -> Option<CssPixelRect> {
+    if !crate::painting::node_painting::is_fragmented_inline(arena, slot) {
+        return None;
+    }
+    let root = arena.inline_pieces_root(slot)?;
+    let side = arena.committed_side_data(root);
+    let piece = side
+        .inline_box_piece_indices(slot)
+        .iter()
+        .map(|&index| &side.inline_box_pieces()[index as usize])
+        .find(|piece| !piece.is_geometry_only_placeholder)?;
+    let origin = paintable_geometry::absolute_line_root_position(arena, root, piece.line_index as usize);
+    Some(CssPixelRect::from(piece.border_box_rect).translated_by(origin))
+}
+
 // https://drafts.fxtf.org/css-masking-1/#the-clip-path
 // If specified by itself, uses the edges of the specified box, including any corner shaping (e.g. defined by
 // border-radius), as clipping path.
@@ -987,6 +1025,7 @@ fn geometry_box_path(
     style: crate::css::computed_value_views::ComputedValuesView<'_>,
     geometry_box: u16,
     reference_box: CssPixelRect,
+    inline_border_box: Option<CssPixelRect>,
 ) -> Path {
     let border = [
         style.border_top_width(),
@@ -994,7 +1033,15 @@ fn geometry_box_path(
         style.border_bottom_width(),
         style.border_left_width(),
     ];
-    let radii = super::node_values::border_radii_data(style, layout_arena, slot);
+    let radii = match inline_border_box {
+        Some(rect) => super::node_values::piece_border_radii_data(
+            style,
+            rect.width,
+            rect.height,
+            crate::painting::record::paint::border::ALL_PIECE_EDGES,
+        ),
+        None => super::node_values::border_radii_data(style, layout_arena, slot),
+    };
     let radii = match geometry_box {
         keyword::PADDING_BOX => radii.shrunken(border[0], border[1], border[2], border[3]),
         keyword::CONTENT_BOX => {
@@ -1007,7 +1054,8 @@ fn geometry_box_path(
             )
         }
         keyword::MARGIN_BOX => {
-            let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
+            let border_box =
+                inline_border_box.unwrap_or_else(|| paintable_geometry::absolute_border_box_rect(layout_arena, slot));
             margin_box_border_radii(
                 border_box,
                 radii,
@@ -1035,13 +1083,7 @@ pub(crate) fn compute_basic_shape_clip_path_data(
     let clip_path = style_queries::handle_value(&style.mask().clip_path)?;
     if let StyleValueData::Url { .. } = clip_path {
         let (path, winding_rule) = crate::painting::svg_masking::css_box_clip_path_of_lone_shape(layout_arena, slot)?;
-        let border_box = crate::painting::border_shape::reference_box(
-            layout_arena,
-            slot,
-            style,
-            Some(keyword::BORDER_BOX),
-            keyword::BORDER_BOX,
-        );
+        let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
         let device_path = device_path_from_local_path(path, border_box, pixel_ratio);
         let device_bounding_rect =
             libgfx_rust::enclosing_int_rect(libgfx_rust::FloatRect::from_array(device_path.bounding_box()));
@@ -1063,14 +1105,15 @@ pub(crate) fn compute_basic_shape_clip_path_data(
     // If no reference box is specified, the border-box will be used as reference box.
     let specified_geometry_box = geometry_box.unwrap_or(keyword::BORDER_BOX);
     let geometry_box = used_geometry_box(specified_geometry_box);
+    let inline_border_box = first_inline_border_box(layout_arena, slot);
     let masking_area = svg_element_reference_box(layout_arena, slot, specified_geometry_box).unwrap_or_else(|| {
-        crate::painting::border_shape::reference_box(layout_arena, slot, style, Some(geometry_box), keyword::BORDER_BOX)
+        crate::painting::border_shape::reference_box(layout_arena, slot, style, geometry_box, inline_border_box)
     });
     let (device_path, resolved_fill_rule) = match shape {
         Some(shape) => basic_shape_device_path(shape, masking_area, pixel_ratio),
         None => (
             device_path_from_local_path(
-                geometry_box_path(layout_arena, slot, style, geometry_box, masking_area),
+                geometry_box_path(layout_arena, slot, style, geometry_box, masking_area, inline_border_box),
                 masking_area,
                 pixel_ratio,
             ),

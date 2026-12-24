@@ -8,6 +8,7 @@
 #include <AK/CharacterTypes.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/StringBuilder.h>
+#include <AK/UnicodeUtils.h>
 #include <AK/Utf8View.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
@@ -61,15 +62,20 @@ static constexpr u32 first_image_id = 1;
 static constexpr size_t direct_transmission_raw_chunk_size = 3072;
 static constexpr size_t direct_transmission_flush_size = 256 * KiB;
 
-static ByteString temporary_frame_path(u64 transmission_number)
-{
-    // The terminal only reads image files whose path names them as such, in a temporary directory.
-    return ByteString::formatted("/tmp/tty-graphics-protocol-ladybird-{}-{}.rgb", getpid(), transmission_number);
-}
-
 static void append_graphics_command(StringBuilder& builder, StringView keys, StringView payload)
 {
     builder.appendff("\x1b_G{};{}\x1b\\", keys, payload);
+}
+
+// Pages choose some of the text in the status line. A terminal acts on a control character rather than showing it, a
+// line or paragraph separator doesn't belong in a single row, and a bidirectional embedding, override, or isolate can
+// reorder what follows it, such as the URL after a title.
+static bool can_disrupt_status_line(u32 code_point)
+{
+    return is_ascii_control(code_point)
+        || (code_point >= 0x80 && code_point <= 0x9f)
+        || (code_point >= 0x2028 && code_point <= 0x202e)
+        || (code_point >= 0x2066 && code_point <= 0x2069);
 }
 
 ErrorOr<void> TerminalWebView::take_over_terminal()
@@ -80,16 +86,15 @@ ErrorOr<void> TerminalWebView::take_over_terminal()
     s_terminal_fd = TRY(Core::System::dup(STDOUT_FILENO));
     TRY(Core::System::fcntl(s_terminal_fd, F_SETFD, FD_CLOEXEC));
 
-    *s_log_path = ByteString::formatted("/tmp/ladybird-terminal-{}.log", getpid());
-    auto log_fd = TRY(Core::System::open(*s_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+    auto log = TRY(Core::File::create_temporary("/tmp"sv, ByteString::formatted("ladybird-terminal-{}-", getpid()), ".log"sv, Core::File::OpenMode::Write));
+    *s_log_path = log.path;
 
     auto message = ByteString::formatted("Ladybird logs to {}\r\n", *s_log_path);
     (void)Core::System::write(s_terminal_fd, message.bytes());
 
     // Helper processes inherit these, so what any of them prints goes to the log rather than over the page.
-    if (::dup2(log_fd, STDOUT_FILENO) < 0 || ::dup2(log_fd, STDERR_FILENO) < 0)
+    if (::dup2(log.file->fd(), STDOUT_FILENO) < 0 || ::dup2(log.file->fd(), STDERR_FILENO) < 0)
         return Error::from_syscall("dup2"sv, errno);
-    TRY(Core::System::close(log_fd));
     return {};
 }
 
@@ -101,18 +106,20 @@ TerminalWebView::PaneGeometry TerminalWebView::query_pane_geometry()
     return { .rows = size.ws_row, .columns = size.ws_col, .pixel_size = { size.ws_xpixel, size.ws_ypixel } };
 }
 
-ErrorOr<NonnullOwnPtr<TerminalWebView>> TerminalWebView::create(Core::AnonymousBuffer theme, double device_pixel_ratio)
+ErrorOr<NonnullOwnPtr<TerminalWebView>> TerminalWebView::create(Core::AnonymousBuffer theme, double device_pixel_ratio, ShowTerminalStatusLine show_terminal_status_line)
 {
     if (s_terminal_fd < 0)
         return Error::from_string_literal("The terminal must be taken over before a terminal view is created");
 
     auto geometry = query_pane_geometry();
-    auto page_pixel_size = geometry.page_pixel_size();
+    bool show_status_line = show_terminal_status_line == ShowTerminalStatusLine::Yes;
+    auto page_pixel_size = geometry.page_pixel_size(show_status_line);
     if (page_pixel_size.is_empty())
         page_pixel_size = { 800, 600 };
 
     auto view = adopt_own(*new TerminalWebView(move(theme), page_pixel_size.to_type<Web::DevicePixels>(), device_pixel_ratio));
     view->m_pane_geometry = geometry;
+    view->m_show_status_line = show_status_line;
     view->enter_terminal_modes();
     TRY(view->initialize_tab(Web::HTML::VisibilityState::Visible));
     view->set_presents_from_cpu_memory(true);
@@ -223,8 +230,9 @@ void TerminalWebView::leave_terminal_modes()
     ::tcsetattr(STDIN_FILENO, TCSANOW, &m_original_terminal_attributes);
 
     // The terminal deletes each frame's file once it reads it. Remove any it had not read yet.
-    for (u64 number = m_image_data_transmissions > 4 ? m_image_data_transmissions - 4 : 0; number < m_image_data_transmissions; ++number)
-        (void)Core::System::unlink(temporary_frame_path(number));
+    for (auto const& path : m_recent_frame_paths)
+        (void)Core::System::unlink(path);
+    m_recent_frame_paths.clear();
 }
 
 void TerminalWebView::apply_pane_geometry()
@@ -236,10 +244,8 @@ void TerminalWebView::apply_pane_geometry()
     write_to_terminal("\x1b[2J"sv);
     draw_status_line();
 
-    auto page_pixel_size = m_pane_geometry.page_pixel_size();
-    if (page_pixel_size.is_empty())
-        return;
-    if (page_pixel_size != viewport_size().to_type<int>())
+    auto page_pixel_size = m_pane_geometry.page_pixel_size(status_line_visible());
+    if (!page_pixel_size.is_empty() && page_pixel_size != viewport_size().to_type<int>())
         reset_viewport_size(page_pixel_size.to_type<Web::DevicePixels>());
     schedule_frame_flush();
 }
@@ -307,8 +313,12 @@ ErrorOr<void> TerminalWebView::send_image_data(StringView keys, ReadonlyBytes pi
 {
     StringBuilder command;
     if (m_graphics_transmission == GraphicsTransmission::TemporaryFile) {
-        auto path = temporary_frame_path(m_image_data_transmissions++);
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write | Core::File::OpenMode::Truncate, 0600));
+        // The terminal only reads image files whose path names them as such, in a temporary directory.
+        auto prefix = ByteString::formatted("tty-graphics-protocol-ladybird-{}-", getpid());
+        auto [file, path] = TRY(Core::File::create_temporary("/tmp"sv, prefix, ".rgb"sv, Core::File::OpenMode::Write));
+        if (m_recent_frame_paths.size() == max_recent_frame_paths)
+            m_recent_frame_paths.take_first();
+        m_recent_frame_paths.append(path);
         TRY(file->write_until_depleted(pixels));
         append_graphics_command(command, ByteString::formatted("{},t=t", keys), TRY(encode_base64(path.bytes())));
         write_to_terminal(command.string_view());
@@ -330,9 +340,11 @@ ErrorOr<void> TerminalWebView::send_image_data(StringView keys, ReadonlyBytes pi
 
 ErrorOr<void> TerminalWebView::transmit_frame(Gfx::Bitmap const& bitmap)
 {
-    // A frame laid out for a larger pane than this one is cut to fit above the status line.
+    if (m_pane_geometry.rows == 1 && status_line_visible())
+        return {};
+
     auto size = bitmap.size();
-    auto page_pixel_size = m_pane_geometry.page_pixel_size();
+    auto page_pixel_size = m_pane_geometry.page_pixel_size(status_line_visible());
     if (!page_pixel_size.is_empty())
         size = { min(size.width(), page_pixel_size.width()), min(size.height(), page_pixel_size.height()) };
     if (size.is_empty())
@@ -426,7 +438,10 @@ static Web::MouseEvent mouse_event(Web::MouseEvent::Type type, Gfx::IntPoint pos
 void TerminalWebView::handle_mouse_report(TerminalMouseReport const& report)
 {
     auto viewport = viewport_size().to_type<int>();
-    auto is_in_status_line = report.position.y() >= viewport.height();
+    auto status_line_top = m_pane_geometry.pixel_size.is_empty() ? viewport.height() : m_pane_geometry.page_pixel_size(true).height();
+    // Until the terminal reports its pixel size, nothing tells which reports are over a row the page gave up.
+    auto knows_status_line_position = m_show_status_line || m_pane_geometry.rows == 1 || !m_pane_geometry.pixel_size.is_empty();
+    auto is_in_status_line = status_line_visible() && (m_pane_geometry.rows == 1 || !knows_status_line_position || report.position.y() >= status_line_top);
     auto position_in_page = Gfx::IntPoint {
         clamp(report.position.x(), 0, max(0, viewport.width() - 1)),
         clamp(report.position.y(), 0, max(0, viewport.height() - 1)),
@@ -468,7 +483,8 @@ void TerminalWebView::handle_mouse_report(TerminalMouseReport const& report)
 
     case TerminalMouseReport::Kind::Press: {
         if (is_in_status_line) {
-            open_url_prompt();
+            if (knows_status_line_position)
+                open_url_prompt();
             return;
         }
 
@@ -552,7 +568,7 @@ void TerminalWebView::handle_url_prompt_key(TerminalKeyReport const& report)
         m_url_prompt_text.clear();
         break;
     case KeyCode::Key_Return:
-        open_url(m_url_prompt_text.release_value());
+        open_url(m_url_prompt_text.release_value(), FromURLPrompt::Yes);
         break;
     case KeyCode::Key_Backspace: {
         Utf8View text { m_url_prompt_text->view() };
@@ -571,7 +587,10 @@ void TerminalWebView::handle_url_prompt_key(TerminalKeyReport const& report)
         break;
     }
     }
-    draw_status_line();
+    if (status_line_visible())
+        draw_status_line();
+    else
+        apply_pane_geometry();
 }
 
 void TerminalWebView::handle_key_report(TerminalKeyReport const& report)
@@ -581,8 +600,12 @@ void TerminalWebView::handle_key_report(TerminalKeyReport const& report)
         return;
     }
 
-    if (report.phase != TerminalKeyReport::Phase::Release && handle_browser_shortcut(report))
-        return;
+    if (report.phase != TerminalKeyReport::Phase::Release) {
+        if (!m_show_status_line && !m_notice.is_empty())
+            dismiss_notice();
+        if (handle_browser_shortcut(report))
+            return;
+    }
 
     auto code_point = code_point_for_key_event(report);
     auto types_text = code_point != 0 && (!report.text_code_points.is_empty() || !has_shortcut_modifier(report.modifiers));
@@ -623,7 +646,7 @@ void TerminalWebView::handle_key_report(TerminalKeyReport const& report)
 void TerminalWebView::handle_command(TerminalCommand const& command)
 {
     if (command.name == "open"sv) {
-        open_url(command.argument);
+        open_url(command.argument, FromURLPrompt::No);
     } else if (command.name == "back"sv) {
         traverse_the_history_by_delta(-1);
     } else if (command.name == "forward"sv) {
@@ -644,42 +667,61 @@ void TerminalWebView::handle_command(TerminalCommand const& command)
 
 void TerminalWebView::open_url_prompt()
 {
+    auto was_visible = status_line_visible();
     m_url_prompt_text = displayed_url().serialize().to_byte_string();
-    draw_status_line();
+    if (!m_show_status_line && !m_notice.is_empty())
+        dismiss_notice();
+    else if (was_visible)
+        draw_status_line();
+    else
+        apply_pane_geometry();
 }
 
-void TerminalWebView::open_url(StringView text)
+void TerminalWebView::open_url(StringView text, FromURLPrompt from_prompt)
 {
     auto url = sanitize_url(text, Application::settings().search_engine_settings().engine);
     if (!url.has_value()) {
-        show_notice(ByteString::formatted("not a URL: {}", text));
+        show_notice(ByteString::formatted("not a URL: {}", text), from_prompt);
         return;
     }
     load_from_browser_ui(*url);
 }
 
-void TerminalWebView::show_notice(ByteString notice)
+void TerminalWebView::show_notice(ByteString notice, FromURLPrompt from_prompt)
 {
+    if (!m_show_status_line && from_prompt == FromURLPrompt::No) {
+        warnln("{}", notice);
+        return;
+    }
+
     m_notice = move(notice);
     draw_status_line();
 
-    if (!m_notice_timer) {
-        m_notice_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [this] {
-            m_notice = {};
-            draw_status_line();
-        });
-    }
+    if (!m_notice_timer)
+        m_notice_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [this] { dismiss_notice(); });
     m_notice_timer->restart();
+}
+
+void TerminalWebView::dismiss_notice()
+{
+    m_notice_timer->stop();
+    m_notice = {};
+    if (status_line_visible())
+        draw_status_line();
+    else
+        apply_pane_geometry();
 }
 
 void TerminalWebView::draw_status_line()
 {
-    if (!m_terminal_modes_entered || m_pane_geometry.rows <= 0 || m_pane_geometry.columns <= 0)
+    if (!status_line_visible() || !m_terminal_modes_entered || m_pane_geometry.rows <= 0 || m_pane_geometry.columns <= 0)
         return;
 
     StringBuilder text;
     if (m_url_prompt_text.has_value()) {
         text.appendff(" Go to: {}█", *m_url_prompt_text);
+    } else if (!m_show_status_line) {
+        text.appendff(" {}", m_notice);
     } else {
         auto url = displayed_url().serialize();
         auto heading = title().is_empty() ? url.to_byte_string() : title().to_byte_string();
@@ -690,13 +732,15 @@ void TerminalWebView::draw_status_line()
     }
     Utf8View text_view { text.string_view() };
     auto visible_length = min(text_view.length(), static_cast<size_t>(max(0, m_pane_geometry.columns - 2)));
-    auto visible_text = text_view.unicode_substring_view(0, visible_length);
+    StringBuilder visible_text;
+    for (auto code_point : text_view.unicode_substring_view(0, visible_length))
+        visible_text.append_code_point(can_disrupt_status_line(code_point) ? AK::UnicodeUtils::REPLACEMENT_CODE_POINT : code_point);
 
     StringBuilder line;
     line.appendff("\x1b[{};1H\x1b[2K", m_pane_geometry.rows);
     if (!m_url_prompt_text.has_value())
         line.appendff("\x1b[{}m●\x1b[0m", is_loading() ? 33 : 32);
-    line.appendff("\x1b[2m{}\x1b[0m", visible_text.as_string());
+    line.appendff("\x1b[2m{}\x1b[0m", visible_text.string_view());
 
     auto status_line = line.to_byte_string();
     if (status_line == m_drawn_status_line)

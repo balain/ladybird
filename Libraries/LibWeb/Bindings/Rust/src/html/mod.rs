@@ -34,6 +34,8 @@ pub(crate) mod broadcast_channel;
 #[cfg(not(test))]
 pub(crate) mod callback_map;
 #[cfg(not(test))]
+pub(crate) mod canvas_bitmap;
+#[cfg(not(test))]
 pub(crate) mod canvas_compositing;
 #[cfg(not(test))]
 pub(crate) mod canvas_draw_image;
@@ -128,9 +130,13 @@ pub(crate) mod drag_event;
 #[cfg(not(test))]
 pub(crate) mod element_internals;
 #[cfg(not(test))]
+pub(crate) mod embedder_policy;
+#[cfg(not(test))]
 pub(crate) mod environments;
 #[cfg(not(test))]
 pub(crate) mod error_event;
+#[cfg(not(test))]
+pub(crate) mod event_loop;
 #[cfg(not(test))]
 pub(crate) mod event_source;
 #[cfg(not(test))]
@@ -143,6 +149,8 @@ pub(crate) mod external;
 pub(crate) mod fetch_client;
 #[cfg(not(test))]
 pub(crate) mod fetching;
+#[cfg(not(test))]
+pub(crate) mod file_input;
 #[cfg(not(test))]
 pub(crate) mod finalization_registry_cleanup;
 #[cfg(not(test))]
@@ -274,6 +282,8 @@ pub(crate) mod location_internal_methods;
 #[cfg(not(test))]
 pub(crate) mod media_error;
 #[cfg(not(test))]
+pub(crate) mod media_stream_playback;
+#[cfg(not(test))]
 pub(crate) mod media_track;
 #[cfg(not(test))]
 pub(crate) mod message_channel;
@@ -375,6 +385,7 @@ pub(crate) mod script_interrupter;
 pub(crate) mod script_registry;
 #[cfg(not(test))]
 pub(crate) mod scripts;
+pub(crate) mod serialization_tag;
 #[cfg(not(test))]
 pub(crate) mod session_history_entry;
 #[cfg(not(test))]

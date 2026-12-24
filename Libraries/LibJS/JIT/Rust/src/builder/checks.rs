@@ -74,23 +74,32 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.build_conversion(BranchCondition::Object, false, dst, value)
             }
             Instruction::ResolveThisBinding => self.build_resolve_this_binding(),
-            Instruction::GetIterator { iterable, mode, .. } => match self.try_build_get_iterator(iterable, mode)? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+            Instruction::GetIterator { iterable, mode, .. } => {
+                match self.try_build_get_iterator(instruction, iterable, mode)? {
+                    Some(flow) => Ok(flow),
+                    None => self.build_generic(instruction, info),
+                }
+            }
             Instruction::IteratorStep {
                 iterator_object,
                 iterator_next,
                 iterator_done,
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |[_, iterator, done]| {
-                [iterator, done]
-            }),
+                ..
+            } => self.build_iterator_step(
+                instruction,
+                iterator_object,
+                iterator_next,
+                iterator_done,
+                |[_, iterator, done]| [iterator, done],
+            ),
             Instruction::IteratorNextUnpack {
                 iterator_object,
                 iterator_next,
                 iterator_done,
                 ..
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |outputs| outputs),
+            } => self.build_iterator_step(instruction, iterator_object, iterator_next, iterator_done, |outputs| {
+                outputs
+            }),
             Instruction::GetObjectPropertyIterator { object, .. } => self.build_get_object_property_iterator(object),
             Instruction::ObjectPropertyIteratorNext {
                 dst_value,
@@ -268,6 +277,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 executable: self.function.index,
                 pc: self.function.pc,
                 saves_registers: true,
+                call: self.generic_call_of(self.opcode()),
             },
             inputs,
             repr,
@@ -336,6 +346,32 @@ impl<'a> GraphBuilder<'a, '_> {
         slow_paths.cold.push(cold);
         self.block = hot;
         self.refine(condition, continue_when, inputs)
+    }
+
+    /// Ends the current block with a branch on the truthiness of `value`,
+    /// like a `JumpIf` of it, which continues in a new block where it is
+    /// truthy, and takes cold edges of `slow_paths` to the instruction's slow
+    /// path where it is falsy.
+    pub(super) fn branch_to_slow_path_unless_truthy(&mut self, slow_paths: &mut SlowPaths<'a>, value: NodeId) {
+        let source = self.block;
+        let truthy = self.add_block_after(source);
+        let falsy = self.add_cold_block(source);
+        let fallback = self.add_block_after(source);
+        self.assume_no_htmldda_objects();
+        self.set_control(
+            Op::BranchTruthy {
+                if_true: truthy,
+                if_false: falsy,
+                fallback,
+            },
+            &[value],
+        );
+        slow_paths.cold.push(falsy);
+        self.block = fallback;
+        let boolean = self.emit(Op::ToBoolean, &[value], Some(Repr::Bool));
+        let (fallback_truthy, fallback_falsy) = self.branch_with_cold_side(BranchCondition::Bool, &[boolean], true);
+        slow_paths.cold.push(fallback_falsy);
+        self.join_blocks(&[truthy, fallback_truthy]);
     }
 
     /// Like `branch_to_slow_path()`, where the values for which `condition`
@@ -615,7 +651,13 @@ impl<'a> GraphBuilder<'a, '_> {
             }
         };
         self.block = slow;
-        let call = self.emit_call_slow_path(&slow_paths.inputs, slow_paths.frame_state, slow_paths.repr);
+        // NB: Reading the operands again cannot fail where reading them for the slow path did.
+        let native_call = match slow_paths.output_count {
+            1 => self.try_native_call_in_slow_path().ok().flatten(),
+            _ => None,
+        };
+        let call = native_call
+            .unwrap_or_else(|| self.emit_call_slow_path(&slow_paths.inputs, slow_paths.frame_state, slow_paths.repr));
         let mut outputs = ZoneVec::with_capacity_in(slow_paths.output_count.max(1), self.work);
         outputs.push(call);
         for index in 1..slow_paths.output_count {

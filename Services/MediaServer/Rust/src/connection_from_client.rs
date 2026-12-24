@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::audio_encoder::AudioEncoder;
 use crate::decode_audio_stream::decode_entire_audio_stream;
 use crate::decoders::registry::decoder_capabilities;
 use crate::ipc_types::media_client::messages as client_messages;
 use crate::ipc_types::media_server::{self, messages};
-use crate::ipc_types::{media_client, media_server as media_server_endpoint};
+use crate::ipc_types::{media_client, media_server as media_server_endpoint, video_presentation_server};
+use crate::live_audio_source::LiveAudioSource;
+use crate::live_picture_source::LivePictureSource;
 use crate::media_source_extensions::source_buffer_processor::{Command, commands};
 use crate::media_support::{file_media_support, trim_whitespace};
 use crate::playback_manager::{PlaybackManager, PlaybackManagerVideoEdgeRegistry};
@@ -16,17 +19,17 @@ use crate::playback_session::PlaybackSession;
 use crate::query_workers::query_workers;
 use crate::sinks::audio_output_factory::AudioOutputFactory;
 use crate::thread_pool;
+use crate::video_encoder::VideoEncoder;
 use crate::video_presentation::video_presentation_server_connection::VideoPresentationServerConnection;
-use ak::error::ErrorOr;
-use ak::time::Duration;
 use libaudio_rust::channel_map::ChannelMap;
+use libaudio_rust::limits::audio_sample_rate_is_outside_limits;
 use libaudio_rust::output_session::OutputSession;
 use libaudio_rust::sample_specification::SampleSpecification;
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak};
 use libipc_rust::transport::Transport;
 use libipc_rust::wire::Misbehavior;
-use libipc_rust::{Connection, DispatcherSlot, TransportHandle};
+use libipc_rust::{ChannelEnd, Connection, DispatcherSlot, Reply};
 use libmedia_rust::codec_id::{ALL_CODEC_IDS, CodecID, track_type_from_codec_id};
 use libmedia_rust::codec_parameters::parse_codec_parameters_string;
 use libmedia_rust::decoder_capabilities::DecoderCapabilities;
@@ -66,8 +69,19 @@ fn allocate_client_id() -> i32 {
     })
 }
 
-pub(crate) fn find_connection(client_id: i32) -> Option<Rc<ConnectionFromClient>> {
+#[cfg(all(test, cpp_media_libraries))]
+fn find_connection(client_id: i32) -> Option<Rc<ConnectionFromClient>> {
     CONNECTIONS.with_borrow(|connections| connections.get(&client_id).cloned())
+}
+
+// The connection of the renderer that was connected last.
+pub(crate) fn newest_connection() -> Option<Rc<ConnectionFromClient>> {
+    CONNECTIONS.with_borrow(|connections| {
+        connections
+            .iter()
+            .max_by_key(|(client_id, _)| **client_id)
+            .map(|(_, connection)| connection.clone())
+    })
 }
 
 // Unit tests supply different hooks.
@@ -84,6 +98,10 @@ pub struct ConnectionFromClient {
     video_presentation_connection: RefCell<Option<VideoPresentationChannel>>,
     media_streams: RefCell<HashMap<u64, Arc<IncrementallyPopulatedStream>>>,
     playback_sessions: RefCell<HashMap<u64, Rc<PlaybackSession>>>,
+    audio_encoders: RefCell<HashMap<u64, Rc<AudioEncoder>>>,
+    audio_sources: RefCell<HashMap<u64, Rc<LiveAudioSource>>>,
+    picture_sources: RefCell<HashMap<u64, Rc<LivePictureSource>>>,
+    video_encoders: RefCell<HashMap<u64, Rc<VideoEncoder>>>,
 
     thread_pool_work_limit: thread_pool::WorkLimit,
 
@@ -95,29 +113,32 @@ pub struct ConnectionFromClient {
     weak_self: LoopBoundWeak<ConnectionFromClient>,
 }
 
-pub(crate) struct RendererConnection {
-    pub(crate) handle: TransportHandle,
-    pub(crate) client_id: i32,
+impl messages::DecodeAudioDataResponse {
+    fn failed(error: DecoderError) -> Self {
+        Self {
+            error: Some(error),
+            sample_rate: 0,
+            channel_count: 0,
+            frame_count: 0,
+            planar_samples: AnonymousBuffer::empty(),
+        }
+    }
 }
 
-struct DecodedAudioSamples {
-    sample_rate: u32,
-    channel_count: u32,
-    frame_count: u64,
-    planar_samples: AnonymousBuffer,
+impl Default for messages::DemuxVideoFramesResponse {
+    fn default() -> Self {
+        Self {
+            codec_id: CodecID::Unknown,
+            frame_sizes: Vec::new(),
+            frame_durations: Vec::new(),
+            frame_keyframe_flags: Vec::new(),
+            frame_data: AnonymousBuffer::empty(),
+        }
+    }
 }
 
-// The data of the frames is in their order in the buffer.
-struct DemuxedVideoFrames {
-    codec_id: CodecID,
-    frame_sizes: Vec<u64>,
-    frame_durations: Vec<Duration>,
-    frame_keyframe_flags: Vec<bool>,
-    frame_data: AnonymousBuffer,
-}
-
-const MAXIMUM_LIVE_AUDIO_SAMPLE_RATE: u32 = 384_000;
-const MAXIMUM_LIVE_AUDIO_BYTES_PER_MESSAGE: usize = 1024 * 1024;
+const MAXIMUM_AUDIO_SOURCES_PER_CLIENT: usize = 256;
+const MAXIMUM_AUDIO_ENCODERS_PER_CLIENT: usize = 64;
 const MAXIMUM_LIVE_VIDEO_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 // The audio decodes and video frame demuxes that a client may have queued or running at once.
@@ -125,6 +146,8 @@ const MAXIMUM_THREAD_POOL_WORK_PER_CLIENT: usize = 64;
 
 const MAXIMUM_PLAYBACK_SESSIONS_PER_CLIENT: usize = 1024;
 const MAXIMUM_MEDIA_STREAMS_PER_CLIENT: usize = 1024;
+const MAXIMUM_PICTURE_SOURCES_PER_CLIENT: usize = 256;
+const MAXIMUM_VIDEO_ENCODERS_PER_CLIENT: usize = 64;
 
 impl ConnectionFromClient {
     // The messages of the connection are dispatched on the event loop, whose thread this must be.
@@ -149,12 +172,17 @@ impl ConnectionFromClient {
                 dispatcher,
                 thread_pool_work_limit: thread_pool::WorkLimit::new(MAXIMUM_THREAD_POOL_WORK_PER_CLIENT),
                 playback_sessions: RefCell::new(HashMap::new()),
+                audio_encoders: RefCell::default(),
+                audio_sources: RefCell::new(HashMap::new()),
+                picture_sources: RefCell::new(HashMap::new()),
+                video_encoders: RefCell::new(HashMap::new()),
                 media_streams: RefCell::new(HashMap::new()),
                 video_presentation_connection: RefCell::new(None),
                 next_video_presentation_channel_id: Cell::new(0),
             }
         });
         CONNECTIONS.with_borrow_mut(|connections| connections.insert(client_id, connection.clone()));
+        let _ = connection.connection.post(client_messages::ServerStarted);
         connection
     }
 
@@ -171,7 +199,22 @@ impl ConnectionFromClient {
         self.dispatcher.dispatch_arrived(&mut handler);
     }
 
+    fn refuse_audio_encoder(&self, encoder_id: u64) {
+        let _ = self
+            .connection
+            .post(client_messages::AudioEncoderRefused { encoder_id });
+    }
+
+    pub(crate) fn audio_encoder_failed(&self, encoder_id: u64) {
+        self.audio_encoders.borrow_mut().remove(&encoder_id);
+        self.refuse_audio_encoder(encoder_id);
+    }
+
     fn die(&self) {
+        self.video_encoders.borrow_mut().clear();
+        self.audio_encoders.borrow_mut().clear();
+        self.audio_sources.borrow_mut().clear();
+        self.picture_sources.borrow_mut().clear();
         let connection = CONNECTIONS.with_borrow_mut(|connections| connections.remove(&self.client_id));
         // A renderer can be connected while the previous one is going away, and the server must stay up for it.
         let a_renderer_remains = CONNECTIONS.with_borrow(|connections| !connections.is_empty());
@@ -181,24 +224,11 @@ impl ConnectionFromClient {
         drop(connection);
     }
 
-    pub(crate) fn create_renderer_connection(
-        event_loop: &EventLoopHandle,
-        process_hooks: ProcessHooks,
-    ) -> ErrorOr<RendererConnection> {
-        let (local_transport, remote_handle) = Transport::create_paired()?;
-        let handle = TransportHandle(remote_handle);
-
-        // The static connection map owns this connection until its peer disconnects.
-        let client = ConnectionFromClient::create(local_transport, event_loop.clone(), process_hooks);
-
-        Ok(RendererConnection {
-            handle,
-            client_id: client.client_id,
-        })
-    }
-
-    pub(crate) fn install_video_presentation_channel(&self, handle: TransportHandle) {
-        let transport = match Transport::from_handle(handle.0) {
+    pub(crate) fn install_video_presentation_channel(
+        &self,
+        client: ChannelEnd<{ video_presentation_server::ENDPOINT_MAGIC }>,
+    ) {
+        let transport = match client.into_transport() {
             Ok(transport) => transport,
             Err(error) => {
                 ak::dbgln!("MediaServer: Could not take up a video presentation channel: {}", error);
@@ -278,7 +308,7 @@ fn decoder_capabilities_for_codecs(codecs_parameter: &str) -> Option<DecoderCapa
 fn decode_audio_data_to_shared_buffer(
     data: &SharedMemoryMapping,
     output_sample_rate: u32,
-) -> DecoderErrorOr<DecodedAudioSamples> {
+) -> DecoderErrorOr<messages::DecodeAudioDataResponse> {
     let bytes = copy_out_of_shared_memory(
         data,
         "The audio data is too large to decode",
@@ -324,7 +354,8 @@ fn decode_audio_data_to_shared_buffer(
             destination = destination.add(frame_count);
         }
     }
-    Ok(DecodedAudioSamples {
+    Ok(messages::DecodeAudioDataResponse {
+        error: None,
         sample_rate,
         channel_count,
         frame_count: frame_count as u64,
@@ -363,7 +394,9 @@ fn create_and_map_shared_buffer(
 }
 
 // The coded frames of the first video track of the media, as many as a renderer is given at once.
-fn demux_video_frames_to_shared_buffer(media: &SharedMemoryMapping) -> DecoderErrorOr<DemuxedVideoFrames> {
+fn demux_video_frames_to_shared_buffer(
+    media: &SharedMemoryMapping,
+) -> DecoderErrorOr<messages::DemuxVideoFramesResponse> {
     let bytes = copy_out_of_shared_memory(
         media,
         "The media is too large to demux",
@@ -430,7 +463,7 @@ fn demux_video_frames_to_shared_buffer(media: &SharedMemoryMapping) -> DecoderEr
         }
         offset = offset.saturating_add(frame.data().len());
     }
-    Ok(DemuxedVideoFrames {
+    Ok(messages::DemuxVideoFramesResponse {
         codec_id,
         frame_sizes: try_collect(frames.iter().map(|frame| frame.data().len() as u64))?,
         frame_durations: try_collect(frames.iter().map(|frame| frame.duration()))?,
@@ -446,76 +479,66 @@ fn try_collect<T>(values: impl ExactSizeIterator<Item = T>) -> DecoderErrorOr<Ve
     Ok(collected)
 }
 
+fn live_audio_format(sample_rate: u32, channel_count: u8) -> Result<SampleSpecification, Misbehavior> {
+    if audio_sample_rate_is_outside_limits(u64::from(sample_rate)) {
+        return Err(Misbehavior("Invalid live audio sample rate"));
+    }
+    let channels = match channel_count {
+        1 => ChannelMap::mono(),
+        2 => ChannelMap::stereo(),
+        _ => return Err(Misbehavior("Invalid live audio channel count")),
+    };
+    Ok(SampleSpecification::new(sample_rate, channels))
+}
+
 impl media_server::Handler for Rc<ConnectionFromClient> {
-    fn request_file_media_support(&mut self, message: messages::RequestFileMediaSupport) -> Result<(), Misbehavior> {
+    fn request_file_media_support(
+        &mut self,
+        message: messages::RequestFileMediaSupport,
+        reply: Reply<messages::RequestFileMediaSupportResponse>,
+    ) -> Result<(), Misbehavior> {
         let connection = self.connection.clone();
         let main_thread_event_loop = self.event_loop.clone();
-        let request_id = message.request_id;
         let r#type = message.r#type.into_string().unwrap_or_default();
         let subtype = message.subtype.into_string().unwrap_or_default();
         let codecs_parameter = message
             .codecs_parameter
             .map(|codecs_parameter| codecs_parameter.into_string().unwrap_or_default());
-        let is_wanted = Box::new({
-            let connection = connection.clone();
-            move || connection.is_open()
-        });
-        let submitted = query_workers().submit(
-            is_wanted,
+        let _ = query_workers().submit(
+            Box::new(move || connection.is_open()),
             Box::new(move || {
                 let info = file_media_support_for(r#type, subtype, codecs_parameter);
-                main_thread_event_loop.deferred_invoke(move || {
-                    if connection.is_open() {
-                        let _ = connection.post(client_messages::FileMediaSupportReported { request_id, info });
-                    }
-                });
+                main_thread_event_loop
+                    .deferred_invoke(move || reply.send(messages::RequestFileMediaSupportResponse { info }));
             }),
         );
-        if submitted.is_err() {
-            let _ = self.connection.post(client_messages::FileMediaSupportReported {
-                request_id,
-                info: MediaSupportInfo::default(),
-            });
-        }
         Ok(())
     }
 
     fn request_decoder_capabilities(
         &mut self,
         message: messages::RequestDecoderCapabilities,
+        reply: Reply<messages::RequestDecoderCapabilitiesResponse>,
     ) -> Result<(), Misbehavior> {
         let connection = self.connection.clone();
         let main_thread_event_loop = self.event_loop.clone();
-        let request_id = message.request_id;
         let codecs_parameter = message.codecs_parameter.into_string().unwrap_or_default();
-        let is_wanted = Box::new({
-            let connection = connection.clone();
-            move || connection.is_open()
-        });
-        let submitted = query_workers().submit(
-            is_wanted,
+        let _ = query_workers().submit(
+            Box::new(move || connection.is_open()),
             Box::new(move || {
                 let capabilities = decoder_capabilities_for_codecs(&codecs_parameter);
-                main_thread_event_loop.deferred_invoke(move || {
-                    if connection.is_open() {
-                        let _ = connection.post(client_messages::DecoderCapabilitiesReported {
-                            request_id,
-                            capabilities,
-                        });
-                    }
-                });
+                main_thread_event_loop
+                    .deferred_invoke(move || reply.send(messages::RequestDecoderCapabilitiesResponse { capabilities }));
             }),
         );
-        if submitted.is_err() {
-            let _ = self.connection.post(client_messages::DecoderCapabilitiesReported {
-                request_id,
-                capabilities: None,
-            });
-        }
         Ok(())
     }
 
-    fn decode_audio_data(&mut self, message: messages::DecodeAudioData) -> Result<(), Misbehavior> {
+    fn decode_audio_data(
+        &mut self,
+        message: messages::DecodeAudioData,
+        reply: Reply<messages::DecodeAudioDataResponse>,
+    ) -> Result<(), Misbehavior> {
         let data = message
             .data
             .shared_memory
@@ -526,43 +549,30 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
             return Err(Misbehavior("Invalid audio data decode request"));
         };
 
-        let connection = self.connection.clone();
         let main_thread_event_loop = self.event_loop.clone();
-        let request_id = message.request_id;
-        let output_sample_rate = message.output_sample_rate;
+        let reply = Arc::new(std::sync::Mutex::new(Some(reply)));
+        let worker_reply = reply.clone();
         let submitted = self.thread_pool_work_limit.submit(Box::new(move || {
-            let result = decode_audio_data_to_shared_buffer(&data, output_sample_rate);
+            let response = decode_audio_data_to_shared_buffer(&data, message.output_sample_rate)
+                .unwrap_or_else(messages::DecodeAudioDataResponse::failed);
             drop(data);
-            main_thread_event_loop.deferred_invoke(move || {
-                if !connection.is_open() {
-                    return;
-                }
-                let decoded = match result {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        let _ = connection.post(client_messages::AudioDataDecodeFailed { request_id, error });
-                        return;
-                    }
-                };
-                let _ = connection.post(client_messages::AudioDataDecoded {
-                    request_id,
-                    sample_rate: decoded.sample_rate,
-                    channel_count: decoded.channel_count,
-                    frame_count: decoded.frame_count,
-                    planar_samples: decoded.planar_samples,
-                });
-            });
+            let reply = worker_reply.lock().unwrap().take().unwrap();
+            main_thread_event_loop.deferred_invoke(move || reply.send(response));
         }));
         if !submitted {
-            let _ = self.connection.post(client_messages::AudioDataDecodeFailed {
-                request_id,
-                error: DecoderError::with_description(DecoderErrorCategory::Unknown, "Unable to start decoding"),
-            });
+            let reply = reply.lock().unwrap().take().unwrap();
+            reply.send(messages::DecodeAudioDataResponse::failed(
+                DecoderError::with_description(DecoderErrorCategory::Unknown, "Unable to start decoding"),
+            ));
         }
         Ok(())
     }
 
-    fn demux_video_frames(&mut self, message: messages::DemuxVideoFrames) -> Result<(), Misbehavior> {
+    fn demux_video_frames(
+        &mut self,
+        message: messages::DemuxVideoFrames,
+        reply: Reply<messages::DemuxVideoFramesResponse>,
+    ) -> Result<(), Misbehavior> {
         let media = message
             .media
             .shared_memory
@@ -573,41 +583,18 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
             return Err(Misbehavior("Invalid video frame demux request"));
         };
 
-        let connection = self.connection.clone();
         let main_thread_event_loop = self.event_loop.clone();
-        let request_id = message.request_id;
-        let post_reply = move |connection: &ClientConnection, frames: Option<DemuxedVideoFrames>| {
-            let reply = match frames {
-                Some(frames) => client_messages::VideoFramesDemuxed {
-                    request_id,
-                    codec_id: frames.codec_id,
-                    frame_sizes: frames.frame_sizes,
-                    frame_durations: frames.frame_durations,
-                    frame_keyframe_flags: frames.frame_keyframe_flags,
-                    frame_data: frames.frame_data,
-                },
-                None => client_messages::VideoFramesDemuxed {
-                    request_id,
-                    codec_id: CodecID::Unknown,
-                    frame_sizes: Vec::new(),
-                    frame_durations: Vec::new(),
-                    frame_keyframe_flags: Vec::new(),
-                    frame_data: AnonymousBuffer::empty(),
-                },
-            };
-            let _ = connection.post(reply);
-        };
+        let reply = Arc::new(std::sync::Mutex::new(Some(reply)));
+        let worker_reply = reply.clone();
         let submitted = self.thread_pool_work_limit.submit(Box::new(move || {
-            let frames = demux_video_frames_to_shared_buffer(&media).ok();
+            let response = demux_video_frames_to_shared_buffer(&media).unwrap_or_default();
             drop(media);
-            main_thread_event_loop.deferred_invoke(move || {
-                if connection.is_open() {
-                    post_reply(&connection, frames);
-                }
-            });
+            let reply = worker_reply.lock().unwrap().take().unwrap();
+            main_thread_event_loop.deferred_invoke(move || reply.send(response));
         }));
         if !submitted {
-            post_reply(&self.connection, None);
+            let reply = reply.lock().unwrap().take().unwrap();
+            reply.send(messages::DemuxVideoFramesResponse::default());
         }
         Ok(())
     }
@@ -749,9 +736,9 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn seek(&mut self, message: messages::Seek) -> Result<(), Misbehavior> {
+    fn seek(&mut self, message: messages::Seek, reply: Reply<messages::SeekResponse>) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
-            session.seek(message.seek_request_id, message.timestamp, message.mode);
+            session.seek(message.seek_request_id, message.timestamp, message.mode, reply);
         }
         Ok(())
     }
@@ -847,29 +834,6 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn add_live_audio_source(&mut self, message: messages::AddLiveAudioSource) -> Result<(), Misbehavior> {
-        if message.sample_rate == 0
-            || message.sample_rate > MAXIMUM_LIVE_AUDIO_SAMPLE_RATE
-            || message.channel_count == 0
-            || message.channel_count > 2
-        {
-            return Err(Misbehavior("Invalid live audio format"));
-        }
-        let Some(session) = self.find_playback_session(message.session_id) else {
-            return Ok(());
-        };
-        let channel_map = if message.channel_count == 1 {
-            ChannelMap::mono()
-        } else {
-            ChannelMap::stereo()
-        };
-        session.add_live_audio_source(
-            message.source_id,
-            SampleSpecification::new(message.sample_rate, channel_map),
-            message.label,
-        )
-    }
-
     fn add_live_video_source(&mut self, message: messages::AddLiveVideoSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.add_live_video_source(message.source_id, message.label)?;
@@ -877,18 +841,8 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn add_to_live_audio_source(&mut self, message: messages::AddToLiveAudioSource) -> Result<(), Misbehavior> {
-        if message.interleaved_samples.len() > MAXIMUM_LIVE_AUDIO_BYTES_PER_MESSAGE {
-            return Err(Misbehavior("Oversized live audio"));
-        }
-        if let Some(session) = self.find_playback_session(message.session_id) {
-            session.add_to_live_audio_source(message.source_id, message.captured_at, &message.interleaved_samples);
-        }
-        Ok(())
-    }
-
     fn add_to_live_video_source(&mut self, message: messages::AddToLiveVideoSource) -> Result<(), Misbehavior> {
-        // Raw video is only made in the media server, for a disabled track.
+        // Raw video comes as pictures in shared memory instead.
         if !ALL_CODEC_IDS.contains(&message.codec_id)
             || track_type_from_codec_id(message.codec_id) != TrackType::Video
             || message.codec_id == CodecID::RawYUV
@@ -910,6 +864,18 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
+    fn play_live_picture_source(&mut self, message: messages::PlayLivePictureSource) -> Result<(), Misbehavior> {
+        let playback = self
+            .find_playback_session(message.session_id)
+            .and_then(|session| session.live_video_source(message.source_id));
+        if let Some(playback) = playback
+            && let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id)
+        {
+            source.add_playback(&playback);
+        }
+        Ok(())
+    }
+
     fn end_live_source(&mut self, message: messages::EndLiveSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.end_live_source(message.source_id);
@@ -918,13 +884,8 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     }
 
     fn set_live_source_enabled(&mut self, message: messages::SetLiveSourceEnabled) -> Result<(), Misbehavior> {
-        if let Some(size) = message.picture_size
-            && (size.is_empty() || video_frame_exceeds_limits(size.width() as u64, size.height() as u64))
-        {
-            return Err(Misbehavior("Invalid live source picture size"));
-        }
         if let Some(session) = self.find_playback_session(message.session_id) {
-            session.set_live_source_enabled(message.source_id, message.enabled, message.picture_size);
+            session.set_live_source_enabled(message.source_id, message.enabled);
         }
         Ok(())
     }
@@ -932,6 +893,145 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     fn remove_live_source(&mut self, message: messages::RemoveLiveSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.remove_live_source(message.seek_request_id, message.source_id);
+        }
+        Ok(())
+    }
+
+    fn create_live_audio_source(&mut self, message: messages::CreateLiveAudioSource) -> Result<(), Misbehavior> {
+        let mut sources = self.audio_sources.borrow_mut();
+        if sources.contains_key(&message.audio_source_id) {
+            return Err(Misbehavior("Duplicate live audio source ID"));
+        }
+        if sources.len() >= MAXIMUM_AUDIO_SOURCES_PER_CLIENT {
+            // Each subscription to an unavailable source receives its own refusal.
+            return Ok(());
+        }
+        if let Some(source) = LiveAudioSource::create(self.event_loop.clone(), message.samples) {
+            sources.insert(message.audio_source_id, source);
+        }
+        Ok(())
+    }
+
+    fn destroy_live_audio_source(&mut self, message: messages::DestroyLiveAudioSource) -> Result<(), Misbehavior> {
+        self.audio_sources.borrow_mut().remove(&message.audio_source_id);
+        Ok(())
+    }
+
+    fn play_live_audio_source(&mut self, message: messages::PlayLiveAudioSource) -> Result<(), Misbehavior> {
+        let format = live_audio_format(message.sample_rate, message.channel_count)?;
+        if let Some(session) = self.find_playback_session(message.session_id) {
+            let sources = self.audio_sources.borrow();
+            session.play_live_audio_source(
+                message.source_id,
+                sources.get(&message.audio_source_id),
+                format,
+                message.label,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_live_picture_source(&mut self, message: messages::CreateLivePictureSource) -> Result<(), Misbehavior> {
+        let mut sources = self.picture_sources.borrow_mut();
+        if sources.contains_key(&message.picture_source_id) {
+            return Err(Misbehavior("Duplicate live picture source ID"));
+        }
+        if sources.len() >= MAXIMUM_PICTURE_SOURCES_PER_CLIENT {
+            return Err(Misbehavior("Too many live picture sources"));
+        }
+        sources.insert(
+            message.picture_source_id,
+            LivePictureSource::new(self.event_loop.clone()),
+        );
+        Ok(())
+    }
+
+    fn set_live_picture_source_feed(&mut self, message: messages::SetLivePictureSourceFeed) -> Result<(), Misbehavior> {
+        if let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id) {
+            source.set_feed(self.event_loop.clone(), message.pictures);
+        }
+        Ok(())
+    }
+
+    fn destroy_live_picture_source(&mut self, message: messages::DestroyLivePictureSource) -> Result<(), Misbehavior> {
+        self.picture_sources.borrow_mut().remove(&message.picture_source_id);
+        Ok(())
+    }
+
+    fn add_black_picture_to_live_picture_source(
+        &mut self,
+        message: messages::AddBlackPictureToLivePictureSource,
+    ) -> Result<(), Misbehavior> {
+        let size = message.size;
+        if size.is_empty() || video_frame_exceeds_limits(size.width() as u64, size.height() as u64) {
+            return Err(Misbehavior("Invalid black picture size"));
+        }
+        if let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id) {
+            source.add_black_picture(size);
+        }
+        Ok(())
+    }
+
+    fn create_audio_encoder(&mut self, message: messages::CreateAudioEncoder) -> Result<(), Misbehavior> {
+        let mut encoders = self.audio_encoders.borrow_mut();
+        if encoders.contains_key(&message.encoder_id) {
+            return Err(Misbehavior("Duplicate audio encoder ID"));
+        }
+        if message.codec_id != CodecID::Opus {
+            return Err(Misbehavior("Unsupported audio encoder codec"));
+        }
+        if encoders.len() < MAXIMUM_AUDIO_ENCODERS_PER_CLIENT
+            && let Some(source) = self.audio_sources.borrow().get(&message.audio_source_id)
+            && let Some(encoder) = AudioEncoder::try_create(message.encoder_id, message.packets, self.weak_self.clone())
+        {
+            source.add_encoder(&encoder);
+            encoders.insert(message.encoder_id, encoder);
+        } else {
+            self.refuse_audio_encoder(message.encoder_id);
+        }
+        Ok(())
+    }
+
+    fn destroy_audio_encoder(&mut self, message: messages::DestroyAudioEncoder) -> Result<(), Misbehavior> {
+        self.audio_encoders.borrow_mut().remove(&message.encoder_id);
+        Ok(())
+    }
+
+    fn create_video_encoder(&mut self, message: messages::CreateVideoEncoder) -> Result<(), Misbehavior> {
+        let mut encoders = self.video_encoders.borrow_mut();
+        if encoders.contains_key(&message.encoder_id) {
+            return Err(Misbehavior("Duplicate video encoder ID"));
+        }
+        if encoders.len() >= MAXIMUM_VIDEO_ENCODERS_PER_CLIENT {
+            return Err(Misbehavior("Too many video encoders"));
+        }
+        if message.codec_id != CodecID::VP8 {
+            return Err(Misbehavior("Unsupported video encoder codec"));
+        }
+        let sources = self.picture_sources.borrow();
+        let source = sources.get(&message.picture_source_id);
+        let encoder = VideoEncoder::new(
+            message.encoder_id,
+            message.codec_id,
+            source,
+            self.connection.clone(),
+            self.event_loop.clone(),
+        );
+        encoders.insert(message.encoder_id, encoder);
+        Ok(())
+    }
+
+    fn destroy_video_encoder(&mut self, message: messages::DestroyVideoEncoder) -> Result<(), Misbehavior> {
+        self.video_encoders.borrow_mut().remove(&message.encoder_id);
+        Ok(())
+    }
+
+    fn request_video_encoder_keyframe(
+        &mut self,
+        message: messages::RequestVideoEncoderKeyframe,
+    ) -> Result<(), Misbehavior> {
+        if let Some(encoder) = self.video_encoders.borrow().get(&message.encoder_id) {
+            encoder.request_keyframe();
         }
         Ok(())
     }
@@ -977,9 +1077,13 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn run_source_buffer_append(&mut self, message: messages::RunSourceBufferAppend) -> Result<(), Misbehavior> {
+    fn run_source_buffer_append(
+        &mut self,
+        message: messages::RunSourceBufferAppend,
+        reply: Reply<messages::RunSourceBufferAppendResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
-            session.run_source_buffer_append(message.source_buffer_id, message.append_generation)?;
+            session.run_source_buffer_append(message.source_buffer_id, reply)?;
         }
         Ok(())
     }
@@ -997,9 +1101,10 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     fn remove_source_buffer_coded_frames(
         &mut self,
         message: messages::RemoveSourceBufferCodedFrames,
+        reply: Reply<messages::RemoveSourceBufferCodedFramesResponse>,
     ) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
-            session.remove_source_buffer_coded_frames(message.source_buffer_id, message.start, message.end);
+            session.remove_source_buffer_coded_frames(message.source_buffer_id, message.start, message.end, reply);
         }
         Ok(())
     }

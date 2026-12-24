@@ -11,48 +11,28 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, NativeFunction, Realm, Throw, Trace, Value, Vm, call};
+use libjs_rust::api::{
+    Gc, GcRefCell, MarkedVec, NativeFunction, OwnedExecutionContext, Realm, Throw, Trace, Value, Vm, call,
+};
 
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::window_or_worker_global_scope_from_global_object;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{OnceSteps, TaskSource, exception_value, queue_a_global_task};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::Event;
 
-unsafe extern "C" {
-    fn web_dom_run_abort_algorithm(algorithm: *mut c_void);
-}
-
-/// An abort algorithm of LibWeb's C++ code, a GC::Function<void()>.
-#[derive(Clone, Trace)]
-pub(crate) struct CppAbortAlgorithm(CppCell);
-
-impl CppAbortAlgorithm {
-    fn from_lent(algorithm: &LentCppCell<cpp_class::AbortAlgorithm>) -> Self {
-        Self(CppCell::from_lent(algorithm))
-    }
-
-    fn run(&self) {
-        // SAFETY: The algorithm is a live GC::Function<void()>.
-        unsafe { web_dom_run_abort_algorithm(self.0.as_ptr()) };
-    }
-}
-
 #[derive(Clone, Trace)]
 pub(crate) enum AbortAlgorithm {
-    Cpp(CppAbortAlgorithm),
     Rust(Gc<NativeFunction>),
-    /// Steps that run without an execution context of their own, as the abort algorithms of C++ code do.
+    /// Steps that run without an execution context of their own.
     Steps(OnceSteps),
 }
 
 impl AbortAlgorithm {
     fn run(&self, vm: &Vm) {
         match self {
-            Self::Cpp(algorithm) => algorithm.run(),
             Self::Rust(algorithm) => {
                 // NB: The algorithm cannot fail, but it can run into the abort of the script that it calls.
                 let result = call(vm, Value::from_object(*algorithm), Value::UNDEFINED, &[]);
@@ -200,6 +180,12 @@ impl AbortSignal {
     // https://dom.spec.whatwg.org/#run-the-abort-steps
     fn run_the_abort_steps(&self, vm: &Vm, realm: Gc<Realm>) {
         // 1. For each algorithm of signal’s abort algorithms: run algorithm.
+        // NB: An algorithm can reject a promise, which needs an execution context to run in, and a timeout's task has
+        //     none. Popping this one runs no microtask checkpoint, so the event fires before the promise's reactions.
+        let context = OwnedExecutionContext::create(0, 0, 0);
+        context.set_realm(Some(realm));
+        vm.push_execution_context(context.as_non_null());
+
         // NB: An algorithm can remove algorithms, including itself, so this looks up the next one after each runs.
         let mut previous = None;
         loop {
@@ -214,6 +200,7 @@ impl AbortSignal {
             algorithm.run(vm);
             previous = Some(id);
         }
+        assert_eq!(vm.pop_execution_context(), context.as_non_null());
 
         // 2. Empty signal’s abort algorithms.
         self.abort_algorithms.borrow_mut(vm).clear();
@@ -353,27 +340,4 @@ impl AbortSignal {
         // 5. Return resultSignal.
         result_signal
     }
-}
-
-/// Returns whether the signal is aborted.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_abort_signal_aborted(signal: &InterfaceCell) -> bool {
-    signal.object::<AbortSignal>().aborted()
-}
-
-/// Adds a C++ abort algorithm and returns its identifier if the signal accepts it.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_abort_signal_add_abort_algorithm(
-    signal: &InterfaceCell,
-    algorithm: &LentCppCell<cpp_class::AbortAlgorithm>,
-    id: &mut u64,
-) -> bool {
-    let vm = signal.vm();
-    let signal = signal.object::<AbortSignal>();
-    let algorithm = AbortAlgorithm::Cpp(CppAbortAlgorithm::from_lent(algorithm));
-    let Some(algorithm_id) = signal.add_abort_algorithm(vm, algorithm) else {
-        return false;
-    };
-    *id = algorithm_id;
-    true
 }

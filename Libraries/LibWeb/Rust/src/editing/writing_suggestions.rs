@@ -12,6 +12,8 @@
 //! The suggestion that shows and the requests whose answers are still to come hold their text nodes as traced members.
 //! Nothing borrows the state across a call into C++.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::node::NodeCell;
 use core::cell::RefCell;
 
 use ak::{Utf16String, Utf16StringUnits};
@@ -24,27 +26,25 @@ use crate::dom::element_core::{
     INPUT_TYPE_STATE_URL,
 };
 use crate::dom::hooks;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{units_equal, units_slice};
 use crate::editing::algorithms::is_html_element;
+use crate::editing::composition::is_composing;
 use crate::editing::document_editing::{
-    EDITING_SERVICE_INPUT_METHOD_COMPOSING, EDITING_SERVICE_WRITING_SUGGESTIONS,
-    EDITING_TASK_WRITING_SUGGESTION_REQUEST, EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK, caret_text_position,
-    editing_of, ensure_editing, host_outside_user_agent_shadow_trees, schedule_task, update_follows_caret,
+    EDITING_SERVICE_WRITING_SUGGESTIONS, EDITING_TASK_WRITING_SUGGESTION_REQUEST,
+    EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK, caret_text_position, editing_of, ensure_editing,
+    host_outside_user_agent_shadow_trees, schedule_task, update_follows_caret,
 };
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history::HeldNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_element;
 use crate::html::input_state;
-use crate::html::presentational_hints::{attribute, equals_ignoring_case};
+use crate::html::presentational_hints::attribute;
 use crate::layout::layout_changes;
-use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
+use crate::stage::{MainThread, OnMainThread};
 
 /// How much text on each side of the caret goes with a request, in UTF-16 code units.
 const CONTEXT_SIZE: usize = 512;
@@ -198,7 +198,7 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
     //         want text predicted in it either.
     let element_data = as_element(main_thread, element);
     if attribute(element_data, ak::fly_string_raw!("autocomplete"))
-        .is_some_and(|value| equals_ignoring_case(value.units(), "off"))
+        .is_some_and(|value| value.units().eq_ignore_ascii_case("off"))
     {
         return false;
     }
@@ -357,8 +357,8 @@ pub(crate) fn did_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef,
         });
         set_showing(main_thread, document, showing);
     }
-    // Committing a composition ends it, and did_end_input_method_composition() then sends the request.
-    if services & EDITING_SERVICE_INPUT_METHOD_COMPOSING != 0 {
+    // Committing a composition ends it, and did_end_composition() then sends the request.
+    if is_composing(document) {
         return 0;
     }
     schedule_request(suggestions)
@@ -379,7 +379,7 @@ pub(crate) fn did_change_text(document: NodeRef, text: NodeRef) -> bool {
     is_showing_in_text && schedule_selection_check(suggestions) != 0
 }
 
-pub(crate) fn did_end_input_method_composition(document: NodeRef, services: u8) -> u8 {
+pub(crate) fn did_end_composition(document: NodeRef, services: u8) -> u8 {
     if !writing_suggestions_available(services) {
         return 0;
     }
@@ -435,7 +435,7 @@ pub(crate) fn run_request(main_thread: &mut MainThread<'_>, document: NodeRef, s
     if !core::mem::take(&mut suggestions.state.borrow_mut().request_scheduled) {
         return;
     }
-    if !writing_suggestions_available(services) || services & EDITING_SERVICE_INPUT_METHOD_COMPOSING != 0 {
+    if !writing_suggestions_available(services) || is_composing(document) {
         return;
     }
     let Some(caret) = caret_text_position(main_thread, document) else {
@@ -478,10 +478,10 @@ pub(crate) fn run_request(main_thread: &mut MainThread<'_>, document: NodeRef, s
 
 /// A predicted continuation of the text around the caret: The text replaces the UTF-16 code units
 /// [replacement_start, replacement_start + replacement_length) of the text that was sent.
-struct Suggestion {
-    replacement_start: u32,
-    replacement_length: u32,
-    text: Utf16String,
+pub struct Suggestion {
+    pub replacement_start: u32,
+    pub replacement_length: u32,
+    pub text: Utf16String,
 }
 
 fn did_receive(main_thread: &mut MainThread<'_>, document: NodeRef, request_id: u64, suggestion: Option<Suggestion>) {
@@ -559,55 +559,22 @@ fn is_settled(document: NodeRef) -> bool {
     !state.request_scheduled && !state.selection_check_scheduled && state.requests.is_empty()
 }
 
-/// Hands the answer to the writing suggestion request `request_id` of `document` to its writing suggestions: none if
-/// `has_suggestion` is false, or else a suggestion whose text is the raw string `text`.
-///
-/// # Safety
-///
-/// The document must be live, `text` the raw value of a live string if `has_suggestion` is true, and the call must be
-/// made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_did_receive_writing_suggestion(
+/// Hands the answer to the writing suggestion request `request_id` of `document` to its writing suggestions.
+pub fn did_receive_writing_suggestion(
+    cx: impl OnMainThread,
     document: &NodeCell,
     request_id: u64,
-    has_suggestion: bool,
-    replacement_start: u32,
-    replacement_length: u32,
-    text: usize,
+    suggestion: Option<Suggestion>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let suggestion = has_suggestion.then(|| Suggestion {
-        replacement_start,
-        replacement_length,
-        // SAFETY: Guaranteed by the caller.
-        text: unsafe { Utf16String::from_raw_borrowed(text) },
-    });
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     did_receive(&mut main_thread, document, request_id, suggestion);
     update_follows_caret(document);
 }
 
-/// Tells the writing suggestions of `document` that an input method composition started, which drops the suggestion.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_did_start_input_method_composition(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    dismiss_suggestion(&mut main_thread, document);
-}
-
 /// Drops the writing suggestion that shows in `document`, if any.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_dismiss_writing_suggestion(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_editing_dismiss_writing_suggestion(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     dismiss_suggestion(&mut main_thread, document);
 }
 
@@ -630,36 +597,14 @@ pub(crate) fn is_showing(document: NodeRef) -> bool {
     suggestions_of(&document).and_then(showing_of).is_some()
 }
 
-/// Whether a writing suggestion shows in `document`, with what it would add as a new raw string in `remainder` if that
-/// is not null.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_showing_writing_suggestion(
-    document: &NodeCell,
-    remainder: Option<&mut usize>,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    let Some(showing) = suggestions_of(&document).and_then(showing_of) else {
-        return false;
-    };
-    if let Some(remainder) = remainder {
-        *remainder = showing.2.into_raw();
-    }
-    true
+/// What the writing suggestion that shows in `document` would add, if one does.
+pub fn showing_writing_suggestion(cx: impl OnMainThread, document: &NodeCell) -> Option<Utf16String> {
+    let document = crate::dom::bindings::node(cx, document);
+    let (_, _, remainder) = suggestions_of(&document).and_then(showing_of)?;
+    Some(remainder)
 }
 
 /// Whether the writing suggestions of `document` have nothing queued or in flight.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_writing_suggestions_are_settled(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    is_settled(document)
+pub fn writing_suggestions_are_settled(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    is_settled(crate::dom::bindings::node(cx, document))
 }

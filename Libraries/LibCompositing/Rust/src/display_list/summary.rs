@@ -206,6 +206,8 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         | T::CompositorNestedContextWheelRegion
         // The display list of a page holds none of the commands of the canvas 2D stream.
         | T::Canvas2DFillPath
+        | T::Canvas2DSolidFillPath
+        | T::Canvas2DSolidStrokePath
         | T::Canvas2DStrokePath
         | T::Canvas2DDrawGlyphRuns
         | T::Canvas2DClearRect
@@ -401,6 +403,8 @@ fn destination_blend(command_type: DisplayListCommandType, payload: &[u8]) -> Op
         | T::CompositorNestedContextWheelRegion
         // The display list of a page holds none of the commands of the canvas 2D stream.
         | T::Canvas2DFillPath
+        | T::Canvas2DSolidFillPath
+        | T::Canvas2DSolidStrokePath
         | T::Canvas2DStrokePath
         | T::Canvas2DDrawGlyphRuns
         | T::Canvas2DClearRect

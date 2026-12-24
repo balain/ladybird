@@ -17,7 +17,7 @@ notifications.getAll(): resolves {}
 notifications events: true
 contextMenus.onClicked: true
 commands.getAll(): resolves [{"name":"lock","description":"Lock the extension","shortcut":""}]
-commands.update(): rejects commands.update() is not supported
+commands.update(): rejects Unknown command "x"
 commands.onCommand: true
 windows.WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2
 windows.getCurrent(): the tab's window true, normal, normal, incognito false
@@ -97,7 +97,6 @@ browserSettings.zoomSiteSpecific: resolves {"value":true,"levelOfControl":"not_c
 browserSettings.verticalTabs.set(): resolves false
 browserAction.getTitle(): resolves "Basic"
 browserAction.getPopup(): resolves "moz-extension://c0ffee00-0000-4000-8000-000000000001/popup/popup.html?from=manifest"
-browserAction.openPopup(): rejects browserAction.openPopup() is not supported
 browserAction.onClicked: true
 pageAction.show(): resolves undefined
 pageAction.isShown(): resolves false

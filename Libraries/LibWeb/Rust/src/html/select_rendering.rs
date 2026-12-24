@@ -14,11 +14,17 @@
 //! each option a shadow tree of its own that shows its label.
 
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
+use crate::dom::entry_node::EntryNode;
+use crate::dom::entry_node::LentNode;
+use crate::dom::shadow_root::create_user_agent_shadow_root;
+use crate::dom::shadow_root::remove_shadow_root;
 use ak::Utf16StringUnits;
 use std::collections::HashMap;
 
+use crate::css::css_enums;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::dom::element::as_element;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_steps::ChildrenChangeKind;
@@ -28,7 +34,6 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::SelectPickerItem;
 use crate::dom::hooks::SelectPickerItemKind;
 use crate::dom::hooks::SelectStep;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::replace_all_data;
@@ -42,8 +47,10 @@ use crate::dom::remove::remove_all_children;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
+use crate::html::focus::meets_focusable_area_rendering_requirements;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::html_element::set_attribute_value;
+use crate::html::key_input::editing_host_focus_changed;
 use crate::html::option;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode, scroll_element_into_view};
@@ -107,7 +114,7 @@ fn append_div(main_thread: &mut MainThread<'_>, select: NodeRef, parent: NodeRef
     set_attribute_value(
         main_thread,
         div,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(style),
     );
     append(main_thread, parent, div);
@@ -145,7 +152,7 @@ fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, select: NodeRe
     }
 
     // NB: The slot of a list box is assigned manually. A drop-down box has no slot.
-    hooks::create_user_agent_shadow_root(main_thread, select, true);
+    create_user_agent_shadow_root(main_thread, select, true);
     populate_shadow_tree(main_thread, select);
 }
 
@@ -214,7 +221,7 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     set_attribute_value(
         main_thread,
         chevron_icon,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(
             "display: block; position: absolute; inset-inline-end: 0; top: calc(50% - 8px); width: 16px; height: 16px;",
         ),
@@ -225,13 +232,13 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     set_attribute_value(
         main_thread,
         chevron_svg,
-        ak::fly_string_raw!("xmlns"),
+        const { BorrowedString::constant("xmlns") },
         ak::Utf16String::from_utf8("http://www.w3.org/2000/svg"),
     );
     set_attribute_value(
         main_thread,
         chevron_svg,
-        ak::fly_string_raw!("viewBox"),
+        const { BorrowedString::constant("viewBox") },
         ak::Utf16String::from_utf8("0 0 24 24"),
     );
     append(main_thread, chevron_icon, chevron_svg);
@@ -240,13 +247,13 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     set_attribute_value(
         main_thread,
         chevron_path,
-        ak::fly_string_raw!("fill"),
+        const { BorrowedString::constant("fill") },
         ak::Utf16String::from_utf8("currentcolor"),
     );
     set_attribute_value(
         main_thread,
         chevron_path,
-        ak::fly_string_raw!("d"),
+        const { BorrowedString::constant("d") },
         ak::Utf16String::from_utf8("M7.41,8.58L12,13.17L16.59,8.58L18,10L12,16L6,10L7.41,8.58Z"),
     );
     append(main_thread, chevron_svg, chevron_path);
@@ -286,8 +293,21 @@ pub(crate) fn clone_selected_option_into_select_button(main_thread: &mut MainThr
     });
 }
 
+/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-select-element
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
+    !is_disabled_form_control(main_thread, select) && meets_focusable_area_rendering_requirements(main_thread, select)
+}
+
+pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, select: NodeRef, has_focus: bool) {
+    if has_focus {
+        hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead, None);
+    }
+    editing_host_focus_changed(main_thread, select, has_focus);
+}
+
 /// Has the button of `select` show its chevron icon, or hide it where the appearance of `select` is now none.
-fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appearance_is_none: bool) {
+pub(crate) fn computed_properties_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
     let core = select_core(&select);
     let (Some(chevron_icon), Some(inner_text)) = (
         element_of(&core.chevron_icon_element),
@@ -295,6 +315,13 @@ fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appeara
     ) else {
         return;
     };
+
+    let appearance_is_none = as_element(main_thread, select)
+        .installed_style()
+        .expect("the element has computed properties")
+        .computed_values()
+        .appearance()
+        == css_enums::appearance::NONE;
 
     // NB: This runs while the style engine's records are applied, and rewriting the shadow tree's declarations then
     //     makes the records of its elements stale. So they are only written when appearance flips.
@@ -310,7 +337,7 @@ fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appeara
     set_attribute_value(
         main_thread,
         chevron_icon,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(&format!(
             "display: {display}; position: absolute; inset-inline-end: 0; top: calc(50% - 8px); width: 16px; \
              height: 16px;"
@@ -319,7 +346,7 @@ fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appeara
     set_attribute_value(
         main_thread,
         inner_text,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(&format!(
             "flex: 1; min-width: 0; overflow: clip; text-overflow: inherit; margin-inline-end: {margin};"
         )),
@@ -376,7 +403,7 @@ pub(crate) fn size_or_multiple_attribute_changed(
         for index in 0..options.len() {
             let option = options.get(index);
             if option.shadow_root().is_some() {
-                hooks::select_step(main_thread, select, SelectStep::RemoveShadowRootOfOption, Some(option));
+                remove_shadow_root(main_thread, option);
             }
             option::option_core(&option).label_sizer_text.set(None);
         }
@@ -407,8 +434,7 @@ pub(crate) fn option_select_changed(main_thread: &mut MainThread<'_>, option: No
     if option.shadow_root().is_some()
         && !new_select.is_some_and(|select| select::renders_as_list_box(main_thread, select))
     {
-        let select = new_select.unwrap_or(option);
-        hooks::select_step(main_thread, select, SelectStep::RemoveShadowRootOfOption, Some(option));
+        remove_shadow_root(main_thread, option);
     }
     update_option_label_sizer_text(main_thread, option);
 }
@@ -424,7 +450,7 @@ fn update_option_list_box_label(main_thread: &mut MainThread<'_>, option: NodeRe
         return;
     }
 
-    let root = hooks::create_user_agent_shadow_root(main_thread, option, false);
+    let root = create_user_agent_shadow_root(main_thread, option, false);
     let label_text = create_text(main_thread, option, text);
     append(main_thread, root, label_text);
 }
@@ -538,7 +564,7 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
     set_attribute_value(
         main_thread,
         list_box,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(&format!(
             "block-size: {}em; overflow-x: hidden; overflow-y: auto;",
             f64::from(rows) * LIST_BOX_ROW_HEIGHT_IN_EM
@@ -754,7 +780,7 @@ fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
     }
     set_is_open(main_thread, select, false);
     select_core(&select).picker_options.clear();
-    hooks::select_step(main_thread, select, SelectStep::ClosePicker, None);
+    hooks::close_select_dropdown(main_thread, select);
 }
 
 /// The removing steps of select elements.
@@ -775,15 +801,6 @@ pub(crate) fn removing_steps(
 pub struct ShowPickerException {
     pub name: &'static str,
     pub message: &'static str,
-}
-
-fn meets_focusable_area_rendering_requirements(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
-    hooks::select_step(
-        main_thread,
-        select,
-        SelectStep::MeetsFocusableAreaRenderingRequirements,
-        None,
-    )
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
@@ -852,7 +869,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, select: Node
 
 /// Chooses the option of the item whose id is `id` of the drop-down box of `select`, which the page closed, where the
 /// user chose one.
-fn did_select_item(main_thread: &mut MainThread<'_>, select: NodeRef, id: Option<u32>) {
+pub(crate) fn did_select_item(main_thread: &mut MainThread<'_>, select: NodeRef, id: Option<u32>) {
     set_is_open(main_thread, select, false);
 
     let core = select_core(&select);
@@ -1258,34 +1275,22 @@ pub(crate) fn handle_key(
 
 /// Runs the default action of a mousedown event at `target`, a node of the list box of `select`, see
 /// SelectStep::ListenForListBoxMousedown.
-///
-/// # Safety
-///
-/// The element must be a live select element, `target` a live node or null, and the call must be made on the main
-/// thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_list_box_mousedown(
-    select: &NodeCell,
-    target: Option<&NodeCell>,
+pub extern "C" fn rust_html_select_list_box_mousedown(
+    select: EntryNode<'_>,
+    target: Option<&LentNode>,
     button: i16,
     modifiers: ListBoxModifiers,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
-    // SAFETY: The node is live.
-    let target = target.map(|target| unsafe { NodeRef::from_cell(target, &main_thread) });
+    let (mut main_thread, select) = select.enter();
+    let target = target.map(|target| target.hold(&main_thread));
     handle_list_box_mousedown(&mut main_thread, select, target, button, modifiers);
 }
 
 /// Builds the rows of the list box of `select` again, as the task that SelectStep::QueueListBoxUpdate queues.
-///
-/// # Safety
-///
-/// The element must be a live select element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_update_list_box(select: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
+pub extern "C" fn rust_html_select_update_list_box(select: EntryNode<'_>) {
+    let (mut main_thread, select) = select.enter();
     select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, false);
     if element_of(&select_core(&select).list_box_element).is_some() {
         update_list_box(&mut main_thread, select);
@@ -1293,14 +1298,9 @@ pub unsafe extern "C" fn rust_html_select_update_list_box(select: &NodeCell) {
 }
 
 /// Sends the items of the open drop-down box of `select` again, as the task that SelectStep::QueuePickerUpdate queues.
-///
-/// # Safety
-///
-/// The element must be a live select element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_update_picker(select: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
+pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
+    let (mut main_thread, select) = select.enter();
     select::set_flag(select, SELECT_PICKER_UPDATE_QUEUED, false);
     if !select::has_flag(select, SELECT_IS_OPEN) || select::renders_as_list_box(&main_thread, select) {
         return;
@@ -1313,40 +1313,10 @@ pub unsafe extern "C" fn rust_html_select_update_picker(select: &NodeCell) {
     request_the_picker(&mut main_thread, select);
 }
 
-/// Chooses the option of the item whose id is `id` of the drop-down box of `select`, which the page closed, where
-/// `has_id` says the user chose one.
-///
-/// # Safety
-///
-/// The element must be a live select element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_did_select_item(select: &NodeCell, has_id: bool, id: u32) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
-    did_select_item(&mut main_thread, select, has_id.then_some(id));
-}
-
-/// Has the button of `select` show or hide its chevron icon, as its computed appearance is none or not.
-///
-/// # Safety
-///
-/// The element must be a live select element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_appearance_changed(select: &NodeCell, appearance_is_none: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
-    appearance_changed(&mut main_thread, select, appearance_is_none);
-}
-
 /// Has the rendering of the select elements of `option` show its label, as text below one of its descendants changed.
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_label_may_have_changed(option: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
+pub extern "C" fn rust_html_option_label_may_have_changed(option: EntryNode<'_>) {
+    let (mut main_thread, option) = option.enter();
     option::update_selection_label(&mut main_thread, option);
 }
 
@@ -1355,6 +1325,7 @@ pub(crate) fn children_changed_steps(
     main_thread: &mut MainThread<'_>,
     select: NodeRef,
     kind: ChildrenChangeKind,
+    _: Option<NodeRef>,
     _: Option<NodeRef>,
 ) {
     // NB: A change to the data of a child of the select changes no option or optgroup child. The children changed steps

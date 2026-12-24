@@ -11,7 +11,6 @@
 #include <LibGC/Heap.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/ServiceWorkerGlobalScope.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortController.h>
@@ -30,6 +29,7 @@
 #include <LibWeb/HTML/Scripting/ModuleScript.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerDebugConsoleClient.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -53,8 +53,9 @@ static WeakPtr<ServiceWorkerHost>& fetch_event_host()
     return *host;
 }
 
-ServiceWorkerHost::ServiceWorkerHost(Web::ServiceWorker::ServiceWorkerStartRequest request)
+ServiceWorkerHost::ServiceWorkerHost(Web::ServiceWorker::ServiceWorkerStartRequest request, IPC::Reply<Web::ServiceWorker::RunServiceWorkerResult, Vector<String>> reply)
     : m_request(move(request))
+    , m_start_reply(move(reply))
 {
     fetch_event_host() = make_weak_ptr();
 }
@@ -65,7 +66,7 @@ void ServiceWorkerHost::start(GC::Ref<Web::Page> page)
 {
     m_page = page;
     set_up_service_worker_global_scope(page);
-    run_service_worker_from_its_script_resources(page);
+    run_service_worker_from_its_script_resources();
 }
 
 // https://w3c.github.io/ServiceWorker/#terminate-service-worker
@@ -96,9 +97,10 @@ void ServiceWorkerHost::terminate()
 void ServiceWorkerHost::run_closing_steps()
 {
     if (m_global_scope) {
-        m_global_scope->clear_map_of_active_timers();
-        m_global_scope->forcibly_close_all_event_sources();
-        Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_global_scope));
+        auto& global_settings_object = Web::HTML::relevant_settings_object(*m_global_scope);
+        Web::HTML::clear_map_of_active_timers(global_settings_object);
+        Web::HTML::forcibly_close_all_event_sources(global_settings_object);
+        Web::HTML::MessagePort::disentangle_ports_of_environment(global_settings_object);
         if (m_settings_object)
             Web::FileAPI::remove_entries_of_environment(*m_settings_object, *m_global_scope->page());
     }
@@ -196,7 +198,7 @@ void ServiceWorkerHost::set_up_service_worker_global_scope(GC::Ref<Web::Page> pa
 }
 
 // https://w3c.github.io/ServiceWorker/#setup-serviceworkerglobalscope
-bool ServiceWorkerHost::finish_setting_up_service_worker_global_scope(GC::Ref<Web::Fetch::Infrastructure::ResponseView> response)
+void ServiceWorkerHost::finish_setting_up_service_worker_global_scope(GC::Ref<Web::Fetch::Infrastructure::ResponseView> response)
 {
     auto& worker_global_scope = *m_global_scope;
 
@@ -211,14 +213,18 @@ bool ServiceWorkerHost::finish_setting_up_service_worker_global_scope(GC::Ref<We
 
     // 8.8. If the run CSP initialization for a global object algorithm returns "Blocked" when executed upon
     //      workerGlobalScope, set setupFailed to true and abort these steps.
+    // AD-HOC: The only directive with an initialization algorithm is sandbox, whose algorithm blocks a worker when the
+    //         directive sets the sandboxed scripts or the sandboxed origin browsing context flag. No browser blocks a
+    //         worker that way, and WPT expects a worker under such a policy to run with its own origin, so this blocks
+    //         nothing. See https://github.com/w3c/webappsec-csp/issues/279.
     // 8.9. Set globalObject to workerGlobalScope.
     // 9. Wait for globalObject is not null, or for setupFailed to be true.
     // 10. If setupFailed is true, then return null.
     // 11. Return globalObject.
-    return worker_global_scope.run_csp_initialization() != Web::ContentSecurityPolicy::Directives::Directive::Result::Blocked;
+    m_global_scope_is_set_up = true;
 }
 
-void ServiceWorkerHost::run_service_worker_from_its_script_resources(GC::Ref<Web::Page> page)
+void ServiceWorkerHost::run_service_worker_from_its_script_resources()
 {
     Optional<Web::ServiceWorker::ServiceWorkerScriptResource> main_script;
     Vector<Web::ServiceWorker::ServiceWorkerScriptResource> imported_scripts;
@@ -230,7 +236,7 @@ void ServiceWorkerHost::run_service_worker_from_its_script_resources(GC::Ref<Web
     }
     m_request.script_resources.clear();
     if (!main_script.has_value()) {
-        as<PageHost>(page->client()).did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
+        m_start_reply(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
         return;
     }
     // NB: The service worker's script resource map has the response of its own script too.
@@ -244,7 +250,7 @@ void ServiceWorkerHost::run_service_worker_from_its_script_resources(GC::Ref<Web
     m_global_scope->set_imported_script_resources(move(imported_scripts));
     auto response = Web::ServiceWorker::response_from_script_resource(*main_script);
     if (m_request.worker_type == Web::HTML::WorkerType::Module) {
-        run_module_service_worker(page, response, Core::ImmutableBytes::adopt(move(main_script->body)));
+        run_module_service_worker(response, Core::ImmutableBytes::adopt(move(main_script->body)));
         return;
     }
 
@@ -256,22 +262,18 @@ void ServiceWorkerHost::run_service_worker_from_its_script_resources(GC::Ref<Web
     //    the default script fetch options.
     auto script = Web::HTML::ClassicScript::create(main_script->url.to_byte_string(), source_text, *m_settings_object, main_script->url);
 
-    run_service_worker(page, script, response);
+    run_service_worker(script, response);
 }
 
 // https://w3c.github.io/ServiceWorker/#update-algorithm
 // AD-HOC: The graph of a module worker's script is fetched here, as the worker is run, and not by Update. An update
 //         that finds the worker's script unchanged fetches no graph.
 //         https://github.com/w3c/ServiceWorker/issues/1866
-void ServiceWorkerHost::run_module_service_worker(GC::Ref<Web::Page> page, GC::Ref<Web::Fetch::Infrastructure::ResponseView> response, Core::ImmutableBytes body)
+void ServiceWorkerHost::run_module_service_worker(GC::Ref<Web::Fetch::Infrastructure::ResponseView> response, Core::ImmutableBytes body)
 {
     // NB: The module scripts that the worker's script imports are fetched with the worker's environment settings
     //     object, whose policy container is that of the worker's script resource.
-    if (!finish_setting_up_service_worker_global_scope(response)) {
-        as<PageHost>(page->client()).did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
-        return;
-    }
-    m_global_scope_is_set_up = true;
+    finish_setting_up_service_worker_global_scope(response);
 
     // 7. Switching on job's worker type, run these substeps with the following options:
     //    -> "module"
@@ -280,26 +282,24 @@ void ServiceWorkerHost::run_module_service_worker(GC::Ref<Web::Page> page, GC::R
     // AD-HOC: The fetch client is the worker's environment settings object rather than job's client, which another
     //         process hosts, and which a worker that runs again has none of.
     auto perform_the_fetch_hook = m_global_scope->module_scripts_perform_the_fetch_hook(response, move(body));
-    Web::HTML::OnFetchScriptComplete on_complete = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, page, response), [](auto& host, auto& page, auto& response, GC::Ptr<Web::HTML::Script> script) -> void {
+    Web::HTML::OnFetchScriptComplete on_complete = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, response), [](auto& host, auto& response, GC::Ptr<Web::HTML::Script> script) -> void {
         // 8. If script is null or Is Async Module with script's record, script's base URL, and « » is true, then:
         //    1. Invoke Reject Job Promise with job and TypeError.
         // NB: The Hub rejects the job of a worker that does not run.
         auto* module_script = as_if<Web::HTML::ModuleScript>(script.ptr());
         if (!module_script || host->m_global_scope->is_async_module(*module_script)) {
-            as<PageHost>(page->client()).did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
+            host->m_start_reply(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
             return;
         }
-        host->run_service_worker(page, *script, response);
+        host->run_service_worker(*script, response);
     });
     Web::HTML::FetchClient fetch_client { GC::Ref<Web::HTML::EnvironmentSettingsObject> { *m_settings_object } };
     Web::HTML::fetch_module_worker_script_graph(m_request.worker.script_url, fetch_client, Web::Fetch::Infrastructure::Request::Destination::ServiceWorker, *m_settings_object, perform_the_fetch_hook, on_complete);
 }
 
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
-void ServiceWorkerHost::run_service_worker(GC::Ref<Web::Page> page, GC::Ref<Web::HTML::Script> script, GC::Ref<Web::Fetch::Infrastructure::ResponseView> response)
+void ServiceWorkerHost::run_service_worker(GC::Ref<Web::HTML::Script> script, GC::Ref<Web::Fetch::Infrastructure::ResponseView> response)
 {
-    auto& host = as<PageHost>(page->client());
-
     // 1. If serviceWorker is running, then return serviceWorker's start status.
     // 2. If serviceWorker's state is "redundant", then return failure.
     // 3. Assert: serviceWorker's start status is null.
@@ -314,11 +314,8 @@ void ServiceWorkerHost::run_service_worker(GC::Ref<Web::Page> page, GC::Ref<Web:
     //    3. Set serviceWorker's global object to workerGlobalScope.
     // NB: The worker's process sets the global object up when it starts, and finishes the setup with the response of
     //     the worker's script resource.
-    if (!m_global_scope_is_set_up && !finish_setting_up_service_worker_global_scope(response)) {
-        host.did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
-        return;
-    }
-    m_global_scope_is_set_up = true;
+    if (!m_global_scope_is_set_up)
+        finish_setting_up_service_worker_global_scope(response);
     auto& worker_global_scope = *m_global_scope;
 
     // 9. Obtain agent for workerGlobalScope's realm execution context, and run the following steps in that context:
@@ -388,7 +385,7 @@ void ServiceWorkerHost::run_service_worker(GC::Ref<Web::Page> page, GC::Ref<Web:
     // 11. If startFailed is true, then return failure.
     // 12. Return serviceWorker's start status.
     m_is_running = true;
-    host.did_run_service_worker(evaluation_status_is_normal ? Web::ServiceWorker::RunServiceWorkerResult::NormalCompletion : Web::ServiceWorker::RunServiceWorkerResult::AbruptCompletion, move(event_types_to_handle));
+    m_start_reply(evaluation_status_is_normal ? Web::ServiceWorker::RunServiceWorkerResult::NormalCompletion : Web::ServiceWorker::RunServiceWorkerResult::AbruptCompletion, event_types_to_handle);
     dispatch_waiting_fetch_events();
 }
 
@@ -482,11 +479,11 @@ void ServiceWorkerHost::report_pending_events()
     as<PageHost>(m_page->client()).did_change_service_worker_pending_events(has_pending_events);
 }
 
-void ServiceWorkerHost::dispatch_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, AK::Duration timeout)
+void ServiceWorkerHost::dispatch_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, AK::Duration timeout, IPC::Reply<bool> reply)
 {
-    if (!m_global_scope || m_lifecycle_event_in_flight.has_value())
+    if (!m_global_scope || m_lifecycle_reply.has_value())
         return;
-    m_lifecycle_event_in_flight = event;
+    m_lifecycle_reply = move(reply);
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm
     // 11.3.1. Queue a task task on installingWorker's event loop using the DOM manipulation task source to run the
@@ -508,27 +505,20 @@ void ServiceWorkerHost::dispatch_lifecycle_event(Web::ServiceWorker::ServiceWork
 
 void ServiceWorkerHost::lifecycle_event_finished(bool failed)
 {
-    auto event = m_lifecycle_event_in_flight.release_value();
     if (m_lifecycle_event_deadline_timer)
         m_lifecycle_event_deadline_timer->stop();
 
-    as<PageHost>(m_page->client()).did_finish_service_worker_lifecycle_event(event, !failed);
+    m_lifecycle_reply.release_value()(!failed);
 }
 
-void ServiceWorkerHost::skip_waiting_finished(Web::ServiceWorker::ServiceWorkerRequestId request_id)
+void ServiceWorkerHost::connect_fetch_channel(IPC::ChannelEnd<ServiceWorkerFetchServerEndpoint> end, Optional<Web::HTML::EnvironmentId> client, Optional<Web::HTML::EnvironmentId> script_request_client)
 {
-    if (m_global_scope)
-        m_global_scope->skip_waiting_finished(request_id);
-}
-
-void ServiceWorkerHost::connect_fetch_channel(IPC::TransportHandle handle, Optional<Web::HTML::EnvironmentId> client, Optional<Web::HTML::EnvironmentId> script_request_client)
-{
-    auto transport = handle.create_transport();
-    if (transport.is_error()) {
-        dbgln("Unable to take up a service worker fetch channel: {}", transport.error());
+    auto connection = end.connect<ServiceWorkerFetchConnection>(*this, move(client), move(script_request_client));
+    if (connection.is_error()) {
+        dbgln("Unable to take up a service worker fetch channel: {}", connection.error());
         return;
     }
-    m_fetch_connections.append(ServiceWorkerFetchConnection::construct(transport.release_value(), *this, move(client), move(script_request_client)));
+    m_fetch_connections.append(connection.release_value());
 }
 
 void ServiceWorkerHost::fetch_connection_closed(ServiceWorkerFetchConnection& connection)
@@ -616,16 +606,13 @@ bool ServiceWorkerHost::can_dispatch_fetch_events() const
     return m_is_running && m_request.worker.state == Web::ServiceWorker::ServiceWorkerState::Activated;
 }
 
-void ServiceWorkerHost::dispatch_fetch_event(ServiceWorkerFetchConnection& connection, Web::ServiceWorker::FetchEventId fetch_id, Web::ServiceWorker::FetchEventRequest request)
+void ServiceWorkerHost::dispatch_fetch_event(ServiceWorkerFetchConnection& connection, Web::ServiceWorker::FetchEventId fetch_id, Web::ServiceWorker::FetchEventRequest request, FetchEventReply reply)
 {
     if (fetch_event_in_flight(connection, fetch_id)) {
         connection.did_misbehave("A client sent a fetch event twice");
         return;
     }
-    auto fetch_event = make<FetchEventInFlight>();
-    fetch_event->connection = connection.make_weak_ptr<ServiceWorkerFetchConnection>();
-    fetch_event->fetch_id = fetch_id;
-    fetch_event->dispatch_id = ++m_next_fetch_dispatch_id;
+    auto fetch_event = make<FetchEventInFlight>(move(reply), connection.make_weak_ptr<ServiceWorkerFetchConnection>(), fetch_id, ++m_next_fetch_dispatch_id);
 
     // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
     // 15.1. If registration's navigation preload enabled flag is set then:
@@ -657,13 +644,12 @@ void ServiceWorkerHost::dispatch_waiting_fetch_events()
     //     handleFetchFailed to true.
     // 21. If respondWithEntered is false, then:
     //     4. Return null.
-    if ((m_settings_object && !m_is_running && !m_lifecycle_event_in_flight.has_value() && m_request.worker.state != Web::ServiceWorker::ServiceWorkerState::Parsed)
+    if ((m_settings_object && !m_is_running && !m_lifecycle_reply.has_value() && m_request.worker.state != Web::ServiceWorker::ServiceWorkerState::Parsed)
         || m_request.worker.state == Web::ServiceWorker::ServiceWorkerState::Redundant) {
         m_fetch_events.remove_all_matching([](auto const& fetch_event) {
             if (!fetch_event->request_waiting_for_dispatch.has_value())
                 return false;
-            if (auto connection = fetch_event->connection.strong_ref())
-                connection->async_fetch_event_settled(fetch_event->fetch_id, Web::ServiceWorker::FetchEventOutcome::Fallback, {}, {});
+            fetch_event->reply(Web::ServiceWorker::FetchEventOutcome::Fallback, {}, {});
             return true;
         });
         return;
@@ -821,7 +807,7 @@ ServiceWorkerHost::NavigationPreload* ServiceWorkerHost::navigation_preload_with
     return nullptr;
 }
 
-void ServiceWorkerHost::navigation_preload_settled(ServiceWorkerFetchConnection& connection, Web::ServiceWorker::FetchEventId fetch_id, Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::TransportHandle> body)
+void ServiceWorkerHost::navigation_preload_settled(ServiceWorkerFetchConnection& connection, Web::ServiceWorker::FetchEventId fetch_id, Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint>> body)
 {
     if (connection.client().has_value()) {
         connection.did_misbehave("A client sent the response of a navigation preload");
@@ -924,7 +910,7 @@ void ServiceWorkerHost::fetch_event_did_settle(u64 dispatch_id, Web::ServiceWork
     }
     VERIFY(response || outcome != Web::ServiceWorker::FetchEventOutcome::Response);
     if (outcome != Web::ServiceWorker::FetchEventOutcome::Response) {
-        connection->async_fetch_event_settled(fetch_event->fetch_id, outcome, {}, {});
+        fetch_event->reply(outcome, {}, {});
         forget_fetch_event(*fetch_event);
         return;
     }
@@ -939,7 +925,7 @@ void ServiceWorkerHost::fetch_event_did_settle(u64 dispatch_id, Web::ServiceWork
     //     internal response.
     VERIFY((response->unsafe_response()->body() != nullptr) == (response_body_reader != nullptr));
     if (!response_body_reader) {
-        connection->async_fetch_event_settled(fetch_event->fetch_id, outcome, descriptor, {});
+        fetch_event->reply(outcome, descriptor, {});
         forget_fetch_event(*fetch_event);
         return;
     }
@@ -957,13 +943,13 @@ void ServiceWorkerHost::fetch_event_did_settle(u64 dispatch_id, Web::ServiceWork
     });
     if (started.is_error()) {
         dbgln("Unable to set up the channel of a service worker's response body: {}", started.error());
-        connection->async_fetch_event_settled(fetch_event->fetch_id, Web::ServiceWorker::FetchEventOutcome::NetworkError, {}, {});
+        fetch_event->reply(Web::ServiceWorker::FetchEventOutcome::NetworkError, {}, {});
         forget_fetch_event(*fetch_event);
         return;
     }
     fetch_event->response_body = started.value().source;
     report_pending_events();
-    connection->async_fetch_event_settled(fetch_event->fetch_id, outcome, descriptor, move(started.value().reader_end));
+    fetch_event->reply(outcome, descriptor, move(started.value().reader_end));
 }
 
 void ServiceWorkerHost::cancel_fetch(ServiceWorkerFetchConnection& connection, Web::ServiceWorker::FetchEventId fetch_id, Optional<ByteBuffer> serialized_abort_reason)

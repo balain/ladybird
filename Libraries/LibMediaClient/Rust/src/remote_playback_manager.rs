@@ -18,7 +18,6 @@ use libmedia_rust::decoder_error::DecoderError;
 use libmedia_rust::demuxer_scan_state::{CombinedScanState, DemuxerScanState};
 use libmedia_rust::gfx::Size;
 use libmedia_rust::media_source_extensions::MAXIMUM_SOURCE_BUFFERS_PER_PLAYBACK_SESSION;
-use libmedia_rust::media_source_extensions::source_buffer_processor::PublishedState;
 use libmedia_rust::media_time::MediaTimeReader;
 use libmedia_rust::media_timeline::MediaTimeline;
 use libmedia_rust::playback_debug_info::PlaybackDebugInfo;
@@ -553,27 +552,41 @@ impl RemotePlaybackManager {
         }
     }
 
-    pub fn seek(&self, timestamp: Duration, mode: SeekMode) {
+    pub fn seek(self: &Rc<Self>, timestamp: Duration, mode: SeekMode) {
         self.seek_timestamp.set(timestamp);
         self.advance_seek_request_id();
-        self.request_id_of_latest_seek.set(self.latest_seek_request_id.get());
+        let seek_request_id = self.latest_seek_request_id.get();
+        self.request_id_of_latest_seek.set(seek_request_id);
         if PLAYBACK_MANAGER_DEBUG {
             ak::dbgln!(
                 "RemotePlaybackManager({}): Requesting seek {} to {:?} ({}) in {}",
                 self.session_id,
-                self.latest_seek_request_id.get(),
+                seek_request_id,
                 timestamp,
                 mode,
                 self.state()
             );
         }
-        if self.can_send() {
-            self.send(media_server::messages::Seek {
+        let manager = Rc::downgrade(self);
+        let decide = move |decision| {
+            if let Some(manager) = manager.upgrade() {
+                manager.seek_decided(seek_request_id, decision);
+            }
+        };
+        if let Some(client) = self.client() {
+            let request = media_server::messages::Seek {
                 session_id: self.session_id,
-                seek_request_id: self.latest_seek_request_id.get(),
+                seek_request_id,
                 timestamp,
                 mode,
-            });
+            };
+            if let Err(unsent) = client.connection.call_local(request, move |result| {
+                decide(result.map_or(SeekDecision::Skip, |response| response.decision));
+            }) {
+                current_event_loop().deferred_invoke_local(move || unsent.fail());
+            }
+        } else {
+            current_event_loop().deferred_invoke_local(move || decide(SeekDecision::Skip));
         }
         let previous_state = self.state();
         self.seek_is_beginning.set(true);
@@ -1063,7 +1076,7 @@ impl RemotePlaybackManager {
         self.dispatch_seekable_ranges_change();
     }
 
-    pub(crate) fn seek_decided(&self, seek_request_id: u64, decision: SeekDecision) {
+    fn seek_decided(&self, seek_request_id: u64, decision: SeekDecision) {
         if seek_request_id != self.request_id_of_latest_seek.get() {
             return;
         }
@@ -1182,34 +1195,6 @@ impl RemotePlaybackManager {
     pub(crate) fn source_buffer_coded_frames_processed(&self, source_buffer_id: u64, group_end_timestamp: Duration) {
         if let Some(source_buffer) = self.find_source_buffer(source_buffer_id) {
             source_buffer.coded_frames_processed(group_end_timestamp);
-        }
-    }
-
-    pub(crate) fn source_buffer_append_completed(
-        &self,
-        source_buffer_id: u64,
-        append_generation: u64,
-        state: PublishedState,
-    ) {
-        if let Some(source_buffer) = self.find_source_buffer(source_buffer_id) {
-            source_buffer.append_completed(append_generation, state);
-        }
-    }
-
-    pub(crate) fn source_buffer_append_failed(
-        &self,
-        source_buffer_id: u64,
-        append_generation: u64,
-        state: PublishedState,
-    ) {
-        if let Some(source_buffer) = self.find_source_buffer(source_buffer_id) {
-            source_buffer.append_failed(append_generation, state);
-        }
-    }
-
-    pub(crate) fn source_buffer_removal_completed(&self, source_buffer_id: u64, state: PublishedState) {
-        if let Some(source_buffer) = self.find_source_buffer(source_buffer_id) {
-            source_buffer.removal_completed(state);
         }
     }
 }

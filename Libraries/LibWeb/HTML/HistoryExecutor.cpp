@@ -7,9 +7,9 @@
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -103,8 +103,7 @@ void HistoryExecutor::visit_edges(Cell::Visitor& visitor)
         visitor.visit(operation.value.on_complete);
         for (auto& job : operation.value.changing_navigable_jobs) {
             visitor.visit(job.value.continuation);
-            visitor.visit(job.value.populating_navigable);
-            visitor.visit(job.value.after_document_populated);
+            visitor.visit(job.value.awaiting_population);
         }
     }
 }
@@ -120,11 +119,6 @@ HistoryExecutor::HistoryOperationState* HistoryExecutor::find_history_operation(
 HistoryExecutor::HistoryOperationState& HistoryExecutor::ensure_history_operation(CrossProcessId operation_id)
 {
     return m_history_operations.ensure(operation_id);
-}
-
-CrossProcessId HistoryExecutor::request_history_operation(HistoryOperationParameters parameters)
-{
-    return request_history_operation(move(parameters), {});
 }
 
 CrossProcessId HistoryExecutor::request_history_operation(HistoryOperationParameters parameters, HistoryOperationState&& state)
@@ -198,7 +192,7 @@ void HistoryExecutor::traverse_the_history_by_delta(int delta, DOM::Document& so
 {
     // 1. Let sourceSnapshotParams and initiatorToCheck be null.
     // 2. Let userInvolvement be "browser UI".
-    // 3. If sourceDocument is given, then:
+    // 3. If sourceDocument is given:
     // NB: sourceDocument is always given here. The UI process traverses the history for the browser UI.
 
     // 1. Set sourceSnapshotParams to the result of snapshotting source snapshot params given sourceDocument.
@@ -208,15 +202,16 @@ void HistoryExecutor::traverse_the_history_by_delta(int delta, DOM::Document& so
     auto initiator_to_check = source_document.navigable();
 
     // 3. Set userInvolvement to "none".
-    auto user_involvement = UserNavigationInvolvement::None;
+    // NB: The Hub supplies this as it applies the step.
 
     // 4. Append the following session history traversal steps to traversable:
-    request_history_operation(
+    // NB: This page only needs a record of the operation if it gets a job.
+    auto& client = m_page->client();
+    client.page_did_request_history_operation(client.allocate_cross_process_id(),
         TraverseByDeltaHistoryOperationParameters {
             .delta = delta,
-            .initiator_to_check = initiator_to_check ? Optional<CrossProcessId> { initiator_to_check->id() } : OptionalNone {},
+            .initiator_to_check = initiator_to_check->id(),
             .source_snapshot_params = create_navigation_source_snapshot(*source_snapshot_params),
-            .user_involvement = user_involvement,
         });
 }
 
@@ -232,6 +227,11 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
     Optional<SessionHistoryEntryIdentity> entry_to_replace_identity;
     if (entry_to_replace)
         entry_to_replace_identity = session_history_entry_identity(*entry_to_replace);
+
+    // NB: Script can run between a directive state's creation and this, and the Hub requires a process to introduce
+    //     the IDs it allocates in order.
+    if (auto& directive_state = *target_entry->directive_state(); !directive_state.optional_cross_process_id().has_value())
+        directive_state.set_cross_process_id(m_page->client().allocate_cross_process_id());
 
     auto parameters = FinalizeSameDocumentNavigationHistoryOperationParameters {
         .navigable_id = target_navigable->id(),
@@ -253,29 +253,69 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-// NB: The UI process has each page hosting documents to check run this for them. The traversable's host is also given
-//     the target entry, and runs step 4 for the traversable.
-void HistoryExecutor::run_ui_beforeunload_check(Vector<CrossProcessId> navigable_ids, Optional<SessionHistoryEntryDescriptor> target_entry_descriptor, Optional<UserNavigationInvolvement> user_involvement_for_navigate_event, UnloadPromptShown unload_prompt_shown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> on_complete)
+void HistoryExecutor::run_ui_beforeunload_check(CrossProcessId check_id, Vector<CrossProcessId> document_ids, Optional<Utf16String> navigation_id, Optional<SessionHistoryEntryDescriptor> target_entry_descriptor, Optional<UserNavigationInvolvement> user_involvement_for_navigate_event, UnloadPromptShown unload_prompt_shown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> on_complete)
 {
-    GC::Ptr<LocalTraversableNavigable> traversable;
-    RefPtr<SessionHistoryEntry> target_entry;
-    // NB: The UI process asks for the traverse navigate event of the page it records as hosting the traversable. The
-    //     traversable can already be another process's here, a remote navigable, and then this page runs the check for
-    //     its own documents only.
+    Vector<GC::Root<LocalNavigable>> navigables;
+    navigables.ensure_capacity(document_ids.size());
+    for (auto document_id : document_ids) {
+        // The navigating document may already have been replaced here, either by a stand-in after a crash or
+        // by a document being activated when the navigation started. The navigation stays with its navigable.
+        bool is_navigation_target = navigation_id.has_value() && document_id == document_ids.first();
+        for (auto& navigable : all_local_navigables()) {
+            if (navigable.has_been_destroyed() || &navigable.page() != m_page.ptr())
+                continue;
+            auto document = navigable.active_document();
+            if (document && (is_navigation_target ? navigable.has_navigation_parked_for_population(*navigation_id) : document->optional_id() == document_id)) {
+                navigables.append(navigable);
+                break;
+            }
+        }
+        if (is_navigation_target && navigables.is_empty())
+            break;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    // NB: Only the last page, hosting the navigating document, can continue the navigation.
+    using Result = CheckIfUnloadingIsCanceledResult;
+    if (navigation_id.has_value()) {
+        if (navigables.is_empty() || !navigables.first()->active_window()) {
+            on_complete->function()(Result::CanceledByNavigate, unload_prompt_shown);
+            return;
+        }
+        auto& navigable = *navigables.first();
+        on_complete = GC::create_function(navigable.heap(), GC::captures(navigable, navigation_id.release_value(), on_complete), [](auto& navigable, auto& navigation_id, auto& on_complete, Result result, UnloadPromptShown shown) {
+            // 25.2. If unloadPromptCanceled is not "continue", or navigable's ongoing navigation is no longer navigationId:
+            if (result != Result::Continue) {
+                on_complete->function()(result, shown);
+                return;
+            }
+            if (navigable.has_been_destroyed() || !navigable.active_document() || !navigable.active_window() || navigable.ongoing_navigation() != navigation_id) {
+                on_complete->function()(Result::CanceledByNavigate, shown);
+                return;
+            }
+
+            // 25.3. Queue a global task on the navigation and traversal task source given navigable's active
+            //       window to abort a document and its descendants given navigable's active document.
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*navigable.active_window()), GC::create_function(navigable.heap(), GC::captures(*navigable.active_document()), [](auto& document) {
+                document.abort_a_document_and_its_descendants();
+            }));
+            on_complete->function()(result, shown);
+        });
+    }
+
+    auto state = GC::Heap::the().allocate<CheckUnloadingCanceledState>(*m_page, check_id, unload_prompt_shown, on_complete);
+
+    // The UI process sends a target entry only for step 4.3.4. The traversable may have changed hosts since then.
     if (target_entry_descriptor.has_value() && m_page->has_top_level_traversable()) {
-        if (auto* local_traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable())) {
-            traversable = local_traversable;
-            target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+        auto* traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable());
+        if (traversable && !traversable->has_been_destroyed() && traversable->active_window()) {
+            auto target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+            state->run_traversal_steps(*traversable, move(target_entry), user_involvement_for_navigate_event.value(), !navigables.is_empty());
+            return;
         }
     }
 
-    Vector<GC::Root<LocalNavigable>> navigables;
-    navigables.ensure_capacity(navigable_ids.size());
-    for (auto navigable_id : navigable_ids) {
-        if (auto navigable = local_navigable_with_id(navigable_id); navigable && !navigable->has_been_destroyed() && navigable->active_document())
-            navigables.append(*navigable);
-    }
-    check_if_unloading_is_canceled(*m_page, move(navigables), traversable, traversable, move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, on_complete);
+    state->fire_beforeunload(navigables);
 }
 
 static bool is_same_document_push_or_replace(Optional<Bindings::NavigationType> navigation_type, SessionHistoryEntry const& target_entry, DOM::Document const& displayed_document)
@@ -299,18 +339,18 @@ static void queue_apply_history_step_task(GC::Ref<LocalNavigable> navigable, GC:
     queue_a_task(Task::Source::NavigationAndTraversal, nullptr, navigable->active_document(), steps, Task::Priority::Normal, discard_steps);
 }
 
-bool HistoryExecutor::resume_history_navigation_population(CrossProcessId operation_id, NavigationPopulation&& population)
+void HistoryExecutor::resume_history_navigation_population(CrossProcessId operation_id, NavigationPopulation population, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete)
 {
     auto* operation = find_history_operation(operation_id);
-    if (!operation)
-        return false;
-    auto job = operation->changing_navigable_jobs.get(population.navigable_id);
-    if (!job.has_value() || !job->after_document_populated)
-        return false;
-    GC::Ref navigable = *exchange(job->populating_navigable, nullptr);
-    GC::Ref after_document_populated = *exchange(job->after_document_populated, nullptr);
-    run_population_steps(navigable, move(population), after_document_populated);
-    return true;
+    if (operation) {
+        auto job = operation->changing_navigable_jobs.get(population.navigable_id);
+        if (job.has_value() && job->awaiting_population) {
+            GC::Ref continuation = *exchange(job->awaiting_population, nullptr);
+            run_population_steps(*continuation->navigable, move(population), after_document_populated_steps(operation_id, continuation, on_complete));
+            return;
+        }
+    }
+    on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
 }
 
 void HistoryExecutor::enqueue_changing_navigable_continuation(CrossProcessId operation_id, GC::Ref<ChangingNavigableContinuationState> continuation, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete)
@@ -320,7 +360,7 @@ void HistoryExecutor::enqueue_changing_navigable_continuation(CrossProcessId ope
     else
         discard_pending_document(continuation);
 
-    on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Ready, continuation->update_only);
+    on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Ready, continuation->update_only, {});
 }
 
 // In both cases of step 12.8 of apply the history step, afterDocumentPopulated, for a changing navigable continuation.
@@ -371,8 +411,8 @@ void HistoryExecutor::run_population_steps(GC::Ref<LocalNavigable> navigable, Na
 NonnullRefPtr<SessionHistoryEntry> HistoryExecutor::claim_ui_target_entry(LocalNavigable& navigable, RefPtr<SessionHistoryEntry> local_target_entry, SessionHistoryEntryDescriptor target_entry_descriptor, Optional<Bindings::NavigationType> navigation_type, Optional<Utf16String> const& finalized_navigation_id, bool ongoing_navigation_is_traversal)
 {
     if (local_target_entry) {
-        apply_session_history_entry_descriptor_from_ui_process(*local_target_entry, target_entry_descriptor);
-        apply_session_history_document_state_descriptor_from_ui_process(*local_target_entry->document_state(), target_entry_descriptor.document_state);
+        apply_session_history_entry_descriptor_from_ui_process(*local_target_entry, target_entry_descriptor, navigable.active_session_history_entry());
+        apply_session_history_document_state_descriptor_from_ui_process(*local_target_entry->document_state(), target_entry_descriptor.document_state, navigable.active_session_history_entry());
     } else {
         local_target_entry = navigable.resolve_local_session_history_entry(move(target_entry_descriptor));
     }
@@ -392,14 +432,14 @@ NonnullRefPtr<SessionHistoryEntry> HistoryExecutor::claim_ui_target_entry(LocalN
     if (ongoing_navigation_is_traversal) {
         navigable.set_ongoing_navigation_without_informing_navigation_api(HTML::LocalNavigable::Traversal::Tag);
 
-        // AD-HOC: Only step 11 of navigate stops an iframe's lazy loading, but the update for a navigable's creation
+        // AD-HOC: Only step 12 of navigate stops an iframe's lazy loading, but the update for a navigable's creation
         //         also traverses a child that a repopulated document created, to the entry its restored nested history
         //         holds. That entry's document takes the place of the one the iframe's src would load, so the iframe
         //         stops lazy loading here too — or its lazy load resumption steps would navigate the restored
         //         document away once the iframe is scrolled into view.
         if (!navigation_type.has_value()) {
             if (auto container = navigable.container(); container && container->is_html_iframe_element())
-                static_cast<HTMLIFrameElement&>(*container).stop_lazy_loading();
+                DOM::RustFFI::rust_html_iframe_element_stop_lazy_loading(container.ptr());
         }
     } else if (finalized_navigation_id.has_value() && navigable.ongoing_navigation() == *finalized_navigation_id) {
         navigable.set_ongoing_navigation_without_informing_navigation_api(Empty {});
@@ -408,7 +448,7 @@ NonnullRefPtr<SessionHistoryEntry> HistoryExecutor::claim_ui_target_entry(LocalN
     return claimed_target_entry;
 }
 
-void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryDescriptor target_entry_descriptor, UserNavigationInvolvement user_involvement, Optional<Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete)
+void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryDescriptor target_entry_descriptor, UserNavigationInvolvement user_involvement, Optional<Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, HistoryStepPopulation population, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete)
 {
     auto& operation = ensure_history_operation(operation_id);
     // The job for the navigation this process finalizes takes the document it populated, and the entry a javascript: URL
@@ -425,7 +465,7 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
     //         leaves no active window to queue the task on.
     auto navigable = local_navigable_with_id(navigable_id);
     if (!navigable || navigable->has_been_destroyed() || !navigable->active_window()) {
-        on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false);
+        on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
         return;
     }
 
@@ -433,7 +473,7 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
 
     operation.changing_navigable_jobs.ensure(navigable_id);
 
-    queue_apply_history_step_task(*navigable, GC::create_function(heap(), GC::captures(*this, operation_id, navigation_type, user_involvement, needs_population, pending_document, move(claimed_target_entry), navigable, on_complete), [](auto& self, auto& operation_id, auto& navigation_type, auto& user_involvement, auto& needs_population, auto& pending_document, auto& claimed_target_entry, auto& navigable, auto& on_complete) {
+    queue_apply_history_step_task(*navigable, GC::create_function(heap(), GC::captures(*this, operation_id, navigation_type, user_involvement, population, pending_document, move(claimed_target_entry), navigable, on_complete), [](auto& self, auto& operation_id, auto& navigation_type, auto& user_involvement, auto& population, auto& pending_document, auto& claimed_target_entry, auto& navigable, auto& on_complete) {
         // 1. Let displayedEntry be navigable's active session history entry.
         auto displayed_entry = navigable->active_session_history_entry();
 
@@ -530,32 +570,30 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
             navigation->fire_a_traverse_navigate_event(*target_entry, user_involvement);
         }
 
-        auto after_document_populated = self.after_document_populated_steps(operation_id, *changing_navigable_continuation, on_complete);
-
-        // 8. If targetEntry's document is null, or targetEntry's document state's reload pending is true, then:
+        // 8. If targetEntry's document is null, or targetEntry's document state's reload pending is true:
         // NB: The UI process decides this, and runs the substeps but for step 4's snapshot of navigable's active document.
-        if (needs_population) {
+        if (population != HistoryStepPopulation::None) {
             auto* operation = self.find_history_operation(operation_id);
             if (!operation)
                 return;
             auto& job = operation->changing_navigable_jobs.ensure(navigable->id());
-            job.populating_navigable = navigable;
-            job.after_document_populated = after_document_populated;
+            job.awaiting_population = changing_navigable_continuation;
 
             // 4. If potentiallyTargetSpecificSourceSnapshotParams is null, then set it to the result of snapshotting source snapshot params given navigable's active document.
-            // NB: The UI process holds sourceSnapshotParams, and takes this snapshot if that is null.
-            auto active_document_source_snapshot_params = snapshot_source_snapshot_params(navigable->active_document());
+            Optional<NavigationSourceSnapshot> active_document_source_snapshot_params;
+            if (population == HistoryStepPopulation::SnapshotActiveDocument)
+                active_document_source_snapshot_params = create_navigation_source_snapshot(*snapshot_source_snapshot_params(navigable->active_document()));
 
             // 5. Set targetEntry's document state's reload pending to false.
             // NB: This process's copy of targetEntry, which the UI process clears in its session history.
             target_entry->document_state()->set_reload_pending(false);
             target_entry->document_state()->set_reload_bypasses_cache(false);
 
-            self.m_page->client().changing_navigable_history_job_reached_population(operation_id, navigable->id(), create_navigation_source_snapshot(*active_document_source_snapshot_params));
+            on_complete->function()({}, false, move(active_document_source_snapshot_params));
         }
         // Otherwise, run afterDocumentPopulated immediately.
         else {
-            after_document_populated->function()(nullptr);
+            self.after_document_populated_steps(operation_id, *changing_navigable_continuation, on_complete)->function()(nullptr);
         }
     }));
 }
@@ -569,7 +607,7 @@ void HistoryExecutor::populate_ui_history_entry_document(CrossProcessId operatio
     auto navigable_id = population.navigable_id;
     auto navigable = local_navigable_with_id(navigable_id);
     if (!navigable || navigable->has_been_destroyed() || !navigable->active_window()) {
-        on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false);
+        on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
         return;
     }
     operation.changing_navigable_jobs.ensure(navigable_id);

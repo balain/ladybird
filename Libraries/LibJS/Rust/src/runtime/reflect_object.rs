@@ -8,23 +8,26 @@ use libgc_api::Trace;
 
 use crate::bytecode::property_access::get_by_value_with_keyed_cache;
 use crate::gc::class::{GcCell, define_cell};
+use crate::interpreter::slow_paths::feedback::record_forwarded_call_from_native;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::function_object::RawNativeFunction;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::abstract_operations::{call_function_object, construct, create_argument_list_from_array_like};
+use crate::runtime::abstract_operations::{construct, length_of_array_like, throw_if_too_many_arguments};
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::function_prototype::is_native_function;
+use crate::runtime::function_prototype::{call_with_array_like, is_native_function, with_list_from_array_like};
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyLookupPhase, define_object_class,
 };
+use crate::runtime::object_constructor::{OwnPropertyKeyTypes, try_own_property_keys_without_running_code};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::{from_property_descriptor, to_property_descriptor};
@@ -42,12 +45,24 @@ define_object_class!(ReflectObject, extends: [Object], methods: {
     ..ORDINARY_OBJECT_METHODS
 });
 
-static APPLY_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::apply);
+pub(crate) static APPLY_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::apply);
+pub(crate) static CONSTRUCT_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::construct);
+pub(crate) static GET_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::get_prototype_of);
+pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::has);
+pub(crate) static GET_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::get);
+pub(crate) static IS_EXTENSIBLE_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::is_extensible);
+pub(crate) static DEFINE_PROPERTY_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::define_property);
+pub(crate) static OWN_KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ReflectObject::own_keys);
 
 impl ReflectObject {
     /// Whether the function is Reflect.apply (of any realm).
     pub fn is_apply_function(vm: &Vm, function: &RawNativeFunction) -> bool {
         is_native_function(vm, function, APPLY_FUNCTION)
+    }
+
+    /// Whether the function is Reflect.construct (of any realm).
+    pub fn is_construct_function(vm: &Vm, function: &RawNativeFunction) -> bool {
+        is_native_function(vm, function, CONSTRUCT_FUNCTION)
     }
 
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ReflectObject> {
@@ -69,19 +84,19 @@ impl ReflectObject {
             object.define_native_function(vm, realm, property_key, function, length, attr, None);
         };
         define_native_function(&names.apply, APPLY_FUNCTION, 3);
-        define_native_function(&names.construct, raw_native!(ReflectObject::construct), 2);
-        define_native_function(&names.defineProperty, raw_native!(ReflectObject::define_property), 3);
+        define_native_function(&names.construct, CONSTRUCT_FUNCTION, 2);
+        define_native_function(&names.defineProperty, DEFINE_PROPERTY_FUNCTION, 3);
         define_native_function(&names.deleteProperty, raw_native!(ReflectObject::delete_property), 2);
-        define_native_function(&names.get, raw_native!(ReflectObject::get), 2);
+        define_native_function(&names.get, GET_FUNCTION, 2);
         define_native_function(
             &names.getOwnPropertyDescriptor,
             raw_native!(ReflectObject::get_own_property_descriptor),
             2,
         );
-        define_native_function(&names.getPrototypeOf, raw_native!(ReflectObject::get_prototype_of), 1);
-        define_native_function(&names.has, raw_native!(ReflectObject::has), 2);
-        define_native_function(&names.isExtensible, raw_native!(ReflectObject::is_extensible), 1);
-        define_native_function(&names.ownKeys, raw_native!(ReflectObject::own_keys), 1);
+        define_native_function(&names.getPrototypeOf, GET_PROTOTYPE_OF_FUNCTION, 1);
+        define_native_function(&names.has, HAS_FUNCTION, 2);
+        define_native_function(&names.isExtensible, IS_EXTENSIBLE_FUNCTION, 1);
+        define_native_function(&names.ownKeys, OWN_KEYS_FUNCTION, 1);
         define_native_function(
             &names.preventExtensions,
             raw_native!(ReflectObject::prevent_extensions),
@@ -111,11 +126,11 @@ impl ReflectObject {
         }
 
         // 2. Let args be ? CreateListFromArrayLike(argumentsList).
-        let args = create_argument_list_from_array_like(vm, arguments_list)?;
-
         // 3. Perform PrepareForTailCall().
         // 4. Return ? Call(target, thisArgument, args).
-        call_function_object(vm, target.as_function(), this_argument, &args.values())
+        // NB: Function.prototype.apply takes the same steps for an argument list that is an object, and records the
+        //     call it forwards for the JIT.
+        call_with_array_like(vm, target, this_argument, arguments_list)
     }
 
     // 28.1.2 Reflect.construct ( target, argumentsList [ , newTarget ] ), https://tc39.es/ecma262/#sec-reflect.construct
@@ -139,15 +154,28 @@ impl ReflectObject {
         }
 
         // 4. Let args be ? CreateListFromArrayLike(argumentsList).
-        let args = create_argument_list_from_array_like(vm, arguments_list)?;
+        if !arguments_list.is_object() {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&arguments_list]);
+        }
+        let array_like = arguments_list.as_object();
+        let length = length_of_array_like(vm, &array_like)?;
+        throw_if_too_many_arguments(vm, length)?;
+        // NB: JIT code constructs ECMAScript functions through the runtime where the call feedback says the site
+        //     forwards to one. Their flag is one load, so other constructs pay no walk of their classes for it.
+        if new_target == target && target.as_object().is_ecmascript_function_object() {
+            record_forwarded_call_from_native(
+                vm,
+                target.as_cell(),
+                CallFeedbackForwarding::Construct,
+                usize::try_from(length).unwrap_or(usize::MAX),
+            );
+        }
 
         // 5. Return ? Construct(target, args, newTarget).
-        Ok(Value::from_object(construct(
-            vm,
-            target.as_function(),
-            &args.to_vec(),
-            Some(new_target.as_function()),
-        )?))
+        let object = with_list_from_array_like(vm, &array_like, length, |args| {
+            construct(vm, target.as_function(), args, Some(new_target.as_function()))
+        })??;
+        Ok(Value::from_object(object))
     }
 
     // 28.1.3 Reflect.defineProperty ( target, propertyKey, attributes ), https://tc39.es/ecma262/#sec-reflect.defineproperty
@@ -297,6 +325,14 @@ impl ReflectObject {
         }
 
         // 2. Let keys be ? target.[[OwnPropertyKeys]]().
+        if let Some(keys) = try_own_property_keys_without_running_code(
+            vm,
+            realm,
+            target.as_object(),
+            OwnPropertyKeyTypes::StringAndSymbol,
+        ) {
+            return Ok(keys);
+        }
         let keys = target.as_object().internal_own_property_keys(vm)?;
 
         // 3. Return CreateArrayFromList(keys).
@@ -338,14 +374,11 @@ impl ReflectObject {
         }
 
         // 4. Return ? target.[[Set]](key, V, receiver).
-        Ok(Value::from_bool(target.as_object().internal_set(
-            vm,
-            &key,
-            value,
-            receiver,
-            None,
-            PropertyLookupPhase::OwnProperty,
-        )?))
+        let result =
+            target
+                .as_object()
+                .internal_set(vm, &key, value, receiver, None, PropertyLookupPhase::OwnProperty)?;
+        Ok(Value::from_bool(result.succeeded()))
     }
 
     // 28.1.13 Reflect.setPrototypeOf ( target, proto ), https://tc39.es/ecma262/#sec-reflect.setprototypeof

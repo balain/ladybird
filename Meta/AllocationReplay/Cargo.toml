@@ -1,0 +1,22 @@
+[package]
+name = "allocation_replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+# After changing dependencies, regenerate the Flatpak sources:
+#   python3 Meta/CMake/flatpak/generate-cargo-sources.py
+[dependencies]
+ak = { path = "../../AK/Rust" }
+libc = "0.2"
+liballocator = { path = "../../Libraries/LibAllocator", default-features = false }
+rustc-demangle = "0.1"
+
+[build-dependencies]
+ladybird_build_support = { path = "../RustBuildSupport" }
+
+[lints]
+workspace = true

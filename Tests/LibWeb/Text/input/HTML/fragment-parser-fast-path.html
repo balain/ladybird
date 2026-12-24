@@ -128,6 +128,23 @@ test(() => {
     host.lastChild.firstChild.replaceData(1, 2, 'y');
     println(`Shared whitespace: ${JSON.stringify(host.firstChild.textContent)}, ${JSON.stringify(host.lastChild.textContent)}`);
 
+    const mixed = range.createContextualFragment('<div>before<span>inside</span>after</div>');
+    internals.gc();
+    const [before, middle, after] = mixed.firstChild.childNodes;
+    println(`Text parents: ${before.parentNode === mixed.firstChild}, ${after.parentNode === mixed.firstChild}`);
+    println(`Text siblings: ${before.previousSibling === null}, ${before.nextSibling === middle}, ${after.previousSibling === middle}, ${after.nextSibling === null}`);
+    println(`Element siblings: ${middle.previousSibling === before}, ${middle.nextSibling === after}`);
+    println(`Text roots: ${before.getRootNode() === mixed}, ${after.getRootNode() === mixed}`);
+
+    const repeated = range.createContextualFragment('<div><span>text</span><a href="#target">link</a><input type="checkbox" checked></div>'.repeat(256));
+    internals.gc();
+    const intact = Array.from(repeated.children).every(row =>
+        row instanceof HTMLDivElement && row.firstChild instanceof HTMLSpanElement && row.firstChild.firstChild.data === "text" &&
+        row.children[1] instanceof HTMLAnchorElement && row.children[1].hash === "#target" &&
+        row.lastChild instanceof HTMLInputElement && row.lastChild.checked
+    );
+    println("Repeated rows after GC: " + repeated.childElementCount + ", " + intact);
+
     class CustomInput extends HTMLInputElement {}
     customElements.define('fragment-parser-input', CustomInput, { extends: 'input' });
     host.innerHTML = '<input is="fragment-parser-input" value="custom">';

@@ -20,19 +20,20 @@ mod clock;
 pub(crate) mod devtools;
 mod document_host;
 mod owner;
-pub(crate) use owner::{
-    process_style, release_caches_of_style_layout_threads, release_unused_memory_of_style_layout_threads,
-};
+pub(crate) use owner::{process_style, release_unused_memory_of_style_layout_threads};
 mod wait;
 
-pub use clock::hover::FfiHoverPlanInputs;
-pub(crate) use clock::hover::{HoverPlan, StandardCursor, standard_cursor_for_css_cursor};
-pub(crate) use clock::hover::{inject_pointer_left_for_testing, inject_pointer_rest_for_testing};
+pub use clock::hover::{FfiHoverPlanInputs, FfiPageCursor, StandardCursor};
+pub(crate) use clock::hover::{HoverPlan, resolve_predefined_cursor, standard_cursor_for_css_cursor};
+pub(crate) use clock::hover::{
+    inject_pointer_for_testing, inject_pointer_left_for_testing, inject_pointer_rest_for_testing,
+    move_pointer_for_testing,
+};
 pub(crate) use clock::{ClockPlan, CommittedContent, CommittedFrame, LaneDelivery, SampledFrame};
 pub(crate) use clock::{
     FfiClockLaneState, FfiScrollOffset, clock_lane_is_coming_for_testing, clock_lane_state_for_testing,
-    inject_clock_tick_for_testing, presented_border_box_for_testing, presented_color_for_testing,
-    presented_compositor_animation_properties_for_testing, presented_opacity_for_testing,
+    inject_clock_tick_for_testing, mouse_event_is_outdated, presented_border_box_for_testing,
+    presented_color_for_testing, presented_compositor_animation_properties_for_testing, presented_opacity_for_testing,
     presented_scroll_offset_for_testing, selection_for_testing,
 };
 pub use document_host::DocumentHost;
@@ -212,7 +213,6 @@ impl RenderState {
         Owed {
             work: std::mem::take(&mut self.owed),
             deferred_inputs: self.engine_mut().take_moved_deferred_element_style_inputs(),
-            released_animation_overlay_records: self.engine_mut().take_released_animation_overlay_records(),
             released_style_nodes: self.engine_mut().take_released_style_nodes(),
             facts,
             selector_value_text_names,
@@ -233,31 +233,25 @@ impl RenderState {
         unsafe { self.engine.get_mut() }
     }
 
-    /// Installs the style records of `answer`, what a style job on this state answered, in the boxes of their
-    /// elements where the render side styles them as the host's install would, and notes in `answer` what it installed
-    /// and which boxes only the host styles.
-    pub(crate) fn install_styles(&mut self, answer: &mut crate::css::style::style_job::StyleJobAnswer) {
+    /// Install the style update in the boxes the render side styles. Mark the effects
+    /// that still need the host to style the boxes and return what was installed.
+    pub(crate) fn install_styles(
+        &mut self,
+        rows: &[crate::css::style::bridge::FfiStyleDelta],
+        effects: &mut [crate::css::style::pipeline::main_effects::InstalledElementEffects],
+    ) -> crate::layout::StyledRows {
         use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
         self.engine_mut().begin_reinheriting_for_install();
         let arena = self.arena.arena_mut();
-        answer.note_host_styled_boxes(arena);
         let work = OwedHostWork::default();
         arena.queue_box_presence();
-        let next_effects = std::cell::Cell::new(0);
-        let styled = arena.install_styles(HostCalls(&work), answer.rows(), |node| {
-            answer.element_install(node, &next_effects)
-        });
-        assert_eq!(
-            next_effects.get(),
-            answer.effects_count(),
-            "the rows and the effects of an installation stand in one order"
-        );
+        let styled = arena.install_styles(HostCalls(&work), rows, effects);
         let host_work = work.resolve(arena);
         self.engine_mut().end_reinheriting_for_install();
         if !host_work.is_empty() {
             self.owed.push(host_work);
         }
-        answer.note_styled(styled, self.arena.arena());
+        styled
     }
 
     /// The style engine, and the layout arena beside it.
@@ -323,7 +317,6 @@ pub(crate) struct Landing {
 pub(crate) struct Owed {
     work: Vec<crate::layout::tree_mutation::HostWorkDue>,
     deferred_inputs: Option<Vec<crate::css::style::engine_calls::DeferredInput>>,
-    released_animation_overlay_records: crate::css::style::ReleasedAnimationOverlayRecords,
     /// The style node identities the end of a transaction released, for the host to mint again.
     released_style_nodes: Vec<u32>,
     facts: StateFacts,
@@ -482,9 +475,10 @@ impl ArenaChange {
     }
 
     fn is_mint(&self) -> bool {
+        use crate::css::style::engine_calls::EngineWrite;
         matches!(
             self,
-            Self::Engine(crate::css::style::engine_calls::EngineWrite::MintStyleNodes(_))
+            Self::Engine(EngineWrite::MintStyleNodes(_) | EngineWrite::TextArrivals(_))
         )
     }
 
@@ -587,6 +581,9 @@ struct ChangeQueue {
     /// Whether a style write queued now is held: a style update flew, whose reactions the host has not begun to
     /// drain.
     holds_style: Cell<bool>,
+    /// Whether a publication queued now, and an engine write that goes with one, is held: the host published as it
+    /// drained the reactions of a style update, with a publication made beside the update still held.
+    holds_publications: Cell<bool>,
     /// The rows whose style record the writes queued set by name, where they write no other row's but anonymous rows'.
     styled_rows: RefCell<crate::css::style::fast_hash::FastSet<crate::layout::node_data::NodeSlotId>>,
     /// Whether the writes queued give anonymous rows their parent's style again.
@@ -686,22 +683,29 @@ impl ChangeQueue {
 
     /// Whether `change`, queued now, is held behind the drain of the reactions of the style update that flew.
     fn holds(&self, change: &ArenaChange) -> bool {
-        self.holds_style.get() && change.writes_style()
+        (self.holds_style.get() && change.writes_style())
+            || (self.holds_publications.get()
+                && matches!(change, ArenaChange::Engine(write) if write.goes_with_publications()))
     }
 
-    fn push(&self, change: ArenaChange, mut follow: impl FnMut(QueuedStyleChange<'_>)) {
+    /// Whether the host published as it drained the reactions of a style update, and the publication is held.
+    fn holds_publication_of_drain(&self) -> bool {
+        self.holds_publications.get()
+    }
+
+    fn push(&self, change: ArenaChange, follow: impl FnOnce(QueuedStyleChange<'_>)) {
         use crate::css::style::boundary::StyleChange;
         use crate::css::style::engine_calls::EngineWrite;
         use crate::layout::layout_changes::LayoutChange;
         use crate::painting::paint_changes::PaintChange;
-        let held = self.holds(&change);
+        let mut held = self.holds(&change);
         // NB: A publication holds the rows the host has written so far, and says which it wrote since the one before:
         //     the publications held or set aside before it, whose rows it holds, go ahead of it, with the style writes
-        //     they come with, or the engine reads their rows and hears of them only later.
+        //     they come with, or the engine reads their rows and hears of them only later. So one made while a style
+        //     update is drained waits behind those held beside the update, whose rows are the next update's input.
         if !held && change.is_publication() {
-            if self.held_style.borrow().iter().any(ArenaChange::is_publication) {
-                self.queue_held_style(&mut follow);
-            }
+            held = self.held_style.borrow().iter().any(ArenaChange::is_publication);
+            self.holds_publications.set(held);
             self.queue_style_set_aside_with_a_publication();
         }
         let mut queued = if held {
@@ -832,6 +836,7 @@ impl ChangeQueue {
 
     /// Queues the style writes held beside the transaction that flew behind the writes queued meanwhile.
     fn queue_held_style(&self, mut follow: impl FnMut(QueuedStyleChange<'_>)) {
+        self.holds_publications.set(false);
         let mut held = self.held_style.borrow_mut();
         held.iter().for_each(|change| self.enqueue(change, &mut follow));
         self.queued.borrow_mut().append(&mut held);
@@ -1008,11 +1013,7 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
                 let ((style, round), marks) = state.with_marks(marks, |state| {
                     state.apply(changes.drain(..));
                     match job {
-                        FrameJob::Style(job) => {
-                            let mut answer = job.run(state.engine_mut());
-                            state.install_styles(&mut answer);
-                            (Some(answer), None)
-                        }
+                        FrameJob::Style(job) => (Some(job.run(state)), None),
                         FrameJob::Round(round) if !stop.is_said() => (None, state.run_round(round)),
                         FrameJob::Round(_) => (None, None),
                     }
@@ -1096,9 +1097,13 @@ mod tests {
     fn a_mint_stays_ahead_of_what_is_written_of_its_nodes_as_writes_are_set_aside() {
         use crate::css::style::engine_calls::EngineWrite;
         use crate::css::style::tree::StyleNodeID;
-        let text = StyleNodeID::text(1);
-        let mint = || ArenaChange::Engine(EngineWrite::MintStyleNodes(Box::new([text.raw()])));
-        let retire = || ArenaChange::Engine(EngineWrite::RetireTexts(Box::new([text])));
+        let mint = || ArenaChange::Engine(EngineWrite::mint_element_for_test());
+        let write = || {
+            ArenaChange::Engine(EngineWrite::ElementUniqueNodeIds(Box::new([(
+                StyleNodeID::element(1),
+                42,
+            )])))
+        };
         let is_mint = |changes: Vec<ArenaChange>| changes.iter().map(ArenaChange::is_mint).collect::<Vec<_>>();
         let drained = |queue: &ChangeQueue| queue.drain(|changes| changes.collect::<Vec<_>>());
 
@@ -1106,7 +1111,7 @@ mod tests {
         let queue = ChangeQueue::default();
         queue.push(mint(), |_| {});
         queue.set_aside();
-        queue.push(retire(), |_| {});
+        queue.push(write(), |_| {});
         assert_eq!(is_mint(drained(&queue)), [true, false]);
         assert!(!queue.queue_set_aside());
         assert!(queue.queued.borrow().is_empty());
@@ -1114,7 +1119,7 @@ mod tests {
         // Nor does the mint wait with the writes set aside, which a publication can take ahead of those that stay.
         let queue = ChangeQueue::default();
         queue.push(mint(), |_| {});
-        queue.push(retire(), |_| {});
+        queue.push(write(), |_| {});
         queue.set_aside();
         let aside: Vec<_> = queue.set_aside.borrow().iter().map(ArenaChange::is_mint).collect();
         assert_eq!(aside, [false]);
@@ -1132,7 +1137,7 @@ mod tests {
             host.engine_memo().note_backing_element(StyleNodeID::element(1));
             host.publish_element_writes();
         };
-        host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes(Box::new([text.raw()]))));
+        host.queue_change(ArenaChange::Engine(EngineWrite::text_arrival_for_test(text)));
         host.queue_change(ArenaChange::Engine(EngineWrite::RetireTexts(Box::new([text]))));
         publish();
         host.set_writes_aside();

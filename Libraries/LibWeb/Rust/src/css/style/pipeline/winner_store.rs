@@ -10,9 +10,10 @@
 
 use super::super::*;
 use crate::css::cascaded_properties::{CascadedValues, WinningDeclaration};
-use crate::css::style_compute::{ExternalValueDependencies, RootFontReads};
+use crate::css::style_compute::ExternalValueDependencies;
 use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+pub(crate) use libweb_css_parser::css::style::pipeline::winner_store::*;
 
 pub(in crate::css::style) enum WinnerValue {
     Written {
@@ -36,63 +37,6 @@ pub(in crate::css::style) struct WinnerDeclaration {
     pub(in crate::css::style) origin: CascadeOrigin,
     /// The packed external value dependencies, filled in as the store indexes its declarations.
     dependencies: u32,
-}
-
-/// Set on a packed `ExternalValueDependencies` word that has been computed.
-pub(in crate::css::style) const DEPENDENCIES_COMPUTED: u32 = 1 << 31;
-
-/// The bits a packed `ExternalValueDependencies` word may set: those `pack_dependencies` sets.
-pub(in crate::css::style) const DEPENDENCY_BITS: u32 = DEPENDENCIES_COMPUTED | ((1 << 21) - 1);
-
-pub(in crate::css::style) fn pack_dependencies(dependencies: ExternalValueDependencies) -> u32 {
-    let ExternalValueDependencies {
-        uses_tree_counting_function,
-        container_relative_length_unit_mask,
-        has_unfixed_random_sharing,
-        uses_random_function,
-        needs_document_base_url,
-        may_need_style_sheet_resource_context,
-        inheritance_dependent,
-        root_font_reads,
-        font_metric_relative_length,
-        color_scheme_dependent,
-        device_pixel_ratio_dependent,
-        viewport_axes,
-    } = dependencies;
-    DEPENDENCIES_COMPUTED
-        | u32::from(container_relative_length_unit_mask)
-        | (u32::from(uses_tree_counting_function) << 8)
-        | (u32::from(has_unfixed_random_sharing) << 9)
-        | (u32::from(uses_random_function) << 10)
-        | (u32::from(needs_document_base_url) << 11)
-        | (u32::from(may_need_style_sheet_resource_context) << 12)
-        | (u32::from(inheritance_dependent) << 13)
-        | (u32::from(root_font_reads as u8) << 14)
-        | (u32::from(color_scheme_dependent) << 17)
-        | (u32::from(device_pixel_ratio_dependent) << 18)
-        | (u32::from(viewport_axes) << 19)
-        | (u32::from(font_metric_relative_length) << 16)
-}
-
-pub(in crate::css::style) fn unpack_dependencies(bits: u32) -> ExternalValueDependencies {
-    ExternalValueDependencies {
-        uses_tree_counting_function: bits & (1 << 8) != 0,
-        container_relative_length_unit_mask: (bits & 0xff) as u8,
-        has_unfixed_random_sharing: bits & (1 << 9) != 0,
-        uses_random_function: bits & (1 << 10) != 0,
-        needs_document_base_url: bits & (1 << 11) != 0,
-        may_need_style_sheet_resource_context: bits & (1 << 12) != 0,
-        inheritance_dependent: bits & (1 << 13) != 0,
-        root_font_reads: match (bits >> 14) & 0b11 {
-            0 => RootFontReads::None,
-            1 => RootFontReads::FontSize,
-            _ => RootFontReads::Metrics,
-        },
-        font_metric_relative_length: bits & (1 << 16) != 0,
-        color_scheme_dependent: bits & (1 << 17) != 0,
-        device_pixel_ratio_dependent: bits & (1 << 18) != 0,
-        viewport_axes: ((bits >> 19) & 0b11) as u8,
-    }
 }
 
 impl WinnerDeclaration {
@@ -356,8 +300,10 @@ impl CascadedValues for WinnerView<'_> {
         Some((
             declaration.value(self.engine),
             declaration.important,
-            u32::try_from(index).unwrap(),
-            self.resource_context(declaration).is_some(),
+            // drive_resource_contexts uses declaration order and skips the list when no value needs it.
+            self.store
+                .needs_resource_contexts
+                .then(|| u32::try_from(index).unwrap()),
             unpack_dependencies(declaration.dependencies),
         ))
     }
@@ -416,6 +362,13 @@ mod tests {
             };
             let first = store(property_id::FILL, url_value());
             assert_eq!(first.reads_no_resource_contexts(), can_reuse, "{url}");
+            let slot = first.view(&engine).winning_declaration(property_id::FILL).unwrap().2;
+            assert_eq!(slot, (!can_reuse).then_some(0));
+            let contexts = first.drive_resource_contexts(&engine);
+            assert!(
+                slot.and_then(|slot| contexts.get(slot as usize))
+                    .is_none_or(|context| !context.has_value)
+            );
         }
 
         let image_value = |base_url: &str, origin_clean| {
@@ -480,12 +433,13 @@ mod tests {
                 .collect(),
         );
         let view = store.view(&engine);
-        for property in properties {
+        for (index, property) in properties.into_iter().enumerate() {
+            assert_eq!(store.declaration(property).unwrap().0, index);
             let actual = view.winning_declaration(property).unwrap();
             let expected = owned.winning_declaration(property).unwrap();
             assert_eq!(
-                (actual.0.pointer(), actual.1, actual.2, actual.3),
-                (expected.0.pointer(), expected.1, expected.2, expected.3)
+                (actual.0.pointer(), actual.1, actual.2),
+                (expected.0.pointer(), expected.1, expected.2)
             );
             assert!(matches!(view.winning_origin(property), Some(CascadeOrigin::Author)));
         }

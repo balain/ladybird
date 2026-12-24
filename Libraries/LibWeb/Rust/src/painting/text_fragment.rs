@@ -189,27 +189,13 @@ pub(crate) fn for_each_fragment_of_nodes(
     node_slots: &[NodeSlotId],
     mut callback: impl FnMut(NodeSlotId, u32, &FragmentRecord) -> bool,
 ) {
-    // OPTIMIZATION: Up to this many fragments, a scan costs less than building an index would.
-    const MAX_FRAGMENTS_TO_SCAN: usize = 32;
-
     for &node in node_slots {
         let Some(block) = containing_block_paintable_of_node(layout_arena, node) else {
             continue;
         };
         let side_data = layout_arena.committed_side_data(block);
-        let fragments = side_data.fragments();
-        if fragments.len() <= MAX_FRAGMENTS_TO_SCAN {
-            for (index, fragment) in fragments.iter().enumerate() {
-                if fragment.layout_node == node && !callback(block, index as u32, fragment) {
-                    return;
-                }
-            }
-            continue;
-        }
-        for &index in side_data.fragment_indices_of(node) {
-            if !callback(block, index, &fragments[index as usize]) {
-                return;
-            }
+        if !side_data.for_each_fragment_of(node, |index, fragment| callback(block, index, fragment)) {
+            return;
         }
     }
 }
@@ -358,7 +344,9 @@ pub(crate) fn rect_for_selection_offsets_in_geometry<'geometry>(
             )
         };
         // NB: Trimmed RTL whitespace extends the fragment's logical end to the left.
-        if geometry().is_some_and(|geometry| geometry.is_rtl_before(length)) {
+        // NB: This asks the run rather than its geometry, which a selection over the whole fragment would otherwise
+        //     build and keep for the line's trailing whitespace alone.
+        if fragment.glyph_run.as_ref().is_some_and(|run| run.is_rtl_before(length)) {
             pixel_offset -= trimmed_advance_of(offsets.end);
         } else {
             pixel_offset += trimmed_advance_of(offsets.start);
@@ -399,25 +387,35 @@ pub(crate) fn glyph_rect_of_fragment_at(
     run: &crate::layout::inline_content::GlyphRunRecord,
     rect: CssPixelRect,
 ) -> CssPixelRect {
-    let glyph = run.bounding_box;
+    rect_of_glyphs_at(run.bounding_box, fragment.baseline, fragment.writing_mode, rect)
+}
+
+/// The rect of the glyphs bounded by `glyph`, from the start of their baseline, in the box `rect` of a text whose
+/// baseline is `baseline` from the line-over edge of the box.
+pub(crate) fn rect_of_glyphs_at(
+    glyph: libgfx_rust::FloatRect,
+    baseline: CssPixels,
+    writing_mode: u8,
+    rect: CssPixelRect,
+) -> CssPixelRect {
     let pixel = CssPixels::nearest_value_for_f32;
-    if is_horizontal(fragment) {
+    if writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB {
         CssPixelRect::new(
             rect.x + pixel(glyph.x),
-            rect.y + fragment.baseline + pixel(glyph.y),
+            rect.y + baseline + pixel(glyph.y),
             pixel(glyph.width),
             pixel(glyph.height),
         )
-    } else if runs_upwards(fragment) {
+    } else if writing_mode == crate::css::css_enums::writing_mode::SIDEWAYS_LR {
         CssPixelRect::new(
-            rect.x + fragment.baseline + pixel(glyph.y),
+            rect.x + baseline + pixel(glyph.y),
             rect.bottom() - pixel(glyph.x + glyph.width),
             pixel(glyph.height),
             pixel(glyph.width),
         )
     } else {
         CssPixelRect::new(
-            rect.right() - fragment.baseline - pixel(glyph.y + glyph.height),
+            rect.right() - baseline - pixel(glyph.y + glyph.height),
             rect.y + pixel(glyph.x),
             pixel(glyph.height),
             pixel(glyph.width),
@@ -452,6 +450,10 @@ pub(crate) fn rects_for_selection_offsets(
 ) -> Vec<CssPixelRect> {
     let rect = rect_for_selection_offsets(layout_arena, fragment, offsets);
     let length = fragment.length_in_code_units();
+    // OPTIMIZATION: The whole text of a fragment is drawn in one piece, which takes no geometry of its glyph run.
+    if offsets.start == 0 && offsets.end >= length {
+        return vec![rect];
+    }
     let extents = fragment.glyph_run.as_ref().map_or_else(Vec::new, |run| {
         run.cluster_geometry()
             .range_extents(offsets.start.min(length), offsets.end.min(length), length)

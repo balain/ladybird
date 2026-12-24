@@ -6,8 +6,10 @@
 
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::paint::text_decoration::TextDecorationSet;
+use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
 use crate::painting::record::trace::Observer;
 
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::svg_paint::svg_paint_color;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
@@ -362,19 +364,6 @@ fn compute_render_spans<O: Observer>(
         }
         let inherited_text = parent_style.inherited_text();
         let text_color = inherited_text.webkit_text_fill_color;
-        let base_shadows = || -> Vec<ShadowLayer> {
-            inherited_text
-                .text_shadow
-                .as_slice()
-                .iter()
-                .map(|shadow| ShadowLayer {
-                    color: shadow.color.resolve(parent_style.current_color()),
-                    offset_x: CssPixels::from_raw(shadow.offset_x),
-                    offset_y: CssPixels::from_raw(shadow.offset_y),
-                    blur_radius: CssPixels::from_raw(shadow.blur_radius),
-                })
-                .collect()
-        };
 
         let mut highlights = Vec::new();
         for layer in highlight_layers_for_fragment(recorder, fragment) {
@@ -392,7 +381,7 @@ fn compute_render_spans<O: Observer>(
                 start_code_unit: 0,
                 end_code_unit: fragment.length_in_code_units(),
                 text_color,
-                shadow_layers: base_shadows(),
+                shadow_layers: text_shadow_layers(parent_style),
                 highlights: Vec::new(),
                 decoration_color: None,
             });
@@ -416,7 +405,7 @@ fn compute_render_spans<O: Observer>(
                 start_code_unit: start,
                 end_code_unit: end,
                 text_color,
-                shadow_layers: base_shadows(),
+                shadow_layers: text_shadow_layers(parent_style),
                 highlights: Vec::new(),
                 decoration_color: None,
             };
@@ -475,7 +464,34 @@ fn compute_render_spans<O: Observer>(
             spans.push(span);
         }
     }
+    paint_highlight_decorations_of_compositions_once(recorder, spans.iter_mut().map(|span| (block, span)));
     spans
+}
+
+/// Leaves the decoration of each highlight of a horizontal-in-vertical composition to the first of `spans`, each with its
+/// block, that it covers there, as the decorations all go along the whole composition.
+fn paint_highlight_decorations_of_compositions_once<'spans, O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    spans: impl Iterator<Item = (NodeSlotId, &'spans mut RenderSpan)>,
+) {
+    let mut painted = Vec::new();
+    for (block, span) in spans {
+        if span.highlights.iter().all(|overlay| overlay.text_decoration.is_none()) {
+            continue;
+        }
+        let side = recorder.source.committed_side_data(block);
+        let fragment = &side.fragments()[span.fragment_index as usize];
+        if super::text_decoration::composition_decoration_box(recorder.source, block, fragment).is_none() {
+            continue;
+        }
+        for overlay in &mut span.highlights {
+            if painted.contains(&(block, overlay.highlight)) {
+                overlay.text_decoration = None;
+            } else {
+                painted.push((block, overlay.highlight));
+            }
+        }
+    }
 }
 
 pub(crate) struct GlyphRunEmission {
@@ -540,14 +556,33 @@ pub(crate) fn glyph_run_emission(
     fragment_device_rect: IntRect,
     scale: f64,
 ) -> GlyphRunEmission {
-    let bounds = run.bounding_box;
+    emission_of_glyphs(
+        run.bounding_box,
+        fragment.baseline,
+        fragment.writing_mode,
+        fragment_absolute_rect,
+        fragment_device_rect,
+        scale,
+    )
+}
+
+/// How to draw the glyphs bounded by `bounds`, from the start of their baseline, along text in the box
+/// `fragment_absolute_rect`, whose baseline is `baseline` from the line-over edge of the box.
+pub(crate) fn emission_of_glyphs(
+    bounds: libgfx_rust::FloatRect,
+    baseline: CssPixels,
+    writing_mode: u8,
+    fragment_absolute_rect: CssPixelRect,
+    fragment_device_rect: IntRect,
+    scale: f64,
+) -> GlyphRunEmission {
     let mut baseline_start = FloatPoint {
         x: (fragment_absolute_rect.x.to_float() as f64 * scale) as f32,
-        y: ((fragment_absolute_rect.y.to_float() + fragment.baseline.to_float()) as f64 * scale) as f32,
+        y: ((fragment_absolute_rect.y.to_float() + baseline.to_float()) as f64 * scale) as f32,
     };
     // https://drafts.csswg.org/css-writing-modes-4/#valdef-writing-mode-sideways-lr
     // "... and all text is typeset sideways, with the glyphs' tops facing left (the line-over side)."
-    let orientation = match fragment.writing_mode {
+    let orientation = match writing_mode {
         crate::css::css_enums::writing_mode::HORIZONTAL_TB => GlyphRunOrientation::Horizontal,
         crate::css::css_enums::writing_mode::SIDEWAYS_LR => GlyphRunOrientation::VerticalCounterclockwise,
         _ => GlyphRunOrientation::Vertical,
@@ -669,7 +704,8 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         let clip = PendingInlineClip::subtracting_path(&highlight_path, WindingRule::Nonzero);
         let clip_depth = recorder.recorder.ambient_inline_clip_depth();
         recorder.recorder.push_ambient_inline_clips(&[clip]);
-        paint_text_fragment(recorder, block, &normal_span, &[], true, None);
+        // NB: Its marks are left to each span, as the clip only takes out the highlighted text and not its marks.
+        paint_text_fragment(recorder, block, &normal_span, &[], true, false, None);
         recorder.recorder.truncate_ambient_inline_clips(clip_depth);
         stroked_highlights.insert(span.fragment_index);
     }
@@ -681,7 +717,7 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         if glyphs_were_painted {
             sets = sets.iter().filter_map(TextDecorationSet::lines_over_text).collect();
         }
-        paint_text_fragment(recorder, block, span, &sets, !glyphs_were_painted, None);
+        paint_text_fragment(recorder, block, span, &sets, !glyphs_were_painted, true, None);
     }
 
     let highlight_backdrop = recorder
@@ -740,7 +776,7 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
     {
         let sets =
             crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, block, span);
-        paint_text_fragment(recorder, block, span, &sets, true, None);
+        paint_text_fragment(recorder, block, span, &sets, true, true, None);
     }
 }
 
@@ -819,7 +855,7 @@ pub(crate) fn paint_search_text_ring<O: Observer>(
     recorder.recorder.paint_outer_box_shadow(
         PaintOuterBoxShadow {
             color,
-            blur_radius,
+            blur_radius: blur_radius as f32,
             device_content_rect: rect,
             content_corner_radii: CornerRadii::uniform(radius),
             shadow_rect,
@@ -907,6 +943,10 @@ pub(crate) fn paint_current_search_text_match<O: Observer>(
             matched_spans.push((block, span));
         }
     }
+    paint_highlight_decorations_of_compositions_once(
+        recorder,
+        matched_spans.iter_mut().map(|(block, span)| (*block, span)),
+    );
 
     let unscaled_transform = recorder.recorder.ambient_inline_transform();
     paint_current_match_backgrounds(recorder, background_rects);
@@ -919,7 +959,7 @@ pub(crate) fn paint_current_search_text_match<O: Observer>(
     for (block, span) in &matched_spans {
         let sets =
             crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, *block, span);
-        paint_text_fragment(recorder, *block, span, &sets, true, scale_transform);
+        paint_text_fragment(recorder, *block, span, &sets, true, true, scale_transform);
     }
     recorder.recorder.set_ambient_inline_transform(unscaled_transform);
 }
@@ -997,6 +1037,21 @@ fn highlight_rects<O: Observer>(
     text_fragment::rects_for_selection_offsets(recorder.source, fragment, offsets)
 }
 
+pub(crate) fn text_shadow_layers(style: ComputedValuesView<'_>) -> Vec<ShadowLayer> {
+    style
+        .inherited_text()
+        .text_shadow
+        .as_slice()
+        .iter()
+        .map(|shadow| ShadowLayer {
+            color: shadow.color.resolve(style.current_color()),
+            offset_x: CssPixels::from_raw(shadow.offset_x),
+            offset_y: CssPixels::from_raw(shadow.offset_y),
+            blur_radius: CssPixels::from_raw(shadow.blur_radius),
+        })
+        .collect()
+}
+
 pub(crate) fn text_shadow_layers_and_bounds(
     shadow_layers: &[ShadowLayer],
     fragment_device_rect: IntRect,
@@ -1008,7 +1063,7 @@ pub(crate) fn text_shadow_layers_and_bounds(
         .iter()
         .rev()
         .map(|layer| {
-            let blur_radius = converter.rounded_device_pixels(layer.blur_radius);
+            let blur_radius = converter.float_device_pixels(layer.blur_radius);
             let offset = FloatPoint {
                 x: layer.offset_x.to_float() * scale as f32,
                 y: layer.offset_y.to_float() * scale as f32,
@@ -1017,14 +1072,14 @@ pub(crate) fn text_shadow_layers_and_bounds(
                 x: offset.x.round() as i32,
                 y: offset.y.round() as i32,
             };
-            // Space around the painted text to allow it to blur.
-            let margin = blur_radius * 2;
-            shadows_bounding_rect = shadows_bounding_rect.united(IntRect::new(
-                fragment_device_rect.x + rounded_offset.x - margin,
-                fragment_device_rect.y + rounded_offset.y - margin,
-                fragment_device_rect.width + margin * 2,
-                fragment_device_rect.height + margin * 2,
-            ));
+            let margin = (blur_radius * 2.0).ceil() as i32;
+            let bounds = fragment_device_rect.inflated_edges(
+                margin - offset.y.floor() as i32,
+                margin + offset.x.ceil() as i32,
+                margin + offset.y.ceil() as i32,
+                margin - offset.x.floor() as i32,
+            );
+            shadows_bounding_rect = shadows_bounding_rect.united(bounds);
             TextShadowLayer {
                 offset,
                 rounded_offset,
@@ -1114,6 +1169,7 @@ fn paint_text_shadow<O: Observer>(
             GlyphRunForRecording {
                 font_smoothing,
                 font_id: FontResourceId(font_id),
+                horizontal_scale: run.horizontal_scale,
                 glyphs: run
                     .glyphs
                     .placed()
@@ -1126,6 +1182,34 @@ fn paint_text_shadow<O: Observer>(
             orientation,
             ForceDarkRole::None,
         );
+    };
+    let marks = EmphasisMarkRun::of(
+        recorder.source,
+        block,
+        span.fragment_index,
+        span.start_code_unit..span.end_code_unit,
+        None,
+    );
+    let mark_shadows = marks.map(|marks| {
+        let font_id = recorder.register_font(&marks.font);
+        let (emission, device_rect) = marks.emission(converter, scale);
+        let ink = converter.enclosing_device_rect(marks.ink_rect());
+        let (_, bounds) = text_shadow_layers_and_bounds(shadow_layers, ink, scale);
+        (marks, font_id, emission, device_rect, bounds)
+    });
+    let paint_mark_shadows = |recorder: &mut PaintRecorder<'_, O>, layers: &[TextShadowLayer]| {
+        if let Some((marks, font_id, emission, device_rect, bounds)) = &mark_shadows {
+            recorder.recorder.paint_text_shadow(
+                layers,
+                *bounds,
+                *device_rect,
+                emission.baseline_start,
+                marks.for_recording(*font_id),
+                scale,
+                emission.orientation,
+                ForceDarkRole::None,
+            );
+        }
     };
 
     // https://drafts.csswg.org/css-text-decor-4/#text-shadow-property
@@ -1155,12 +1239,13 @@ fn paint_text_shadow<O: Observer>(
         block,
         &shadowed_span,
     );
-    if decoration_sets.is_empty() {
+    if decoration_sets.is_empty() && mark_shadows.is_none() {
         paint_glyph_shadows(recorder, &layers);
     } else {
         let decoration_box = span_decoration_box(recorder.source, fragment, span);
         for layer in &layers {
             paint_glyph_shadows(recorder, std::slice::from_ref(layer));
+            paint_mark_shadows(recorder, std::slice::from_ref(layer));
             paint_decoration_shadow(
                 recorder,
                 block,
@@ -1199,7 +1284,7 @@ fn paint_decoration_shadow<O: Observer>(
             );
         }
     };
-    if layer.blur_radius <= 0 {
+    if layer.blur_radius <= 0.0 {
         paint_lines(recorder);
         return;
     }
@@ -1214,7 +1299,7 @@ fn paint_decoration_shadow<O: Observer>(
         ink_bounds = ink_bounds.united(recorder.converter.enclosing_device_rect(bounds));
     }
     // NB: A blur reaches about three standard deviations, which is one and a half blur radii.
-    let margin = layer.blur_radius * 2;
+    let margin = (layer.blur_radius * 2.0).ceil() as i32;
     let clip_rect = IntRect::new(
         ink_bounds.x + layer.rounded_offset.x - margin,
         ink_bounds.y + layer.rounded_offset.y - margin,
@@ -1224,17 +1309,29 @@ fn paint_decoration_shadow<O: Observer>(
     // https://drafts.csswg.org/css-backgrounds-3/#shadow-blur
     // [...] the resulting shadow must approximate [...] the image that would be generated by applying to the shadow a
     // Gaussian blur with a standard deviation equal to half the blur radius.
-    let standard_deviation = layer.blur_radius as f32 / 2.0;
+    let standard_deviation = layer.blur_radius / 2.0;
     let group = recorder.recorder.begin_isolated_group();
     paint_lines(recorder);
+    finish_text_shadow_group(
+        recorder,
+        group,
+        clip_rect,
+        libgfx_rust::filter::Filter::gaussian_blur(standard_deviation, standard_deviation, None),
+    );
+}
+
+pub(crate) fn finish_text_shadow_group<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    group: crate::painting::display_list::recorder::OpenRecorderGroup,
+    clip_rect: IntRect,
+    filter: libgfx_rust::filter::Filter,
+) {
     recorder.recorder.finish_group_with_effects(
         group,
         crate::painting::display_list::recorder::IsolatedGroupEffects {
             clip_rect: clip_rect.to_float(),
             opacity: 1.0,
-            filter: Some(Arc::new(
-                libgfx_rust::filter::Filter::gaussian_blur(standard_deviation, standard_deviation, None).serialize(),
-            )),
+            filter: Some(Arc::new(filter.serialize())),
             compositing_and_blending_operator: libgfx_rust::CompositingAndBlendingOperator::Normal,
             mask_kind: libgfx_rust::MaskKind::Alpha,
         },
@@ -1261,6 +1358,7 @@ fn paint_text_fragment<O: Observer>(
     span: &RenderSpan,
     decoration_sets: &[crate::painting::record::paint::text_decoration::TextDecorationSet],
     draw_glyphs: bool,
+    draw_emphasis_marks: bool,
     inline_transform: Option<AffineTransform>,
 ) {
     if span.start_code_unit == span.end_code_unit {
@@ -1324,6 +1422,7 @@ fn paint_text_fragment<O: Observer>(
     let run_for_recording = || GlyphRunForRecording {
         font_smoothing,
         font_id: FontResourceId(font_id),
+        horizontal_scale: run.horizontal_scale,
         glyphs: run
             .glyphs
             .placed()
@@ -1400,12 +1499,42 @@ fn paint_text_fragment<O: Observer>(
 
     recorder.recorder.set_glyph_run_text(None);
 
+    if draw_emphasis_marks {
+        paint_emphasis_marks(recorder, block, span);
+    }
+
     paint_decorations(
         recorder,
         block,
         span,
         decoration_sets,
         TextDecorationSet::lines_over_text,
+    );
+}
+
+fn paint_emphasis_marks<O: Observer>(recorder: &mut PaintRecorder<'_, O>, block: NodeSlotId, span: &RenderSpan) {
+    let Some(marks) = EmphasisMarkRun::of(
+        recorder.source,
+        block,
+        span.fragment_index,
+        span.start_code_unit..span.end_code_unit,
+        (!span.highlights.is_empty()).then_some(Color(span.text_color)),
+    ) else {
+        return;
+    };
+    let scale = recorder.inputs.device_pixels_per_css_pixel;
+    let font_id = recorder.register_font(&marks.font);
+    let (emission, device_rect) = marks.emission(recorder.converter, scale);
+    recorder.recorder.draw_glyph_run(
+        emission.baseline_start,
+        marks.for_recording(font_id),
+        marks.color,
+        0.0,
+        device_rect,
+        scale,
+        emission.orientation,
+        emission.glyph_bounding_rect,
+        ForceDarkRole::Foreground,
     );
 }
 

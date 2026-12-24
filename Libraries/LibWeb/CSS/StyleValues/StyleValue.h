@@ -25,7 +25,6 @@
 #include <AK/kmalloc.h>
 #include <LibGfx/Color.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/CalculationResolutionContext.h>
 #include <LibWeb/CSS/Keyword.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/SerializationMode.h>
@@ -46,7 +45,7 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderImageSlice, border_image_slice, StyleValue)                 \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadius, border_radius, StyleValue)                          \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadiusRect, border_radius_rect, StyleValue)                 \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, CalculatedStyleValue)                     \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, StyleValue)                               \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorInterpolationMethod, color_interpolation_method, StyleValue) \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorScheme, color_scheme, StyleValue)                            \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Color, color, ColorStyleValue)                                    \
@@ -111,15 +110,6 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(URL, url, StyleValue)                                             \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ValueList, value_list, StyleValueList)
 
-// The facts of the element a value computes for, which Rust asks for only when a value needs them. The pointers in
-// the FFI form point at this, which must outlive their use.
-struct ElementFactsForRust {
-    Length::ResolutionContext const* length_resolution_context { nullptr };
-    Optional<DOM::AbstractElement> abstract_element;
-
-    StyleValueFFI::FfiElementFacts to_ffi() const;
-};
-
 // The computed style a <color> resolves against, named by its InheritedUIValues and InheritedTextValues group
 // payloads: Rust reads the used color-scheme and the color currentcolor names from them. Default-constructed, it
 // names no style.
@@ -182,8 +172,6 @@ public:
     bool is_revert_rule() const { return to_keyword() == Keyword::RevertRule; }
     bool is_unset() const { return to_keyword() == Keyword::Unset; }
 
-    ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
-
     Optional<Color> to_color(ColorResolutionStyle) const;
     Keyword to_keyword() const;
 
@@ -210,7 +198,6 @@ public:
     Utf16String to_utf16_string(SerializationMode) const;
     void serialize(StringBuilder&, SerializationMode) const;
     void serialize(Utf16StringBuilder&, SerializationMode) const;
-    StyleValueVector subdivide_into_iterations(PropertyNameAndID const&) const;
 
     bool equals(StyleValue const& other) const;
 
@@ -219,10 +206,6 @@ public:
         return this->equals(other);
     }
 
-    // https://drafts.css-houdini.org/css-properties-values-api/#computationally-independent
-    // A property value is computationally independent if it can be converted into a computed value using only the value
-    // of the property on the element, and "global" information that cannot be changed by CSS.
-    bool is_computationally_independent() const;
     bool color_depends_on_context() const;
 
     bool contains_anchor_function() const;
@@ -253,7 +236,6 @@ struct StyleValueWithDefaultOperators : public StyleValue {
     using Base = StyleValue;
 };
 
-double number_from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<double> percentage_basis);
 Utf16FlyString string_from_style_value(NonnullRefPtr<StyleValue const> const& style_value);
 
 }

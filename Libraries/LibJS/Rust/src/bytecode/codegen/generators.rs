@@ -20,7 +20,7 @@ use super::stream::OpenIterator;
 
 // Vm::resume_suspended_bytecode puts the completion in these slots. They hold until the next suspension.
 const RESUME_TYPE: Operand = Operand::register(Register::ACCUMULATOR);
-const RESUME_VALUE: Operand = Operand::register(Register::RETURN_VALUE);
+pub(super) const RESUME_VALUE: Operand = Operand::register(Register::RETURN_VALUE);
 
 fn jump_if_resumed_with(
     generator: &mut Generator<'_>,
@@ -30,18 +30,6 @@ fn jump_if_resumed_with(
 ) {
     let kind = generator.context.constants.add_i32(completion_type as i32);
     generator.emit_comparison_jump(BinaryOp::StrictlyEquals, RESUME_TYPE, kind, true_target, false_target);
-}
-
-/// A return through an async iterator close can suspend again before it returns the value.
-fn return_from_yield(generator: &mut Generator<'_>) {
-    let value = if generator.is_in_async_generator_function() {
-        let saved = generator.held_register();
-        generator.emit_mov(saved, RESUME_VALUE);
-        saved
-    } else {
-        RESUME_VALUE
-    };
-    generator.emit_exit(Exit::Return, value);
 }
 
 /// Emit a property access by a name of the iteration protocol, which is not "length".
@@ -104,7 +92,7 @@ pub(super) fn generate_yield_of_value(generator: &mut Generator<'_>, value: Oper
     generator.put(op::Throw { src: RESUME_VALUE });
 
     generator.bind_label(return_value_block);
-    return_from_yield(generator);
+    generator.emit_exit(Exit::Return, RESUME_VALUE);
 
     generator.bind_label(normal_block);
     RESUME_VALUE
@@ -133,6 +121,7 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand) -> Operand
         GetIteratorMode::Sync
     } as u8;
     let cache = generator.next_property_lookup_cache();
+    let keyed_feedback = generator.next_keyed_feedback();
     generator.put(op::GetIterator {
         dst_iterator_object: iterator,
         dst_iterator_next: next_method,
@@ -141,6 +130,7 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand) -> Operand
         iterable: value,
         mode,
         cache,
+        keyed_feedback,
     });
 
     // 7. Let _received_ be NormalCompletion(*undefined*).
@@ -300,7 +290,7 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand) -> Operand
         generate_await_of_value(generator, RESUME_VALUE);
     }
     // 3. Return ReturnCompletion(_receivedValue_).
-    return_from_yield(generator);
+    generator.emit_exit(Exit::Return, RESUME_VALUE);
 
     generator.bind_label(return_is_defined_block);
 

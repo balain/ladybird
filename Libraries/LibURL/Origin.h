@@ -17,6 +17,14 @@ namespace URL {
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
 class Origin {
 public:
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-tuple
+    struct Tuple {
+        Optional<String> scheme;
+        Host host;
+        Optional<u16> port;
+        Optional<Host> domain;
+    };
+
     struct OpaqueData {
         enum class Type : u8 {
             Standard,
@@ -27,14 +35,26 @@ public:
 
         Nonce nonce;
         Type type;
+
+        // https://whatpr.org/html/13110/browsers.html#concept-origin-precursor
+        Optional<Tuple> precursor {};
     };
 
     explicit Origin(OpaqueData opaque_data)
-        : m_state(opaque_data)
+        : m_state(move(opaque_data))
+    {
+    }
+
+    explicit Origin(Tuple tuple)
+        : m_state(move(tuple))
     {
     }
 
     static Origin create_opaque(OpaqueData::Type = OpaqueData::Type::Standard);
+
+    // https://whatpr.org/html/13110/browsers.html#create-an-opaque-origin
+    // NB: The nonce is generated unless one is given.
+    static Origin create_an_opaque_origin(Optional<Origin> const& source, OpaqueData::Type = OpaqueData::Type::Standard, Optional<OpaqueData::Nonce> nonce = {});
 
     Origin(Optional<String> const& scheme, Host const&, Optional<u16> port, Optional<Host> domain = {});
 
@@ -47,6 +67,10 @@ public:
     Optional<Host> domain() const { return m_state.get<Tuple>().domain; }
 
     OpaqueData const& opaque_data() const { return m_state.get<OpaqueData>(); }
+    Tuple const& tuple() const { return m_state.get<Tuple>(); }
+
+    // https://whatpr.org/html/13110/browsers.html#concept-origin-precursor
+    Optional<Origin> precursor_origin() const;
 
     // https://html.spec.whatwg.org/multipage/origin.html#same-origin
     bool is_same_origin(Origin const& other) const;
@@ -78,13 +102,6 @@ public:
     }
 
 private:
-    struct Tuple {
-        Optional<String> scheme;
-        Host host;
-        Optional<u16> port;
-        Optional<Host> domain;
-    };
-
     Variant<Tuple, OpaqueData> m_state;
 };
 

@@ -14,17 +14,16 @@
 #include <LibGC/Forward.h>
 #include <LibGC/Ptr.h>
 #include <LibURL/Origin.h>
-#include <LibWeb/Bindings/PerformanceNavigationTiming.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
-#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web::HTML {
 
@@ -65,9 +64,6 @@ struct NavigationParams : GC::Cell {
     // a policy container to use for the new Document
     RefPtr<PolicyContainer> policy_container;
 
-    // a referrer policy, used in the internal ancestor origin objects list creation steps
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
-
     // a NavigationTimingType used for creating the navigation timing entry for the new Document
     Bindings::NavigationTimingType navigation_timing_type { Bindings::NavigationTimingType::Navigate };
 
@@ -86,7 +82,6 @@ protected:
         DocumentInitialization initialization,
         GC::Ref<Fetch::Infrastructure::ResponseView> response,
         RefPtr<PolicyContainer> policy_container,
-        ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy,
         Bindings::NavigationTimingType navigation_timing_type,
         Optional<URL::URL> about_base_url)
         : id(move(id))
@@ -94,7 +89,6 @@ protected:
         , initialization(move(initialization))
         , response(response)
         , policy_container(policy_container)
-        , iframe_element_referrer_policy(iframe_element_referrer_policy)
         , navigation_timing_type(navigation_timing_type)
         , about_base_url(move(about_base_url))
     {

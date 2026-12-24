@@ -17,13 +17,10 @@ use super::index::StyleAtomID;
 use super::tree::StyleNodeID;
 use crate::dom::attributes;
 use crate::dom::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The part names of an element, see [`update_part_names`].
 #[derive(Default)]
@@ -231,23 +228,6 @@ pub(super) fn record_parts_of_subtree_changed(main_thread: &mut MainThread<'_>, 
             record_element_parts_changed(main_thread, node);
         }
     }
-}
-
-/// The part names of `element`, as the `count` fly strings at the returned address, which stay there until its `part`
-/// attribute next changes.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread, and the caller must not read the names after its `part`
-/// attribute changes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_element_part_names(element: &NodeCell, count: &mut usize) -> *const usize {
-    // SAFETY: Guaranteed by the caller.
-    let (_main_thread, element) = unsafe { main_thread_and_node(element) };
-    with_part_names(element, |names| {
-        *count = names.len();
-        names.as_ptr().cast()
-    })
 }
 
 /// Parses the part names of `element` and publishes the names it is exposed under as a part, as its `part` attribute

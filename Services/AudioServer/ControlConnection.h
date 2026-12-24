@@ -8,7 +8,10 @@
 
 #include <AudioServer/AudioServerControlClientEndpoint.h>
 #include <AudioServer/AudioServerControlEndpoint.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionFromClient.h>
+
+class AudioServerEndpoint;
 
 namespace AudioServer {
 
@@ -26,9 +29,8 @@ public:
 private:
     explicit ControlConnection(NonnullOwnPtr<IPC::Transport>);
 
-    virtual Messages::AudioServerControl::ConnectNewClientResponse connect_new_client(u64 tab_id) override;
+    virtual void connect_new_client(u64 tab_id, IPC::ChannelEnd<AudioServerEndpoint> client, IPC::Reply<> reply) override;
     virtual void set_capture_permission(u64 tab_id, bool granted) override;
-    virtual void capture_decided(u64 request_id, bool allowed) override;
     virtual void authorize_playback_group(u64 tab_id, Audio::PlaybackGroupId group) override;
     virtual void revoke_playback_group(u64 tab_id, Audio::PlaybackGroupId group) override;
     virtual void mute_playback_group(u64 tab_id, Audio::PlaybackGroupId group) override;

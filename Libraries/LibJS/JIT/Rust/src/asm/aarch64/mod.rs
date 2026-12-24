@@ -8,6 +8,7 @@
 
 mod extended;
 mod macro_assembler;
+mod stack_probes;
 #[cfg(test)]
 mod tests;
 
@@ -1295,11 +1296,27 @@ impl<'a> Assembler<'a> {
         self.emit(u32::from(imm16));
     }
 
+    /// `rev wd, wn` / `rev xd, xn`: reverses the order of the bytes.
+    pub fn rev(&mut self, width: Width, rd_: Gpr, rn_: Gpr) {
+        let opc = if width == Width::W64 { 0b11 } else { 0b10 };
+        self.emit(0x5ac0_0000 | sf(width) | (opc << 10) | rn(rn_) | rd(rd_));
+    }
+
     // Scalar double floating point.
 
     /// `fmov dd, dn`.
     pub fn fmov(&mut self, rd_: Fpr, rn_: Fpr) {
         self.emit(0x1e60_4000 | vn(rn_) | vd(rd_));
+    }
+
+    /// `fmov sd, wn` (bit copy).
+    pub fn fmov_single_from_gpr(&mut self, rd_: Fpr, rn_: Gpr) {
+        self.emit(0x1e27_0000 | rn(rn_) | vd(rd_));
+    }
+
+    /// `fmov wd, sn` (bit copy).
+    pub fn fmov_single_to_gpr(&mut self, rd_: Gpr, rn_: Fpr) {
+        self.emit(0x1e26_0000 | vn(rn_) | rd(rd_));
     }
 
     /// `fmov dd, xn` (bit copy). xn 31 is XZR.
@@ -1396,6 +1413,16 @@ impl<'a> Assembler<'a> {
     /// `fcvt sd, dn`: rounds a double to a float.
     pub fn fcvt_single_from_double(&mut self, rd_: Fpr, rn_: Fpr) {
         self.emit(0x1e62_4000 | vn(rn_) | vd(rd_));
+    }
+
+    /// `fcvt hd, dn`: rounds a double to a half.
+    pub fn fcvt_half_from_double(&mut self, rd_: Fpr, rn_: Fpr) {
+        self.emit(0x1e63_c000 | vn(rn_) | vd(rd_));
+    }
+
+    /// `fcvt dd, hn`: widens a half to a double.
+    pub fn fcvt_double_from_half(&mut self, rd_: Fpr, rn_: Fpr) {
+        self.emit(0x1ee2_c000 | vn(rn_) | vd(rd_));
     }
 
     /// `fcvtzs wd/xd, dn`: truncates toward zero, saturating; NaN gives 0.

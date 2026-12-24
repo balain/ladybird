@@ -38,7 +38,6 @@ class StyleEngine;
 
 // Settle a style-change boundary deferred by a geometry read before mutating a rule's declaration
 // block. Constructed sheets can have copies in multiple document engines.
-WEB_API void flush_deferred_style_change_events_for_rule(CSSRule&);
 
 // Translates DOM and CSSOM mutations into StyleEngine's typed semantic inputs.
 //
@@ -52,14 +51,8 @@ WEB_API void flush_deferred_style_change_events_for_rule(CSSRule&);
 WEB_API void record_document_tree_tracked(DOM::Document&);
 
 // The hover moves to the element `node` is, or is inside of, or off the document for none.
-void move_style_hover(DOM::Document&, GC::Ptr<DOM::Node> node);
 
 WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Layout::BegunRead const&);
-
-// A slottable's assigned slot is its parent in the flat tree, and a slot's name changing reassigns
-// it there without any DOM mutation. Nothing else says so: the element did not move, so no tree
-// delta carries it.
-WEB_API void record_element_assigned_slot_changed(DOM::Element&, DOM::Element* old_slot);
 
 // Called once every element of a shadow tree has recorded its own removal, so nothing still names
 // the root as a parent. A shadow root's identity follows its host's lifetime: keeping it across a
@@ -70,7 +63,8 @@ WEB_API void record_element_assigned_slot_changed(DOM::Element&, DOM::Element* o
 Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Element&);
 // Called where what an element gives the natural size of its replaced content moves.
 WEB_API void record_element_replaced_content_input(DOM::Element&);
-WEB_API bool record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
+WEB_API void record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
+WEB_API void publish_presentational_hints(DOM::Element&);
 // Publish the element's hints again, after something they are mapped from beside its own attributes moved.
 WEB_API void republish_presentational_hints(DOM::Element&);
 // Called where an effect takes keyframes or a target: ahead of the read that samples it, as an attr() in the keyframes

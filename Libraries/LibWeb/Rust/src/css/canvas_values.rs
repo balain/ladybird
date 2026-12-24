@@ -7,7 +7,6 @@
 //! The CSS values of a 2D canvas context: the colors, lengths and filters that its attributes are set to, parsed as
 //! the canvas parses them, and resolved against its canvas and its font.
 
-use core::ffi::c_void;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -15,19 +14,18 @@ use libcompositing_rust::filter_bytes::{FfiFilterFunction, FfiFilterFunctionKind
 use libgfx_rust::font::FrozenFontList;
 use libgfx_rust::{Color, ColorFilterType};
 
-pub use crate::css::absolutize::FfiElementFacts;
 use crate::css::absolutize::{
-    AbsolutizationContext, Absolutized, absolutize, absolutize_with_element_facts, number_from_value,
+    AbsolutizationContext, Absolutized, ElementFacts, absolutize, absolutize_with_element_facts, number_from_value,
 };
 use crate::css::calc::{
     resolve_calculated_length_without_context, resolve_calculated_number_without_context,
     resolve_calculated_percentage_without_context,
 };
 use crate::css::color_conversion;
-pub use crate::css::color_resolution::FfiColorResolutionStyle;
 use crate::css::color_resolution::{
     ColorResolutionInput, PREFERRED_COLOR_SCHEME_LIGHT, Rgba, resolve_color_for_interpolation, to_color,
 };
+pub use crate::css::computed_color::FfiColorResolutionStyle;
 use crate::css::computed_value_types::{InheritedTextValues, InheritedUIValues};
 use crate::css::css_enums::{font_style_keyword, keyword};
 use crate::css::css_pixels::CssPixels;
@@ -39,14 +37,14 @@ use crate::css::parser::value_parser::{
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style::bridge::{
-    FONT_RESOLUTION_FEATURE_INPUT_COUNT, FfiFontResolutionRequest, FfiHostHandle, FontResolutionFeatureInput,
+    FONT_RESOLUTION_FEATURE_INPUT_COUNT, FfiHostHandle, FontResolutionFeatureInput, FontResolutionRequest,
     FontSizeAdjustKind,
 };
-use crate::css::style::resolve_font_taking_reference;
-pub use crate::css::style_compute::FfiLengthResolutionContext;
+use crate::css::style::{FontRequest, PublishedFontFaces, ResolvedFor};
 use crate::css::style_compute::{
-    FfiComputedNumber, FfiFontMetrics, initial_value_handle, length_unit_is_absolute, px_length_unit,
-    rust_compute_font_size, rust_compute_font_style, rust_compute_font_weight, rust_compute_font_width,
+    FfiComputedNumber, FfiFontMetrics, FfiLengthResolutionContext, collect_external_value_dependencies,
+    compute_font_style, initial_value_handle, length_unit_is_absolute, px_length_unit, rust_compute_font_size,
+    rust_compute_font_weight, rust_compute_font_width,
 };
 use crate::css::style_value::{
     RetainedPropertyIdList, RetainedStyleValueData, RetainedStyleValueDataList, ShadowPayload, ShorthandPayload,
@@ -54,6 +52,10 @@ use crate::css::style_value::{
 };
 use crate::css::table_group_builder::{angle_degrees, length_px_unrounded};
 use crate::css::value_codes::{VALUE_TYPE_COLOR, VALUE_TYPE_LENGTH};
+use crate::dom::bindings;
+use crate::dom::node::NodeCell;
+use crate::platform::font_plugin::FontPlugin;
+use crate::stage::OnMainThread;
 
 /// A parsed CSS value of a canvas context, which it keeps to resolve again on every use.
 pub type CanvasStyleValue = RetainedStyleValueData;
@@ -190,31 +192,22 @@ impl<'a> CanvasColorStyle<'a> {
 
     /// What a color resolves against in the style.
     fn color_resolution_input(self) -> ColorResolutionInput<'a> {
-        ColorResolutionInput::for_style_groups(self.inherited_ui_values, self.inherited_text_values)
+        crate::css::computed_color::for_style_groups(self.inherited_ui_values, self.inherited_text_values)
     }
 }
 
 impl CanvasEnvironment<'_> {
     fn length_resolution_context(&self) -> FfiLengthResolutionContext {
-        // NB: The metrics are CSSPixels in C++, so they are quantized as CSSPixels are.
-        let metrics = FfiFontMetrics {
-            font_size: self.font.font_size,
-            x_height: CssPixels::nearest_value_for_f32(self.font.x_height).to_double(),
-            cap_height: CssPixels::nearest_value_for_f32(self.font.cap_height).to_double(),
-            zero_advance: CssPixels::nearest_value_for_f32(self.font.zero_advance).to_double(),
-            // NB: This is CSS::InitialValues::line_height().
-            line_height: 0.0,
-        };
-        FfiLengthResolutionContext {
-            viewport_width: self.viewport_width,
-            viewport_height: self.viewport_height,
-            font_metrics: metrics,
-            root_font_metrics: metrics,
-            zoom: 1.0,
-            // NB: A canvas context has no writing mode, so its inline axis is the horizontal one.
-            subject_inline_axis_is_horizontal: true,
-            ..Default::default()
-        }
+        let font = self.font;
+        // NB: The initial value of line-height is `normal`, which counts as 0 here.
+        let metrics = FfiFontMetrics::new(font.font_size, [font.x_height, font.cap_height, font.zero_advance], 0.0);
+        // NB: A canvas context has no writing mode, so its inline axis is the horizontal one.
+        FfiLengthResolutionContext::new(
+            (self.viewport_width, self.viewport_height),
+            (metrics, false),
+            (metrics, false),
+            true,
+        )
     }
 
     /// The value with the lengths in it absolutized against the canvas and the font.
@@ -412,17 +405,24 @@ pub fn parse_filter(text: &ak::Utf16String, environment: &CanvasEnvironment) -> 
     Some(entries)
 }
 
+/// The metrics of the default font of a context, 10px sans-serif, which font-relative lengths resolve against.
+pub fn default_font_metrics() -> CanvasFontMetrics {
+    // NB: The default font for a canvas is 10px sans-serif so we use a point size of 8 here.
+    let font = FontPlugin::the().default_font(8.0);
+    let metrics = &font.facts().metrics;
+    CanvasFontMetrics {
+        font_size: 10.0,
+        x_height: metrics.x_height,
+        cap_height: metrics.cap_height,
+        zero_advance: metrics.advance_of_ascii_zero,
+    }
+}
+
 /// What the font of a canvas context resolves against, which LibWeb finds for its canvas: `CanvasFontEnvironment` of
 /// Libraries/LibWeb/HTML/Canvas/Canvas2DContextBase.cpp.
+#[derive(Default)]
 #[repr(C)]
 pub struct CanvasFontEnvironment {
-    /// The Web::CSS::FontFaceSnapshot and FontCascadeMemo of the font source of the canvas.
-    pub font_face_snapshot: *const c_void,
-    pub font_cascade_memo: *const c_void,
-    /// The generation of the fonts of the font source, which changes when a font loads.
-    pub environment_generation: u64,
-    /// The metrics of the default font of a context, 10px sans-serif, which font-relative lengths resolve against.
-    pub default_font: CanvasFontMetrics,
     /// What the font inherits: from a canvas element that is connected and has a navigable, its computed style, and
     /// otherwise the initial values with a font size of 10px. The sizes are raw CSSPixels.
     pub inherited_font_size_raw: i32,
@@ -484,29 +484,6 @@ fn computed_number(
     Some(RetainedStyleValueData::from_owned(value_of(value)))
 }
 
-/// What the lengths of the font of a canvas element resolve against: the length resolution context of the element, and
-/// the element itself for tree counting functions and container query lengths.
-pub struct CanvasElementFontContext<'a> {
-    length: &'a FfiLengthResolutionContext,
-    element_facts: &'a FfiElementFacts,
-}
-
-impl<'a> CanvasElementFontContext<'a> {
-    /// The context of the length resolution context and the facts of an element that C++ hands over.
-    ///
-    /// # Safety
-    ///
-    /// For `'a`:
-    /// - the resolved viewport-relative length flag of `length` must be null, or point at a bool that nothing else
-    ///   reads or writes while the font resolves;
-    /// - the fill_container_bases and tree_counting callbacks of `element_facts` must be callable with its callback
-    ///   context, where fill_container_bases writes only the length resolution context it is handed;
-    /// - the document host and the read of `element_facts` must be null, or live.
-    pub unsafe fn new(length: &'a FfiLengthResolutionContext, element_facts: &'a FfiElementFacts) -> Self {
-        CanvasElementFontContext { length, element_facts }
-    }
-}
-
 /// A value of the font attribute, parsed as a CSS font.
 #[derive(Clone)]
 pub struct CanvasParsedFont {
@@ -518,6 +495,11 @@ impl CanvasParsedFont {
     /// Whether the font resolves to the same font whatever the style of the canvas and the size of the viewport are.
     pub fn is_context_independent(&self) -> bool {
         self.is_context_independent
+    }
+
+    /// Whether a length in the font is relative to the size of a query container.
+    pub fn uses_container_units(&self) -> bool {
+        collect_external_value_dependencies(self.value.data()).container_relative_length_unit_mask != 0
     }
 }
 
@@ -581,16 +563,13 @@ pub fn parse_font(text: &ak::Utf16String, is_on_screen: bool) -> Option<CanvasPa
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
 /// The font that a parsed value of the font attribute describes, resolved in the environment, unless a calculation in
-/// it does not resolve. A canvas element resolves its lengths against itself. An OffscreenCanvas resolves them against
+/// it does not resolve. A canvas element, whose style is up to date, resolves its lengths against itself. An OffscreenCanvas resolves them against
 /// the default font of a context.
-///
-/// # Safety
-/// The font face snapshot and the font cascade memo of the environment must be live, and the call must be made on the
-/// thread that owns them, as resolve_font_taking_reference() requires.
-pub unsafe fn resolve_font(
+pub fn resolve_font(
     font: &CanvasParsedFont,
     environment: &CanvasFontEnvironment,
-    element: Option<CanvasElementFontContext>,
+    font_faces: &PublishedFontFaces,
+    element: Option<(impl OnMainThread, &NodeCell)>,
     font_selection: CanvasFontSelection,
 ) -> Option<CanvasFont> {
     // and the resulting font must be assigned to the context, with the 'line-height' component forced to 'normal',
@@ -601,21 +580,29 @@ pub unsafe fn resolve_font(
     // FIXME: We will need to absolutize this once we support ident() functions
     let font_family = longhand(property_id::FONT_FAMILY).clone_retained();
 
-    let no_style = || CanvasColorStyle::NONE;
-    let offscreen_length = CanvasEnvironment {
-        viewport_width: 0.0,
-        viewport_height: 0.0,
-        font: environment.default_font,
-        color_style: &no_style,
-    }
-    .length_resolution_context();
-    let (length, element_facts) = match &element {
-        Some(element) => (element.length, Some(element.element_facts)),
-        None => (&offscreen_length, None),
+    let is_connected = element
+        .as_ref()
+        .is_some_and(|&(cx, cell)| bindings::is_connected(cx, cell));
+    // NB: Tree counting functions are allowed in the font of a canvas element, connected or not, unlike in that of an
+    //     OffscreenCanvas.
+    let mut element_facts = element.map(|(cx, cell)| ElementFacts::of_script_call(cx, cell));
+    let viewport = element_facts.as_mut().and_then(ElementFacts::viewport_size);
+    let length = match &mut element_facts {
+        Some(facts) if is_connected && viewport.is_some() => facts.length_resolution_context_and_color_scheme().0,
+        _ => {
+            let viewport = viewport.unwrap_or_default();
+            CanvasEnvironment {
+                viewport_width: viewport.width,
+                viewport_height: viewport.height,
+                font: default_font_metrics(),
+                color_style: &|| CanvasColorStyle::NONE,
+            }
+            .length_resolution_context()
+        }
     };
     let absolutized = |property| {
         let value = longhand(property);
-        match absolutize_with_element_facts(value.data(), length, None, &[], element_facts) {
+        match absolutize_with_element_facts(value.data(), &length, None, &[], element_facts.as_ref()) {
             Some(Absolutized::Changed(value)) => value,
             Some(Absolutized::Unchanged) | None => value.clone_retained(),
         }
@@ -641,10 +628,9 @@ pub unsafe fn resolve_font(
     )?;
     let font_style = {
         let absolutized = absolutized(property_id::FONT_STYLE);
-        let computation = rust_compute_font_style(absolutized.data());
-        if computation.is_keyword {
+        if let Some(font_style) = compute_font_style(absolutized.data()) {
             RetainedStyleValueData::from_owned(StyleValueData::FontStyle {
-                font_style: computation.font_style_keyword,
+                font_style,
                 angle_value: RetainedStyleValueData::none(),
             })
         } else {
@@ -659,7 +645,7 @@ pub unsafe fn resolve_font(
     )?;
     let font_width = computed_number(
         absolutized(property_id::FONT_WIDTH),
-        |value| rust_compute_font_width(value),
+        rust_compute_font_width,
         resolve_calculated_percentage_without_context,
         |value| StyleValueData::Percentage { value },
     )?;
@@ -785,44 +771,36 @@ pub unsafe fn resolve_font(
     };
     let handle = |value: &RetainedStyleValueData| FfiHostHandle::from_pointer(value.pointer().cast());
     // https://drafts.csswg.org/css-font-loading/#font-source
-    // SAFETY: The caller keeps the snapshot and the memo live and calls on the thread that owns them, and the request
-    //         names the values above.
-    let resolved = unsafe {
-        resolve_font_taking_reference(
-            environment.font_face_snapshot,
-            environment.font_cascade_memo,
-            FfiFontResolutionRequest {
-                font_family: handle(&font_family),
-                font_feature_values: core::array::from_fn(|index| {
-                    feature_values[index]
-                        .as_ref()
-                        .map_or(FfiHostHandle::from_pointer(core::ptr::null()), handle)
-                }),
-                font_size_raw: CssPixels::nearest_value_for(font_size_px).raw_value(),
-                font_slope,
-                font_weight,
-                font_width: font_width_percentage,
-                // NB: This is FontOpticalSizing::Auto.
-                font_optical_sizing: 0,
-                generic_font_language: Default::default(),
-                font_oblique_angle: 14.0,
-                font_synthesis: 0,
-                font_size_adjust: FontSizeAdjustKind::None,
-                font_size_adjust_metric: 0,
-                font_size_adjust_value: 0.0,
-                font_feature_values_scope: 0,
-                font_environment_generation: environment.environment_generation,
-            },
-        )
-    };
+    let request = FontRequest::new(FontResolutionRequest {
+        font_family: handle(&font_family),
+        font_feature_values: core::array::from_fn(|index| {
+            feature_values[index]
+                .as_ref()
+                .map_or(FfiHostHandle::from_pointer(core::ptr::null()), handle)
+        }),
+        font_size_raw: CssPixels::nearest_value_for(font_size_px).raw_value(),
+        font_slope,
+        font_weight,
+        font_width: font_width_percentage,
+        // NB: This is FontOpticalSizing::Auto.
+        font_optical_sizing: 0,
+        generic_font_language: Default::default(),
+        font_oblique_angle: 14.0,
+        font_synthesis: 0,
+        font_size_adjust: FontSizeAdjustKind::None,
+        font_size_adjust_metric: 0,
+        font_size_adjust_value: 0.0,
+        font_feature_values_scope: 0,
+        font_environment_generation: font_faces.environment_generation(),
+    });
+    let resolved = font_faces.resolve(&request, ResolvedFor::Fork);
 
     // On getting, the font attribute must return the serialized form of the current font of the context (with no
     // 'line-height' component).
     let mut serialized = TextSink::new();
     serialize_style_value(&mut serialized, &resolved_font, SerializationMode::ResolvedValue);
     Some(CanvasFont {
-        // SAFETY: The resolution hands over a reference to the cascade.
-        cascade: unsafe { Arc::from_raw(resolved.font_cascade_list.as_pointer().cast()) },
+        cascade: resolved.cascade,
         font_size: font_size_px,
         serialized: serialized.into_utf16_string(),
     })

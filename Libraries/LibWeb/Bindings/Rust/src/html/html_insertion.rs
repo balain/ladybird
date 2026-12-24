@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn web_html_insertion_create_body_element(
         exception: *mut HookException,
         node: &NodeCell,
+        registry_node: Option<&NodeCell>,
         result: *mut *const NodeCell,
     ) -> bool;
     fn web_html_insertion_insert(parent: &NodeCell, node: &NodeCell, child: Option<&NodeCell>);
@@ -130,16 +131,14 @@ fn is_template_element(node: &DomNode, cx: impl OnMainThread) -> bool {
 
 /// The host of a DocumentFragment node.
 fn host(fragment: &DomNode, cx: impl OnMainThread) -> Option<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    unsafe { dom_bindings::document_fragment_host(cx, fragment.cell()) }.map(node_of)
+    dom_bindings::document_fragment_host(cx, fragment.cell()).map(node_of)
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#target-for-html-insertion
 pub(crate) fn target_for_html_insertion(element: &DomNode, cx: impl OnMainThread) -> DomNode {
     // 1. If element is a template element, then return element's template contents.
     if is_template_element(element, cx) {
-        // SAFETY: The node is wrapped before anything calls into C++.
-        return node_of(unsafe { dom_bindings::template_contents(cx, element.cell()) });
+        return node_of(dom_bindings::template_contents(cx, element.cell()));
     }
 
     // 2. Return element.
@@ -149,8 +148,7 @@ pub(crate) fn target_for_html_insertion(element: &DomNode, cx: impl OnMainThread
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parent-for-html-insertion
 pub(crate) fn parent_for_html_insertion(node: &DomNode, cx: impl OnMainThread) -> WebIdlResult<Option<DomNode>> {
     // 1. Let parent be node's parent.
-    // SAFETY: The node is wrapped before anything calls into C++.
-    let parent = unsafe { dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent) }.map(node_of);
+    let parent = dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent).map(node_of);
 
     // 2. If parent is null, then return null.
     let Some(parent) = parent else {
@@ -386,18 +384,15 @@ pub(crate) fn fragment_parsing_algorithm_steps(
         true => ParserScriptingMode::Fragment,
         false => ParserScriptingMode::Inert,
     };
-    // SAFETY: Nothing here calls into C++ after this.
-    let fragment = unsafe {
-        dom_bindings::parse_html_fragment(
-            cx,
-            target.cell(),
-            markup,
-            allow_declarative_shadow_roots,
-            scripting_mode,
-            fast_path == FragmentFastPath::Allow,
-            sanitizer_config.map(Box::new),
-        )
-    };
+    let fragment = dom_bindings::parse_html_fragment(
+        cx,
+        target.cell(),
+        markup,
+        allow_declarative_shadow_roots,
+        scripting_mode,
+        fast_path == FragmentFastPath::Allow,
+        sanitizer_config.map(Box::new),
+    );
     Ok(node_of(fragment))
 }
 
@@ -416,10 +411,26 @@ fn realm_for_exceptions(node: &DomNode) -> Gc<Realm> {
 
 /// The result of creating an element given node's node document, "body", and the HTML namespace.
 pub(crate) fn create_body_element(node: &DomNode) -> WebIdlResult<DomNode> {
+    create_body_element_with_registry_of(node, None)
+}
+
+/// The result of creating an element given node's node document, "body", and the HTML namespace, with the custom
+/// element registry looked up given `registry_node`, if any, rather than the default one.
+pub(crate) fn create_body_element_with_registry_of(
+    node: &DomNode,
+    registry_node: Option<&DomNode>,
+) -> WebIdlResult<DomNode> {
     let mut exception = HookException::new();
     let mut element = core::ptr::null();
-    // SAFETY: The node is live, the slot holds no exception, and the bindings run on the main thread.
-    if !unsafe { web_html_insertion_create_body_element(&raw mut exception, node.cell(), &raw mut element) } {
+    // SAFETY: The nodes are live, the slot holds no exception, and the bindings run on the main thread.
+    if !unsafe {
+        web_html_insertion_create_body_element(
+            &raw mut exception,
+            node.cell(),
+            registry_node.map(DomNode::cell),
+            &raw mut element,
+        )
+    } {
         return Err(hook_exception_in_realm(realm_for_exceptions(node), &mut exception));
     }
     // SAFETY: C++ gives a live element.

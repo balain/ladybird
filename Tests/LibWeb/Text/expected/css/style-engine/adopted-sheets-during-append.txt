@@ -1,0 +1,13 @@
+
+rgb(0, 0, 0)
+second
+rgb(0, 128, 0)
+second
+rgb(0, 128, 0)
+second
+rgb(0, 128, 0)
+stop
+second
+rgb(0, 128, 0)
+
+rgb(0, 0, 255)

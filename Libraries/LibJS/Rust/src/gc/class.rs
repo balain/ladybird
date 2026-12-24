@@ -58,8 +58,6 @@ const _: () = {
     assert!(size_of::<Option<&'static Class>>() == size_of::<*const ClassLayout>());
 };
 
-/// LibGC hands out cells in the slots of fixed-size blocks, whose free list needs room for its own entry in each.
-pub(crate) const MIN_CELL_SIZE: usize = 24;
 const MAX_CELL_ALIGNMENT: usize = 16;
 
 impl Class {
@@ -158,6 +156,38 @@ impl Class {
 
     pub fn is_traced_on_owner_thread_only(&self) -> bool {
         self.owner_thread_only
+    }
+
+    /// Minor collections can skip old cells of these classes when their cards are clean. This requires every
+    /// new edge to go through a Member or a barrier in the runtime, interpreter and JIT, including writes into
+    /// storage owned by the cell. Changes to external memory must dirty the cell as well. Other classes,
+    /// including host classes, are traced every collection.
+    pub fn has_write_barriers(&self) -> bool {
+        !self.is_derived_at_run_time()
+            && matches!(
+                self.id,
+                ClassId::PrimitiveString
+                    | ClassId::RopeString
+                    | ClassId::Substring
+                    | ClassId::InlineString
+                    | ClassId::ValueStorage
+                    | ClassId::IndexedDictionary
+                    | ClassId::Map
+                    | ClassId::Set
+                    | ClassId::Shape
+                    | ClassId::DescriptorArray
+                    | ClassId::DictionaryPropertyTable
+                    | ClassId::Object
+                    | ClassId::Array
+                    | ClassId::EcmascriptFunctionObject
+                    | ClassId::DeclarativeEnvironment
+                    | ClassId::FunctionEnvironment
+                    | ClassId::EnvironmentShape
+                    | ClassId::BigInt
+                    | ClassId::Accessor
+                    | ClassId::NativeAccessor
+                    | ClassId::WatchpointSet
+            )
     }
 
     /// Whether collections that do not scan the stack may move the cells of this class, see gc_allocator_set_movable().

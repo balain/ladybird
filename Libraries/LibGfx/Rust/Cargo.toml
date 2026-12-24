@@ -9,19 +9,33 @@ crate-type = ["staticlib", "rlib"]
 [features]
 default = []
 allocator = ["dep:ladybird_allocator"]
-# Links HarfBuzz, for binaries that do not get it from the libraries that link this crate, such as unit tests.
-link-harfbuzz = []
+# Matches installed fonts with Fontconfig, for LibGfx's copy of the crate alone.
+fontconfig = []
+# Matches and opens installed fonts with CoreText, for LibGfx's copy of the crate alone.
+core-text = []
+# Matches installed fonts with DirectWrite, for LibGfx's copy of the crate alone.
+direct-write = ["dep:windows", "dep:windows-core"]
 
 [dependencies]
 ak = { path = "../../../AK/Rust" }
 foldhash = "0.2"
 hashbrown = { version = "0.17.1", default-features = false }
+liballocator = { path = "../../LibAllocator" }
 libcompress_rust = { path = "../../LibCompress/Rust" }
+libcore_rust = { path = "../../LibCore/Rust" }
 libipc_rust = { path = "../../LibIPC/Rust" }
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 png = "0.18"
 rustc-demangle = "0.1"
 yuv = "0.8.20"
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = ["Win32_Globalization", "Win32_Graphics_DirectWrite"] }
+# The code that the `implement` attribute of the `windows` crate generates names this crate.
+windows-core = { version = "0.62", optional = true }
+
 [build-dependencies]
 ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
+
+[dev-dependencies]
+ladybird_test_links = { path = "../../../Meta/RustTestLinks", features = ["harfbuzz"] }

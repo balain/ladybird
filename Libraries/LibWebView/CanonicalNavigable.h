@@ -47,6 +47,25 @@
 
 namespace WebView {
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#navigable-container
+struct WEBVIEW_API CanonicalNavigableContainer {
+    // The page holding the container reports reported_state. What the Hub holds of node_document itself is not taken
+    // from it.
+    static CanonicalNavigableContainer create(NonnullRefPtr<CanonicalDocument> node_document, Web::HTML::ReplicatedContainerState reported_state);
+
+    // https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container, of the node document.
+    Web::HTML::SerializedPolicyContainer node_document_policy_container() const;
+
+    Web::HTML::ReplicatedContainerState replicated_state() const;
+
+    NonnullRefPtr<CanonicalDocument> node_document;
+    Web::HTML::ContainerElementState element;
+
+    // FIXME: These belong to the node document, so CanonicalDocument should hold them.
+    Web::HTML::SerializedPolicyContainer reported_node_document_policy_container;
+    HTTP::CacheMode node_document_cache_mode_while_loading { HTTP::CacheMode::Default };
+};
+
 class WEBVIEW_API CanonicalNavigable
     : public Weakable<CanonicalNavigable> {
 public:
@@ -62,7 +81,7 @@ public:
         Optional<Utf16String> navigation_id {};
     };
 
-    explicit CanonicalNavigable(Web::HTML::CrossProcessId id, RefPtr<CanonicalDocument> container_document = {});
+    explicit CanonicalNavigable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigableContainer> container = {});
     virtual ~CanonicalNavigable();
 
     virtual bool is_top_level_traversable() const { return false; }
@@ -91,14 +110,18 @@ public:
     CanonicalTraversable& top_level_traversable();
     CanonicalTraversable const& top_level_traversable() const;
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    Optional<CanonicalNavigableContainer const&> container() const { return m_container; }
+
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container-document
     // A navigable holds its container document, which outlives the navigable's node in the page hosting it: the frames
     // of a document that is gone stay until the page reports their destruction, or the traversable removes them.
-    CanonicalDocument* container_document() const { return m_container_document.ptr(); }
+    CanonicalDocument* container_document() const { return m_container.has_value() ? m_container->node_document.ptr() : nullptr; }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
     CanonicalDocument& active_document() const;
     URL::URL const& active_document_url() const;
+    URL::URL fallback_base_url_of_active_document(URL::URL const& document_url) const;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-target-name
     Utf16String const& target_name() const;
@@ -132,11 +155,11 @@ public:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
-    // NB: A held source is the one the UI process found for the navigation before the browser's UI held on to it.
     // The popup of a WebExtension shows pages of its extension only.
     bool is_navigation_refused_by_extension_popup(URL::URL const&) const;
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {}, Optional<WebContentPage::SourceOfNavigation> held_source = {}, StartedInBrowserUI = StartedInBrowserUI::No);
-    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, StartedInBrowserUI);
+    // NB: A navigation with a source document that the UI process found no source for makes no request.
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, Optional<WebContentPage::SourceOfNavigation> = {}, StartedInBrowserUI = StartedInBrowserUI::No);
+    void admit_navigation(URL::URL, Utf16String navigation_id, Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, StartedInBrowserUI);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationParams const&);
 
@@ -232,8 +255,6 @@ public:
     void did_lose_active_document();
     void update_hosted_state(Web::HTML::HostedNavigableState);
     void did_set_opener_browsing_context(Optional<Web::HTML::CrossProcessId> opener_navigable_id);
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#has-cross-site-ancestor
-    bool active_document_has_cross_site_ancestor() const;
     // Whether the navigable's active session history entry is among its session history entries.
     bool is_script_closable() const;
     void document_completely_finished_loading(CanonicalDocument&);
@@ -246,7 +267,7 @@ public:
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
     RefPtr<CanonicalSessionHistoryEntry> const& active_session_history_entry() const { return m_active_session_history_entry; }
-    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry) { m_active_session_history_entry = move(entry); }
+    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry>);
 
     bool current_session_history_entry_is(CanonicalSessionHistoryEntry const&) const;
     bool active_document_is(CanonicalSessionHistoryEntry const&) const;
@@ -295,7 +316,7 @@ private:
     u64 m_extension_frame_id { 0 };
     CanonicalNavigable* m_parent { nullptr };
     u64 m_last_focus_order { 0 };
-    RefPtr<CanonicalDocument> m_container_document;
+    Optional<CanonicalNavigableContainer> m_container;
     Vector<NonnullOwnPtr<CanonicalNavigable>> m_children;
 
     Optional<Web::HTML::HostedNavigableState> m_hosted_state;
@@ -315,15 +336,15 @@ private:
 
     struct WaitingNavigation {
         Web::HTML::PreparedNavigationDescriptor navigation;
-        RefPtr<WebContentPage> source_page;
-        Optional<WebContentPage::SourceOfNavigation> held_source;
+        Optional<WebContentPage::SourceOfNavigation> source;
         StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
+        BlobURLHandle blob_url;
     };
     struct Handoff {
         Web::HTML::CrossProcessId operation_id;
         // The document replacing the active one was activated, or the job ended without it.
         bool is_over { false };
-        // Navigations that reached step 8 of navigate during the handoff, in arrival order.
+        // Navigations that reached step 9 of navigate during the handoff, in arrival order.
         Vector<WaitingNavigation> waiting_navigations;
     };
     Optional<Handoff> m_handoff;

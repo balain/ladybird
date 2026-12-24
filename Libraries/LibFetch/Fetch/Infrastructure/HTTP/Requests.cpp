@@ -20,6 +20,8 @@ extern "C" {
 FETCH_API bool web_fetch_request_done(Request*);
 FETCH_API void web_fetch_request_set_header(Request*, ReadonlyBytes name, ReadonlyBytes value);
 FETCH_API void web_fetch_request_delete_header(Request*, ReadonlyBytes name);
+FETCH_API void web_fetch_request_set_service_workers_mode(Request*, u8 service_workers_mode);
+FETCH_API void web_fetch_request_set_cache_mode(Request*, HTTP::CacheMode);
 FETCH_API void web_fetch_request_ref(Request*);
 FETCH_API void web_fetch_request_unref(Request*);
 }
@@ -151,7 +153,7 @@ HTTP::Cookie::SameSiteContext Request::same_site_context() const
         && (m_destination == Destination::Document || (!m_destination.has_value() && m_original_destination == Destination::Document));
     return {
         .status = same_site_status(),
-        .is_top_level_navigation = is_top_level_navigation,
+        .is_top_level_navigation = is_top_level_navigation || m_uses_top_level_navigation_state,
         .is_safe_method = m_method.is_one_of("GET"sv, "HEAD"sv, "OPTIONS"sv, "TRACE"sv),
     };
 }
@@ -329,6 +331,8 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_use_cors_preflight(m_use_cors_preflight);
     new_request->set_credentials_mode(m_credentials_mode);
     new_request->set_use_url_credentials(m_use_url_credentials);
+    new_request->set_authentication(m_authentication);
+    new_request->set_prompts_for_credentials(m_prompts_for_credentials);
     new_request->set_cache_mode(m_cache_mode);
     new_request->set_redirect_mode(m_redirect_mode);
     new_request->set_integrity_metadata(m_integrity_metadata);
@@ -336,6 +340,7 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_parser_metadata(m_parser_metadata);
     new_request->set_reload_navigation(m_reload_navigation);
     new_request->m_reloaded_document_same_site_status = m_reloaded_document_same_site_status;
+    new_request->m_uses_top_level_navigation_state = m_uses_top_level_navigation_state;
     new_request->set_history_navigation(m_history_navigation);
     new_request->set_user_activation(m_user_activation);
     new_request->set_text_directive_user_activation(m_text_directive_user_activation);
@@ -345,6 +350,7 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_render_blocking(m_render_blocking);
     new_request->set_url_list(m_url_list);
     new_request->set_redirect_count(m_redirect_count);
+    new_request->set_redirected_by_extension(m_redirected_by_extension);
     new_request->set_response_tainting(m_response_tainting);
     new_request->set_prevent_no_cache_cache_control_header_modification(m_prevent_no_cache_cache_control_header_modification);
     new_request->set_done(m_done);
@@ -374,26 +380,6 @@ void Request::append_to_navigation_timing_allow_values_list(Response const& resp
 
     // 4. Append taoValues to request's navigation timing allow values list.
     m_navigation_timing_allow_values_list.append(tao_values.release_value());
-}
-
-// https://fetch.spec.whatwg.org/#concept-request-add-range-header
-void Request::add_range_header(u64 first, Optional<u64> const& last)
-{
-    // To add a range header to a request request, with an integer first, and an optional integer last, run these steps:
-
-    // 1. Assert: last is not given, or first is less than or equal to last.
-    VERIFY(!last.has_value() || first <= last.value());
-
-    // 2. Let rangeValue be `bytes=`.
-    // 3. Serialize and isomorphic encode first, and append the result to rangeValue.
-    // 4. Append 0x2D (-) to rangeValue.
-    // 5. If last is given, then serialize and isomorphic encode it, and append the result to rangeValue.
-    auto range_value = last.has_value()
-        ? ByteString::formatted("bytes={}-{}", first, *last)
-        : ByteString::formatted("bytes={}-", first);
-
-    // 6. Append (`Range`, rangeValue) to request’s header list.
-    m_header_list->append({ "Range"sv, move(range_value) });
 }
 
 // https://fetch.spec.whatwg.org/#append-a-request-origin-header
@@ -713,6 +699,16 @@ void web_fetch_request_set_header(Request* request, ReadonlyBytes name, Readonly
 void web_fetch_request_delete_header(Request* request, ReadonlyBytes name)
 {
     request->header_list()->delete_(StringView { name });
+}
+
+void web_fetch_request_set_service_workers_mode(Request* request, u8 service_workers_mode)
+{
+    request->set_service_workers_mode(static_cast<Request::ServiceWorkersMode>(service_workers_mode));
+}
+
+void web_fetch_request_set_cache_mode(Request* request, HTTP::CacheMode cache_mode)
+{
+    request->set_cache_mode(cache_mode);
 }
 
 void web_fetch_request_ref(Request* request)

@@ -1,0 +1,213 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libgfx_rust::image_frame::ImageFrameHandle;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+unsafe extern "C" {
+    /// A new image for the caller to destroy, which shares the encoded data, a Core::AnonymousBuffer. Writes the id by which
+    /// display lists name it.
+    fn web_encoded_image_create(
+        natural_width: i32,
+        natural_height: i32,
+        can_decode_at_reduced_sizes: bool,
+        encoded_data: NonNull<c_void>,
+        id: &mut u64,
+    ) -> NonNull<c_void>;
+    fn web_encoded_image_destroy(image: *mut c_void);
+    fn web_encoded_image_set_pixels(image: *mut c_void, frame: *const c_void);
+    /// Has the animated image start over from now, or stop.
+    fn web_encoded_image_set_is_animating(image: *mut c_void, is_animating: bool);
+}
+
+struct EncodedImage {
+    raw: NonNull<c_void>,
+    id: u64,
+    natural_size: (i32, i32),
+    encoded_data_size: usize,
+}
+
+// SAFETY: This owns a Web::Compositor::EncodedImage, which guards what changes of it with a lock.
+unsafe impl Send for EncodedImage {}
+// SAFETY: See the Send implementation above.
+unsafe impl Sync for EncodedImage {}
+
+impl Drop for EncodedImage {
+    fn drop(&mut self) {
+        // SAFETY: This owns the image.
+        unsafe { web_encoded_image_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// A `Web::Compositor::EncodedImage`: an image with the data it is decoded from, which the compositor has decoded while its
+/// display lists draw it.
+#[derive(Clone)]
+pub(crate) struct EncodedImageHandle(Arc<EncodedImage>);
+
+impl EncodedImageHandle {
+    /// A new image without pixels.
+    ///
+    /// # Safety
+    ///
+    /// `encoded_data` must be a live `Core::AnonymousBuffer` of the size.
+    pub(crate) unsafe fn new(
+        natural_size: (i32, i32),
+        can_decode_at_reduced_sizes: bool,
+        encoded_data: NonNull<c_void>,
+        encoded_data_size: usize,
+    ) -> Self {
+        let mut id = 0;
+        // SAFETY: Guaranteed by the caller.
+        let raw = unsafe {
+            web_encoded_image_create(
+                natural_size.0,
+                natural_size.1,
+                can_decode_at_reduced_sizes,
+                encoded_data,
+                &mut id,
+            )
+        };
+        // SAFETY: C++ handed the image over.
+        unsafe { Self::adopt(raw, id, natural_size, encoded_data_size) }
+    }
+
+    /// Takes over an image that C++ made.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a `Web::Compositor::EncodedImage` of the id, size and size of encoded data that nothing else destroys.
+    pub(crate) unsafe fn adopt(
+        raw: NonNull<c_void>,
+        id: u64,
+        natural_size: (i32, i32),
+        encoded_data_size: usize,
+    ) -> Self {
+        Self(Arc::new(EncodedImage {
+            raw,
+            id,
+            natural_size,
+            encoded_data_size,
+        }))
+    }
+
+    /// The id by which display lists name the image.
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub(crate) fn as_raw(&self) -> *const c_void {
+        self.0.raw.as_ptr()
+    }
+
+    pub(crate) fn encoded_data_size(&self) -> usize {
+        self.0.encoded_data_size
+    }
+
+    /// Has the animated image start over from its first frame, or stay on the frame it shows.
+    pub(crate) fn set_is_animating(&self, is_animating: bool) {
+        // SAFETY: The handle keeps the image live.
+        unsafe { web_encoded_image_set_is_animating(self.0.raw.as_ptr(), is_animating) };
+    }
+
+    /// Has a compositor that is yet to hear of the image start out with `frame`, if any.
+    pub(crate) fn set_pixels(&self, frame: Option<&ImageFrameHandle>) {
+        // SAFETY: The handle keeps the image live, and the frame, if any, is live for the call.
+        unsafe {
+            web_encoded_image_set_pixels(
+                self.0.raw.as_ptr(),
+                frame.map_or(std::ptr::null(), ImageFrameHandle::as_raw),
+            );
+        }
+    }
+}
+
+impl PartialEq for EncodedImageHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for EncodedImageHandle {}
+
+impl std::fmt::Debug for EncodedImageHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("EncodedImageHandle").field(&self.id()).finish()
+    }
+}
+
+/// An image that display lists draw, under the id their commands name it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DrawnImage {
+    /// The pixels of a frame, which are the image's own.
+    Frame(ImageFrameHandle),
+    Encoded(EncodedImageHandle),
+}
+
+/// Mirrors `Web::Compositor::FfiDrawnImage`. One of the pointers is null.
+#[repr(C)]
+pub(crate) struct FfiDrawnImage {
+    frame: *const c_void,
+    encoded_image: *const c_void,
+}
+
+impl DrawnImage {
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::Frame(frame) => frame.id(),
+            Self::Encoded(image) => image.id(),
+        }
+    }
+
+    /// The size of the image in its own pixels, which commands name parts of it in.
+    pub(crate) fn natural_size(&self) -> (i32, i32) {
+        match self {
+            Self::Frame(frame) => (frame.width(), frame.height()),
+            Self::Encoded(image) => image.0.natural_size,
+        }
+    }
+
+    /// The image as C++ reads it, for as long as this lives.
+    pub(crate) fn to_ffi(&self) -> FfiDrawnImage {
+        match self {
+            Self::Frame(frame) => FfiDrawnImage {
+                frame: frame.as_raw(),
+                encoded_image: std::ptr::null(),
+            },
+            Self::Encoded(image) => FfiDrawnImage {
+                frame: std::ptr::null(),
+                encoded_image: image.as_raw(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod ffi_test_stubs {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_encoded_image_create(
+        _: i32,
+        _: i32,
+        _: bool,
+        _: NonNull<c_void>,
+        _: &mut u64,
+    ) -> NonNull<c_void> {
+        NonNull::dangling()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_encoded_image_destroy(_: *mut c_void) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_encoded_image_set_pixels(_: *mut c_void, _: *const c_void) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_encoded_image_set_is_animating(_: *mut c_void, _: bool) {}
+}

@@ -11,7 +11,9 @@
 #include <LibFetch/Fetch/Engine/WholeBodyRead.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibFetch/HTML/PolicyContainerFromFetchResponse.h>
+#include <LibHTTP/Authentication.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
@@ -192,7 +194,18 @@ void NavigationParamsCreation::cancel()
     if (m_cancelled || !m_completion_steps)
         return;
     m_cancelled = true;
+    cancel_the_prompt_for_credentials();
+    m_page_cover_hold = nullptr;
     cancel_fetch();
+}
+
+void NavigationParamsCreation::cancel_the_prompt_for_credentials()
+{
+    if (!exchange(m_is_prompting_for_credentials, false))
+        return;
+    auto request = exchange(m_authentication_request, {});
+    if (auto view = m_navigable.top_level_traversable().view(); view.has_value() && request.has_value())
+        view->cancel_authentication_request(*request);
 }
 
 void NavigationParamsCreation::cancel_fetch()
@@ -209,7 +222,8 @@ void NavigationParamsCreation::cancel_fetch()
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
 void NavigationParamsCreation::ongoing_navigation_changed()
 {
-    if (m_cancelled || !m_completion_steps || m_response)
+    // AD-HOC: The wait for the end user to give credentials for the response is part of the wait for the response.
+    if (m_cancelled || !m_completion_steps || (m_response && !m_is_prompting_for_credentials))
         return;
 
     // 21.7. Wait until either response is non-null, or navigable's ongoing navigation changes to no longer equal
@@ -218,6 +232,8 @@ void NavigationParamsCreation::ongoing_navigation_changed()
     if (m_navigable.ongoing_navigation() == m_expected_ongoing_navigation)
         return;
     m_cancelled = true;
+    cancel_the_prompt_for_credentials();
+    m_page_cover_hold = nullptr;
     cancel_fetch();
 
     // NB: Returning nothing makes the caller's navigationParams null.
@@ -277,8 +293,8 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
     if (auto const* serialized = entry.document_state.history_policy_container.get_pointer<Web::HTML::SerializedPolicyContainer>())
         history_policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(*serialized);
     RefPtr<Web::HTML::PolicyContainer const> container_document_policy_container;
-    if (auto const& hosted_state = m_navigable.hosted_state(); m_navigable.parent() && hosted_state.has_value())
-        container_document_policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(hosted_state->container.document_policy_container);
+    if (auto container = m_navigable.container(); container.has_value())
+        container_document_policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(container->node_document_policy_container());
     auto policy_container = history_policy_container || container_document_policy_container
         ? Web::HTML::determine_navigation_params_policy_container(response_url, history_policy_container, {}, container_document_policy_container, {})
         : Web::HTML::PolicyContainer::create();
@@ -353,6 +369,7 @@ void NavigationParamsCreation::fetch_the_next_response()
     m_response = nullptr;
     m_service_worker_response_body = nullptr;
     m_service_worker_response_has_a_null_body = false;
+    m_service_worker_response_has_no_url = false;
 
     // 5. If fetchController is null, then set fetchController to the result of fetching request, with
     //    processEarlyHintsResponse set to processEarlyHintsResponse as defined below, processResponse set to
@@ -429,7 +446,7 @@ void NavigationParamsCreation::handle_fetch(NonnullRefPtr<Web::Fetch::Infrastruc
     // NB: The session's service worker registry runs the steps that follow.
     m_service_worker_response_body = nullptr;
     auto weak_this = make_weak_ptr();
-    m_navigation_fetch_event = m_session->service_worker_registry->handle_fetch_of_navigation(*reserved_client, *request, m_navigable.navigation_frame(), [weak_this, on_complete = move(on_complete)](Web::ServiceWorker::FetchEventResult result) {
+    m_navigation_fetch_event = m_session->service_worker_registry->handle_fetch_of_navigation(*reserved_client, *request, m_network_loader->navigation_frame(), [weak_this, on_complete = move(on_complete)](Web::ServiceWorker::FetchEventResult result) {
         auto self = weak_this.strong_ref();
         if (!self || self->m_cancelled)
             return;
@@ -471,9 +488,12 @@ RefPtr<Web::Fetch::Infrastructure::Response> NavigationParamsCreation::response_
             // AD-HOC: The response's URL decides the origin of the navigation's document, so a URL list from the
             //         service worker's process is used only if every URL in it is of the origin of the request's
             //         current URL. Main fetch sets an empty URL list to a clone of the request's URL list.
+            for (auto& url : descriptor.url_list)
+                (void)rebind_blob_url_entry(m_session->blob_url_store.ptr(), url);
             auto const& served_origin = m_request->current_url().origin();
             if (any_of(descriptor.url_list, [&](URL::URL const& url) { return !url.origin().is_same_origin(served_origin); }))
                 descriptor.url_list.clear();
+            m_service_worker_response_has_no_url = descriptor.url_list.is_empty();
 
             if (descriptor.type == Web::Fetch::Infrastructure::Response::Type::Error)
                 return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a network error"_string);
@@ -715,12 +735,7 @@ void NavigationParamsCreation::report_violation_of_request(Web::ContentSecurityP
     auto const* container_document = violation.reported_to.get_pointer<Web::ContentSecurityPolicy::RequestViolation::ContainerDocument>();
     if (!container_document || !m_other_process_steps.report_container_document_violation)
         return;
-    Optional<Web::ContentSecurityPolicy::RemoteViolationDirective> directive;
-    if (violation.effective_directive == "frame-src"sv)
-        directive = Web::ContentSecurityPolicy::RemoteViolationDirective::FrameSrc;
-    else if (violation.effective_directive == "object-src"sv)
-        directive = Web::ContentSecurityPolicy::RemoteViolationDirective::ObjectSrc;
-    if (directive.has_value())
+    if (auto directive = Web::ContentSecurityPolicy::remote_violation_directive_from_name(violation.effective_directive); directive.has_value())
         m_other_process_steps.report_container_document_violation(*directive, container_document->policy_index, violation.resource);
 }
 
@@ -786,8 +801,124 @@ void NavigationParamsCreation::process_response(NonnullRefPtr<Web::Fetch::Infras
     m_response = response;
     m_response_body = move(body);
 
+    if (prompt_for_credentials())
+        return;
+
     // NB: The response satisfies the wait in step 21.7.
     continue_after_response();
+}
+
+// https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch
+// AD-HOC: Fetch prompts the end user while it fetches. The fetch that a service worker makes for a navigation has no
+//         traversable to prompt in, so navigating prompts instead, once it has the response.
+bool NavigationParamsCreation::prompt_for_credentials()
+{
+    if (m_response->status() != 401)
+        return false;
+    auto challenge = HTTP::find_a_challenge_for_credentials(m_response->header_list());
+    if (!challenge.has_value())
+        return false;
+
+    // 15.2.1. If request's body's source is null, then return a network error.
+    // AD-HOC: The navigation gets the response instead.
+    if (auto const* body = m_request->body().get_pointer<Web::Fetch::Infrastructure::FetchBody>(); body && !body->source().has_value())
+        return false;
+
+    if (m_request->authentication().has<Web::Fetch::Infrastructure::Request::ChallengeHandled>())
+        return false;
+
+    // NB: A response that a service worker made up is no challenge of the server at the URL.
+    if (m_service_worker_response_has_no_url)
+        return false;
+    if (auto response_url = m_response->url(); !response_url.has_value() || !response_url->equals(m_request->current_url(), URL::ExcludeFragment::Yes))
+        return false;
+
+    // NB: A fetch of a service worker that did not include credentials would not send stored ones either.
+    if (!m_response->request_includes_credentials())
+        return false;
+
+    // NB: A request without a network partition key sends no stored credentials.
+    if (!Web::Fetch::Infrastructure::determine_the_network_partition_key(*m_request).has_value())
+        return false;
+
+    auto realm = challenge->realm.value_or({});
+
+    // NB: Credentials that the server rejected are gone by now. The fetch did not send those that are still stored for
+    //     the realm, so it would not send others either.
+    if (auto entry = m_session->authentication_store.entry_for_realm(top_level_site_of_authentication_entries(), m_request->current_url(), realm); entry.has_value()) {
+        // NB: No server accepted the credentials that the end user gave for this navigation.
+        if (entry == m_authentication_entry_of_the_prompt)
+            m_session->authentication_store.remove_rejected_entry(top_level_site_of_authentication_entries(), m_request->current_url(), realm, *entry);
+        return false;
+    }
+
+    auto view = m_navigable.top_level_traversable().view();
+    if (!view.has_value())
+        return false;
+
+    auto navigates_top_level_traversable = m_navigable.is_top_level_traversable()
+        ? ViewImplementation::NavigatesTopLevelTraversable::Yes
+        : ViewImplementation::NavigatesTopLevelTraversable::No;
+    m_is_prompting_for_credentials = true;
+    auto request = view->request_authentication(m_request->current_url(), navigates_top_level_traversable, [weak_this = make_weak_ptr(), realm = move(realm)](auto result) {
+        auto self = weak_this.strong_ref();
+        if (!self || self->m_cancelled)
+            return;
+        self->m_is_prompting_for_credentials = false;
+        self->m_authentication_request.clear();
+        if (auto view = self->m_navigable.top_level_traversable().view(); view.has_value() && self->m_navigable.is_top_level_traversable())
+            self->m_page_cover_hold = view->page_cover_hold();
+        result.visit(
+            [&](Empty) { self->continue_after_response(); },
+            [&](AuthenticationStore::Credentials& credentials) { self->fetch_with_credentials(realm, move(credentials)); },
+            [&](ViewImplementation::CredentialsOfAnotherRequest) {
+                // The credentials may be for another realm. Those for this realm cover the URL from here on.
+                auto& store = self->m_session->authentication_store;
+                auto site = self->top_level_site_of_authentication_entries();
+                if (auto entry = store.entry_for_realm(site, self->m_request->current_url(), realm); entry.has_value() && store.authorization_for_entry(site, self->m_request->current_url(), *entry).has_value())
+                    self->fetch_again_with_authentication_entry(*entry);
+                else if (!self->prompt_for_credentials())
+                    self->continue_after_response();
+            });
+    });
+    if (!request.has_value()) {
+        m_is_prompting_for_credentials = false;
+        return false;
+    }
+    // NB: The steps may have run already.
+    if (m_is_prompting_for_credentials)
+        m_authentication_request = request;
+    return true;
+}
+
+Utf16String NavigationParamsCreation::top_level_site_of_authentication_entries() const
+{
+    auto network_isolation_key = Web::Fetch::Infrastructure::determine_the_network_partition_key(*m_request);
+    return network_isolation_key.map([](auto const& key) { return key.top_level_site; }).value_or({});
+}
+
+void NavigationParamsCreation::fetch_with_credentials(ByteString const& realm, AuthenticationStore::Credentials credentials)
+{
+    m_authentication_entry_of_the_prompt = m_session->authentication_store.set_credentials(top_level_site_of_authentication_entries(), m_request->current_url(), realm, move(credentials));
+    fetch_again_with_authentication_entry(*m_authentication_entry_of_the_prompt);
+}
+
+void NavigationParamsCreation::fetch_again_with_authentication_entry(AuthenticationStore::EntryId entry)
+{
+    if (m_fetch_controller)
+        m_fetch_controller->hand_over_requester();
+    cancel_fetch();
+    m_fetch_controller = nullptr;
+    m_response_body = Web::Fetch::Engine::NullBody {};
+
+    // 15.2.2. Set request's body to the body of the result of safely extracting request's body's source.
+    if (auto const* body = m_request->body().get_pointer<Web::Fetch::Infrastructure::FetchBody>()) {
+        auto source = body->source();
+        m_request->set_body(Web::Fetch::Infrastructure::FetchBody::from_bytes(*source));
+    }
+
+    m_request->set_authentication(Web::Fetch::Infrastructure::Request::AuthenticationEntryForURL { m_request->current_url().serialize(URL::ExcludeFragment::Yes), entry });
+    fetch_the_next_response();
 }
 
 static Web::HTML::NavigationResponseBody navigation_response_body(Web::Fetch::Infrastructure::Response const& response, HashMap<Web::Fetch::Engine::TransportId, u64> const& devtools_request_ids)
@@ -882,11 +1013,16 @@ void NavigationParamsCreation::finish()
     auto source_policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(m_population_request.source_snapshot_params.source_policy_container);
     auto result_policy_container = Web::HTML::determine_navigation_params_policy_container(*m_response->url(), history_policy_container, source_policy_container, {}, m_response_policy_container);
 
+    // AD-HOC: HTML takes the embedder policy from the response, but extension files have no COEP header. Inherit the
+    //         parent's policy so it also applies to what the extension frame embeds.
+    if (auto const* container_document = m_navigable.container_document(); container_document && URL::is_extension_scheme(m_response->url()->scheme()))
+        result_policy_container->embedder_policy = container_document->embedder_policy();
+
     // 26. If navigable's container is an iframe, and response's timing allow passed flag is set, then set navigable's
     //     container's pending resource-timing start time to null.
     // NB: The container is in the process of the container document.
-    auto const& hosted_state = m_navigable.hosted_state();
-    if (m_navigable.parent() && hosted_state.has_value() && hosted_state->container.local_name.has_value() && *hosted_state->container.local_name == "iframe"sv && m_response->timing_allow_passed()) {
+    auto container = m_navigable.container();
+    if (container.has_value() && container->element.local_name.has_value() && *container->element.local_name == "iframe"sv && m_response->timing_allow_passed()) {
         if (m_other_process_steps.clear_container_pending_resource_timing_start_time && m_population_request.navigation_id.has_value())
             m_other_process_steps.clear_container_pending_resource_timing_start_time(*m_population_request.navigation_id);
     }

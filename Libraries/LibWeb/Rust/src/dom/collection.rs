@@ -16,13 +16,15 @@
 //! and children collections also remember the list for repeated full walks.
 //!
 //! What a collection remembers holds while the versions it was found at are the current ones, see CollectionValidity.
-//! The collection holds the nodes it remembers weakly: while the versions are current, they are all in the tree its
-//! root is in, which the root keeps alive, and it reads none of them once the versions changed.
+//! The collection holds the nodes it remembers weakly, and reads none of them once the versions changed or the heap
+//! has collected garbage since it last found the versions current. Nothing frees a node between two garbage
+//! collections, so the nodes it does read are alive whatever the versions say.
 //!
 //! A static collection represents the nodes it was made with, which it keeps alive, and has no root.
 //!
 //! The collections themselves are cells of the Rust bindings, which the caller keeps alive.
 
+use crate::dom::entry_node::EntryCollection;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::cell::UnsafeCell;
@@ -40,7 +42,7 @@ use indexmap::IndexMap;
 use libgc_api::Trace;
 use libgc_api::Visitor;
 use libgc_api::WeakImpl;
-use libgc_api::member::write_barrier;
+use libgc_api::member::store_member;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use super::child_index::element_children_stamp;
@@ -59,6 +61,7 @@ use super::strings::FlyStringField;
 use super::strings::equals_ignoring_ascii_case;
 use super::strings::units_equal;
 use super::tree_version::dom_tree_version;
+use super::tree_version::last_garbage_collection_stamp;
 use super::tree_version::last_stamp;
 use super::tree_version::take_next_stamp;
 use crate::html::all_collection;
@@ -90,8 +93,8 @@ crate::stage::main_thread_ffi_entries!(without_host);
 pub const COLLECTION_OFFSET: usize = 24;
 
 /// Where Node::RareData caches the childNodes and children collections. Node.cpp verifies both offsets.
-pub const RARE_DATA_CHILD_NODES_OFFSET: usize = 40;
-pub const RARE_DATA_CHILDREN_OFFSET: usize = 44;
+pub const RARE_DATA_CHILD_NODES_OFFSET: usize = 32;
+pub const RARE_DATA_CHILDREN_OFFSET: usize = 36;
 
 /// The length of a collection that has not counted its nodes since they last changed.
 pub const COLLECTION_LENGTH_UNKNOWN: u32 = u32::MAX;
@@ -376,7 +379,8 @@ pub struct CollectionNames {
 }
 
 /// The first element with each of the supported property names of a collection, in the order of the names. The elements
-/// are in the list of the collection or in its tree, see the module, while the versions are current.
+/// are in the list of the collection or in its tree, see the module, while the versions are current, and alive until
+/// the next garbage collection.
 /// https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
 struct NamedElements {
     elements: IndexMap<Utf16FlyString, NodeMember>,
@@ -384,6 +388,8 @@ struct NamedElements {
     attribute_version: u64,
     /// The stamp of the last change to an id or name attribute in the document.
     id_or_name_version: u64,
+    /// The stamp of the last garbage collection before the elements were found.
+    garbage_collection_stamp: u64,
 }
 
 /// The HTMLCollection or NodeList that a cell holds.
@@ -438,8 +444,7 @@ impl Collection {
         );
         core.set_list(
             nodes
-                // SAFETY: Guaranteed by the caller.
-                .map(|node| NodeMember::new(unsafe { NodeRef::from_cell(node, &main_thread) }.pointer()))
+                .map(|node| NodeMember::new(NodeRef::from_cell(node, &main_thread).pointer()))
                 .collect(),
         );
         Self {
@@ -517,7 +522,8 @@ impl CollectionCore {
 
     #[inline(always)]
     fn cursor(&self) -> Option<(NodeRef, u32)> {
-        // SAFETY: The cursor is only read once the versions are found current, so it is alive, see the module.
+        // SAFETY: The cursor is only read once the versions are found current, and no garbage has been collected since
+        //         the collection last found them so, so it is alive, see the module.
         let cursor = unsafe { NodeRef::from_member(&self.cursor) }?;
         Some((cursor, self.cursor_index.get()))
     }
@@ -564,6 +570,16 @@ impl CollectionCore {
         self.cursor.set(None);
         self.cursor_index.set(0);
         self.length.set(COLLECTION_LENGTH_UNKNOWN);
+    }
+
+    /// Remembers `length` as the number of nodes a walk past the last one counted. A list of another length does not
+    /// hold, so the collection forgets it.
+    #[inline(always)]
+    fn set_counted_length(&self, length: u32) {
+        if self.length.get() != length {
+            self.free_list();
+        }
+        self.length.set(length);
     }
 
     /// Frees the list of nodes, and answers whether there was one.
@@ -618,7 +634,7 @@ impl CollectionCore {
         if self.stamp.get() == last_stamp {
             return true;
         }
-        if !self.versions_were_found_current() {
+        if !self.versions_were_found_current(main_thread) {
             return false;
         }
         self.stamp.set(last_stamp);
@@ -626,10 +642,20 @@ impl CollectionCore {
     }
 
     #[inline(never)]
-    fn versions_were_found_current(&self) -> bool {
+    fn versions_were_found_current(&self, main_thread: &MainThread<'_>) -> bool {
         if self.is_static() {
             return true;
         }
+        // NB: The collection does not keep its cursor or the nodes of its list alive, so it forgets them once garbage
+        //     has been collected, see the module.
+        if self.stamp.get() < last_garbage_collection_stamp(main_thread) {
+            return false;
+        }
+        self.versions_match()
+    }
+
+    /// Whether the versions of a live collection are the current ones, whenever it last found them so.
+    fn versions_match(&self) -> bool {
         let root = self.root();
         let document = root.document_core();
         match self.validity {
@@ -904,7 +930,7 @@ fn count(main_thread: &mut MainThread<'_>, collection: &Collection) -> u32 {
         length += 1;
         node = find_forward(main_thread, collection, next_in_scope(core, current));
     }
-    core.length.set(length);
+    core.set_counted_length(length);
     length
 }
 
@@ -926,7 +952,7 @@ pub(crate) fn item(main_thread: &mut MainThread<'_>, collection: &Collection, in
                 CollectionFilter::All => {
                     let Some(next) = next_of_type(core, cursor) else {
                         // The cursor is at the last node, so we now know the length.
-                        core.length.set(index);
+                        core.set_counted_length(index);
                         return None;
                     };
                     // Counting also sets the cursor to the first child. Wait for an indexed
@@ -978,7 +1004,7 @@ fn next_matching(
         candidate = next_in_scope(core, next);
     }
     // NB: The walk went past the last node, so it counted them all.
-    core.length.set(index);
+    core.set_counted_length(index);
     None
 }
 
@@ -1014,7 +1040,8 @@ fn walk_to_item(main_thread: &mut MainThread<'_>, collection: &Collection, index
     }
     if let Some(list) = core.list() {
         let member = list.get(index as usize)?;
-        // SAFETY: The versions are current, so the nodes of the list are alive, see the module.
+        // SAFETY: The versions are current, and were so found since the last garbage collection, so the
+        //         nodes of the list are alive, see the module.
         let node = unsafe { NodeRef::from_member(member) }.expect("a list holds no null");
         // NB: The node after the cursor of a static collection is not the one after it in the tree.
         if !core.is_static() {
@@ -1030,7 +1057,7 @@ fn walk_to_item(main_thread: &mut MainThread<'_>, collection: &Collection, index
         _ => {
             let first = find_forward(main_thread, collection, first_in_scope(core));
             let Some(first) = first else {
-                core.length.set(0);
+                core.set_counted_length(0);
                 return None;
             };
             (first, 0)
@@ -1054,7 +1081,7 @@ fn walk_to_item(main_thread: &mut MainThread<'_>, collection: &Collection, index
     while node_index < index {
         let Some(next) = find_forward(main_thread, collection, next_in_scope(core, node)) else {
             // NB: The walk went past the last node, so it counted them all.
-            core.length.set(node_index + 1);
+            core.set_counted_length(node_index + 1);
             core.set_cursor(node, node_index);
             return None;
         };
@@ -1108,44 +1135,48 @@ fn remember_nodes_in_own_order(main_thread: &mut MainThread<'_>, collection: &Co
                 }
             }
         }
-        CollectionFilter::LabelsOfElement => {
-            let element = core.root();
-            let is_label_of_element = |main_thread: &MainThread<'_>, node: NodeRef| {
-                node.class_id() == NodeClassId::HTMLLabelElement && label::control(main_thread, node) == Some(element)
-            };
-            let tree_root = element.root();
-            if tree_root.is_document() {
-                // OPTIMIZATION: Every labelable element's labels list looks for the labels in its tree, and a document
-                //               can have thousands of labelable elements but only a handful of labels. So the document
-                //               finds its labels once per change to its tree, rather than each list walking the whole
-                //               tree for them.
-                let labels = cached_collection(main_thread, tree_root, CollectionFilter::LabelElements);
-                // SAFETY: The document keeps the collection.
-                let labels = unsafe { labels.as_ref() }.collection();
-                labels.core.validate(main_thread);
-                if labels.core.list().is_none() {
-                    remember_nodes(main_thread, labels);
-                }
-                for label in labels.core.list().expect("the document remembers its labels") {
-                    // SAFETY: The versions are current, so the nodes of the list are alive, see the module.
-                    let label = unsafe { NodeRef::from_member(label) }.expect("a list holds no null");
-                    if is_label_of_element(main_thread, label) {
-                        push(label);
-                    }
-                }
-            } else {
-                let mut current = Some(tree_root);
-                while let Some(node) = current {
-                    if is_label_of_element(main_thread, node) {
-                        push(node);
-                    }
-                    current = node.next_in_subtree(tree_root);
-                }
-            }
-        }
+        CollectionFilter::LabelsOfElement => for_each_label(main_thread, core.root(), push),
         _ => unreachable!("the collection walks its scope"),
     }
     core.set_list(nodes);
+}
+
+/// Calls `push` with the labels of the labelable element `element`, in tree order.
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+pub(crate) fn for_each_label(main_thread: &mut MainThread<'_>, element: NodeRef, mut push: impl FnMut(NodeRef)) {
+    let is_label_of_element = |main_thread: &MainThread<'_>, node: NodeRef| {
+        node.class_id() == NodeClassId::HTMLLabelElement && label::control(main_thread, node) == Some(element)
+    };
+    let tree_root = element.root();
+    if tree_root.is_document() {
+        // OPTIMIZATION: Every labelable element's labels list looks for the labels in its tree, and a document
+        //               can have thousands of labelable elements but only a handful of labels. So the document
+        //               finds its labels once per change to its tree, rather than each list walking the whole
+        //               tree for them.
+        let labels = cached_collection(main_thread, tree_root, CollectionFilter::LabelElements);
+        // SAFETY: The document keeps the collection.
+        let labels = unsafe { labels.as_ref() }.collection();
+        labels.core.validate(main_thread);
+        if labels.core.list().is_none() {
+            remember_nodes(main_thread, labels);
+        }
+        for label in labels.core.list().expect("the document remembers its labels") {
+            // SAFETY: The versions are current, and were so found since the last garbage collection, so
+            //         the nodes of the list are alive, see the module.
+            let label = unsafe { NodeRef::from_member(label) }.expect("a list holds no null");
+            if is_label_of_element(main_thread, label) {
+                push(label);
+            }
+        }
+    } else {
+        let mut current = Some(tree_root);
+        while let Some(node) = current {
+            if is_label_of_element(main_thread, node) {
+                push(node);
+            }
+            current = node.next_in_subtree(tree_root);
+        }
+    }
 }
 
 /// Make the list of nodes represented by a collection with no list.
@@ -1176,11 +1207,13 @@ fn with_named_elements<T>(
         .root()
         .document_core()
         .collection_attribute_version(CollectionAttributeType::IdOrName.index());
+    let garbage_collection_stamp = last_garbage_collection_stamp(main_thread);
     let mut named_elements = collection.named_elements.take();
     let is_current = named_elements.as_ref().is_some_and(|named_elements| {
         named_elements.tree_version == core.tree_version.get()
             && named_elements.attribute_version == core.attribute_version.get()
             && named_elements.id_or_name_version == id_or_name_version
+            && named_elements.garbage_collection_stamp == garbage_collection_stamp
     });
     if !is_current {
         named_elements = Some(Box::new(NamedElements {
@@ -1188,6 +1221,7 @@ fn with_named_elements<T>(
             tree_version: core.tree_version.get(),
             attribute_version: core.attribute_version.get(),
             id_or_name_version,
+            garbage_collection_stamp,
         }));
     }
     let result = callback(&named_elements.as_ref().expect("the named elements were found").elements);
@@ -1255,7 +1289,7 @@ pub(crate) fn named_item(
     //    or null if there is no such element.
     let key = Utf16FlyString::from_utf16_string(key);
     with_named_elements(main_thread, collection, |elements| {
-        // SAFETY: The versions are current, so the elements are alive, see the module.
+        // SAFETY: The elements were found since the last garbage collection, so they are alive, see the module.
         elements
             .get(&key)
             .and_then(|element| unsafe { NodeRef::from_member(element) })
@@ -1263,36 +1297,28 @@ pub(crate) fn named_item(
 }
 
 /// The number of nodes `collection` represents.
-///
-/// # Safety
-///
-/// The collection must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_collection_length(collection: &CollectionCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub extern "C" fn rust_dom_collection_length(collection: EntryCollection<'_>) -> u32 {
+    let (mut main_thread, collection) = collection.enter();
     length(&mut main_thread, collection.collection())
 }
 
 /// The node at `index` among the nodes `collection` represents, or null.
-///
-/// # Safety
-///
-/// The collection must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_collection_item(collection: &CollectionCell, index: u32) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub extern "C" fn rust_dom_collection_item(collection: EntryCollection<'_>, index: u32) -> *const NodeCell {
+    let (mut main_thread, collection) = collection.enter();
     item(&mut main_thread, collection.collection(), index)
         .map_or(core::ptr::null(), |node| node.cell() as *const NodeCell)
 }
 
-/// Whether `collection` remembers nodes or their number at the current versions.
+/// Whether `collection` remembers nodes or their number at the current versions, for tests.
 pub fn has_valid_cache(on_main_thread: impl crate::stage::OnMainThread, collection: &Collection) -> bool {
     let main_thread = MainThread::of(on_main_thread);
     let core = &collection.core;
-    core.versions_are_current(&main_thread)
-        && (core.length.get() != COLLECTION_LENGTH_UNKNOWN || core.cursor().is_some())
+    // NB: This leaves out garbage collections, which also have the collection forget its nodes, so that the answer
+    //     does not depend on when the heap collects.
+    (core.is_static() || core.stamp.get() == last_stamp(&main_thread) || core.versions_match())
+        && (core.length.get() != COLLECTION_LENGTH_UNKNOWN || core.cursor.get().is_some())
 }
 
 /// A field that holds an HTMLCollection, laid out as C++'s GC::Member<DOM::HTMLCollection>.
@@ -1425,8 +1451,7 @@ impl CachedCollections {
         }
         // SAFETY: The buffer holds `count + 2` entries.
         let slot = unsafe { &(*entries.add(count)).collection };
-        write_barrier(slot.0.as_ptr(), compressed);
-        slot.0.set(compressed);
+        store_member(&slot.0, compressed);
     }
 }
 
@@ -1538,8 +1563,7 @@ pub(crate) fn child_collection(
         .collection_slot(offset)
         .expect("a node has rare data once it was ensured");
     let compressed = libgc_api::member::compress(heap_region_base(), collection.as_ptr().addr());
-    write_barrier(slot.as_ptr(), compressed);
-    slot.set(compressed);
+    store_member(slot, compressed);
     collection
 }
 

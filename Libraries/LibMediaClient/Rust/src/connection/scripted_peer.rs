@@ -7,13 +7,15 @@
 // The media server of the unit tests, which have no C++ side: the other end of each connection that the client of the
 // test's thread makes, which the test speaks through.
 
-use super::CancellableWaitStart;
+use super::{CancellableWaitStart, ServerEnd};
 use crate::client::Client;
 use crate::ipc_types::{media_client, media_server};
 use core::ffi::c_void;
 use libipc_rust::Attachment;
 use libipc_rust::transport::Transport;
-use libipc_rust::wire::{Decode, Decoder, EndpointMessage, SyncMessage, decode_message_header};
+use libipc_rust::wire::{
+    Decode, Decoder, EndpointMessage, MessageHeader, SyncMessage, decode_message_header, set_request_id,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,8 +23,7 @@ use std::thread::JoinHandle;
 
 #[derive(Default)]
 struct ScriptedPeer {
-    // The error that the transport factory fails with, if it does.
-    factory_error: Option<String>,
+    has_no_way_to_reach_the_browser: bool,
     connections_made: usize,
     // The server's end of the latest connection.
     server: Option<Arc<Transport>>,
@@ -94,20 +95,19 @@ pub(super) fn end_cancellable_wait() {
     assert!(ended_wait.is_some());
 }
 
-pub(crate) fn request_transport() -> Result<Transport, String> {
+pub(crate) fn connect_to_server(client: ServerEnd) -> bool {
     PEER.with_borrow_mut(|peer| {
-        if let Some(error) = &peer.factory_error {
-            return Err(error.clone());
+        if peer.has_no_way_to_reach_the_browser {
+            return false;
         }
-        let (server, handle) = Transport::create_paired().unwrap();
-        peer.server = Some(Arc::new(server));
+        peer.server = Some(Arc::new(client.into_transport().unwrap()));
         peer.connections_made += 1;
-        Ok(Transport::from_handle(handle).unwrap())
+        true
     })
 }
 
-pub(crate) fn fail_to_connect_with(error: &str) {
-    PEER.with_borrow_mut(|peer| peer.factory_error = Some(error.to_string()));
+pub(crate) fn have_no_way_to_reach_the_browser() {
+    PEER.with_borrow_mut(|peer| peer.has_no_way_to_reach_the_browser = true);
 }
 
 pub(crate) fn connections_made() -> usize {
@@ -124,8 +124,9 @@ pub(crate) fn send_from_server<M: EndpointMessage<Endpoint = media_client::Endpo
 }
 
 // What the server answers a synchronous request with, whenever it gets to it.
-pub(crate) fn send_response_from_server<M: EndpointMessage>(response: M) {
-    let (bytes, attachments) = response.encode_message().unwrap();
+pub(crate) fn send_response_from_server<M: EndpointMessage>(request_id: u64, response: M) {
+    let (mut bytes, attachments) = response.encode_message().unwrap();
+    set_request_id(&mut bytes, request_id);
     server().post_message(bytes, attachments).unwrap();
 }
 
@@ -168,6 +169,14 @@ fn take_all_posted() -> Vec<(i32, Vec<u8>, Vec<Attachment>)> {
 }
 
 // Takes what the client sent so far, keeping the messages of the given type.
+pub(crate) fn take_request_ids<M: EndpointMessage<Endpoint = media_server::Endpoint>>() -> Vec<u64> {
+    take_all_posted()
+        .into_iter()
+        .filter(|(id, _, _)| *id == M::MESSAGE_ID)
+        .map(|(_, bytes, _)| MessageHeader::read(&bytes).unwrap().request_id)
+        .collect()
+}
+
 pub(crate) fn take_posted<M: EndpointMessage<Endpoint = media_server::Endpoint> + Decode>() -> Vec<M> {
     take_all_posted()
         .into_iter()
@@ -196,11 +205,13 @@ pub(crate) fn answer_next_request<M: SyncMessage<Endpoint = media_server::Endpoi
     response: M::Response,
 ) -> JoinHandle<M> {
     let server = server();
-    let (bytes, attachments) = response.encode_message().unwrap();
+    let (mut bytes, attachments) = response.encode_message().unwrap();
     std::thread::spawn(move || {
         // The client waits for an answer for as long as it takes, so a failure here hangs up on it.
         let _hang_up_on_failure = CloseWhenPanicking(Arc::clone(&server));
         let (bytes_of_request, attachments_of_request) = server.receive().unwrap().into_parts();
+        let header = MessageHeader::read(bytes_of_request.as_ref()).unwrap();
+        set_request_id(&mut bytes, header.request_id);
         let request = decode_with_attachments::<M>(bytes_of_request.as_ref(), attachments_of_request);
         server.post_message(bytes, attachments).unwrap();
         request

@@ -12,7 +12,6 @@ use super::host::{
     FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
     FfiReplacedImagePaintFacts, FfiVideoPaintFacts,
 };
-use super::image_content::ImageContent;
 use super::image_map_areas::PublishedImageMapArea;
 use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
@@ -314,8 +313,7 @@ pub(crate) fn apply_search_text(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_search_text(host: &DocumentHost) {
+pub(crate) fn clear_search_text(host: &DocumentHost) {
     // Rows that show no search text have none to clear, which spares the write that would leave the rows the host
     // holds stale.
     if !host.host_tables().shows_search_text.replace(false) {
@@ -330,8 +328,7 @@ pub(crate) fn apply_spelling_errors(host: &DocumentHost, viewport: NodeSlotId, e
     queue(host, PaintChange::ApplySpellingErrors { viewport, errors });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_spelling_errors(host: &DocumentHost) {
+pub(crate) fn clear_spelling_errors(host: &DocumentHost) {
     // Rows that show no spelling errors have none to clear.
     if !host.host_tables().shows_spelling_errors.replace(false) {
         return;
@@ -360,8 +357,7 @@ pub(crate) fn apply_custom_highlights(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
+pub(crate) fn clear_custom_highlights(host: &DocumentHost) {
     // Rows that show no custom highlights have none to clear.
     if !host.host_tables().shows_custom_highlights.replace(false) {
         return;
@@ -369,16 +365,11 @@ pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
     queue(host, PaintChange::ClearCustomHighlights);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
+pub(crate) fn set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
     queue(host, PaintChange::SetHasRegisteredCustomHighlightRanges(has_ranges));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_custom_highlight_row_generation(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> u64 {
+pub(crate) fn custom_highlight_row_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
     super::ffi::read_arena(host, read, (), |arena, ()| {
         arena.paint_state().custom_highlight_row_generation
     })
@@ -534,8 +525,7 @@ unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts>
         unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&natural_size),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content,
         preserve_aspect_ratio_align,
         preserve_aspect_ratio_meet_or_slice,
     })
@@ -565,8 +555,7 @@ fn generated_image_paint_facts(image: &GeneratedImage) -> ImagePaintFacts {
     let content = unsafe { image_provider::content_of_image_data(image.image_data()) };
     ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&image.shown_natural_size()),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content,
         ..ImagePaintFacts::default()
     }
 }

@@ -6,10 +6,19 @@
 
 //! The label element, https://html.spec.whatwg.org/multipage/forms.html#the-label-element
 
+use core::ptr::NonNull;
+
+use crate::dom::collection::COLLECTION_OF_NODES;
+use crate::dom::collection::CollectionCell;
+use crate::dom::collection::CollectionFilter;
+use crate::dom::collection::CollectionNames;
+use crate::dom::collection::CollectionRecipe;
+use crate::dom::collection::cached_collection_made_by;
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_LABELABLE;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::id_map::get_an_element_by_id;
@@ -23,8 +32,6 @@ use crate::html::form_owner::is_form_associated_custom_element;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The bit of the class state of a label element that is set while its activation behavior clicks its labeled control.
 const LABEL_CLICK_IN_PROGRESS: u8 = 1 << 0;
@@ -43,6 +50,33 @@ pub(crate) fn is_labelable(element: NodeRef) -> bool {
             .is_some_and(|core| core.class_state() != INPUT_TYPE_STATE_HIDDEN);
     }
     is_form_associated_custom_element(element)
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+pub(crate) fn labels(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    make: impl FnOnce(CollectionRecipe) -> NonNull<CollectionCell>,
+) -> Option<NonNull<CollectionCell>> {
+    // Labelable elements and all input elements have a live NodeList object associated with them that represents the
+    // list of label elements, in tree order, whose labeled control is the element in question. The labels IDL attribute
+    // of labelable elements that are not form-associated custom elements, and the labels IDL attribute of input
+    // elements, on getting, must return that NodeList object, and that same value must always be returned, unless this
+    // element is an input element whose type attribute is in the Hidden state, in which case it must instead return
+    // null.
+    if !is_labelable(element) {
+        return None;
+    }
+    let filter = CollectionFilter::LabelsOfElement;
+    let recipe = CollectionRecipe {
+        scope: filter.scope_of_cached_collection(),
+        filter,
+        flags: COLLECTION_OF_NODES,
+        names: CollectionNames::default(),
+    };
+    Some(cached_collection_made_by(main_thread, element, filter, |_| {
+        make(recipe)
+    }))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#labeled-control
@@ -146,7 +180,7 @@ pub(crate) fn activation_behavior(
     }
 
     // AD-HOC: Click and focus the control, matching typical platform behavior.
-    //         This matches the behavior of HTMLElement::click(), but the original event properties are preserved.
+    //         This matches the behavior of html_element::click(), but the original event properties are preserved.
     let core = label.element_core().expect("a label element is an element");
     if core.class_state() & LABEL_CLICK_IN_PROGRESS != 0 {
         return;
@@ -175,13 +209,8 @@ pub(crate) fn activation_behavior(
 
 /// The labeled control of `label`, a label element, for C++.
 /// https://html.spec.whatwg.org/multipage/forms.html#labeled-control
-///
-/// # Safety
-///
-/// The label must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_label_control(label: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, label) = unsafe { main_thread_and_node(label) };
+pub extern "C" fn rust_html_label_control(label: EntryNode<'_>) -> *const NodeCell {
+    let (main_thread, label) = label.enter();
     control(&main_thread, label).map_or(core::ptr::null(), |control| core::ptr::from_ref(control.cell()))
 }

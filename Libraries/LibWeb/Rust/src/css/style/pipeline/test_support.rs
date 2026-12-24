@@ -10,24 +10,22 @@
 //! reference matcher.
 
 use super::super::bridge::{
-    BoundScopeChain, FfiDocumentStyleComputationInputs, FfiFontResolutionRequest, FfiHostHandle, FfiResolvedFont,
-    element_adjustment_fact, publish_style_rule,
+    BoundScopeChain, FfiDocumentStyleComputationInputs, FfiHostHandle, ResolvedFont, element_adjustment_fact,
+    publish_style_rule,
 };
-use super::super::font_resolution::{FontResolverHost, PublishedFontFaces};
+use super::super::font_resolution::{FontResolverHost, HeldResolvedFont};
 use super::super::*;
+use super::compute::DocumentFonts;
 use super::records::Record;
 use super::write_once::WriteOnce;
 use super::{self_check, traversal};
+use crate::css::style_compute::FfiFontMetrics;
 use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Every request resolves to one font with these metrics, which nothing follows the handles of.
-unsafe extern "C" fn resolve_font(
-    _memo: *const std::ffi::c_void,
-    _snapshot: *const std::ffi::c_void,
-    _request: FfiFontResolutionRequest,
-) -> FfiResolvedFont {
-    FfiResolvedFont {
+fn resolve_font() -> HeldResolvedFont {
+    HeldResolvedFont(ResolvedFont {
         first_available_font: FfiHostHandle::from_pointer(std::ptr::dangling()),
         font_cascade_list: FfiHostHandle::from_pointer(std::ptr::null()),
         ascent: 12.0,
@@ -36,8 +34,9 @@ unsafe extern "C" fn resolve_font(
         x_height: 8.0,
         cap_height: 11.0,
         zero_advance: 8.0,
+        ideographic_advance_or_nan: f32::NAN,
         font_size_adjust_from_font: 0.0,
-    }
+    })
 }
 
 /// An engine hosted as a document's is, as far as computing records goes: it has a font resolver
@@ -46,29 +45,25 @@ unsafe extern "C" fn resolve_font(
 pub(super) fn hosted_engine() -> StyleEngine {
     let mut engine = StyleEngine::new();
     engine.share_the_process_style_for_test();
-    // SAFETY: The test build's host object references and unreferences do nothing.
-    let font_faces = unsafe { PublishedFontFaces::adopt(std::ptr::dangling(), std::ptr::dangling()) };
-    engine.host.font_resolver = Some(FontResolverHost::with_callbacks(resolve_font, resolve_font, font_faces));
+    engine.host.font_resolver = Some(FontResolverHost::answering_with(resolve_font));
     engine.retained.font_resolution = Some(Default::default());
     // NB: CSS pixels count in 64ths of a pixel raw.
     engine.retained.document_style_computation_inputs = FfiDocumentStyleComputationInputs {
         viewport_width: 800.0,
         viewport_height: 600.0,
-        root_font_size: 16.0,
-        root_font_x_height: 8.0,
-        root_font_cap_height: 11.0,
-        root_font_zero_advance: 8.0,
-        root_line_height: 18.0,
-        root_effective_zoom: 1.0,
-        initial_font_size: 16.0,
-        initial_font_x_height: 8.0,
-        initial_font_cap_height: 11.0,
-        initial_font_zero_advance: 8.0,
         initial_font_size_raw: 16 << 6,
         default_font_size_raw: 16 << 6,
         device_pixels_per_css_pixel: 1.0,
         ..Default::default()
     };
+    engine.retained.document_fonts = DocumentFonts::without_document_element(FfiFontMetrics {
+        font_size: 16.0,
+        x_height: 8.0,
+        cap_height: 11.0,
+        zero_advance: 8.0,
+        line_height: 18.0,
+        ideographic_advance: 16.0,
+    });
     engine
 }
 
@@ -87,7 +82,7 @@ thread_local! {
 /// The atom of `name`, as the host interns the names elements carry and selectors test.
 pub(super) fn atom(engine: &mut StyleEngine, name: &str) -> StyleAtomID {
     let string = ak::Utf16FlyString::from_utf16(&name.encode_utf16().collect::<Vec<_>>());
-    let atom = engine.intern_atom(string.raw_identity());
+    let atom = engine.atoms.intern(&string);
     // NB: Each engine has atoms of its own, so the name of an atom is the one interned last.
     NAMES.with_borrow_mut(|names| {
         names.strings.push(string);
@@ -281,7 +276,7 @@ pub(super) struct ParsedRule {
 pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
     use crate::css::css_tokenizer::TokenizerInput;
     use crate::css::parser::syntax_parser::parse_shared_stylesheet;
-    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count, rust_rule_type};
+    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count};
     let units: Vec<_> = source.encode_utf16().collect();
     // NB: A random function parses only where its declaration is numbered, as the host numbers
     //     those of a sheet.
@@ -297,7 +292,7 @@ pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
         .map(|index| {
             let rule = rules.rule_at(index);
             assert!(
-                matches!(rust_rule_type(&rule), NativeRuleType::Style),
+                matches!(rule.cssom_type(), NativeRuleType::Style),
                 "only style rules are published: {source:?}"
             );
             ParsedRule {

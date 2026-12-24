@@ -6,6 +6,7 @@
 
 //! The nodes of the fragment fast path, which the scanner in the parser crate wrote down the operations for.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::OnceCell;
 use core::ptr::NonNull;
 
@@ -18,12 +19,13 @@ use libweb_html_tokenizer::fragment::ScannedFragment;
 
 use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::RepeatedAttributes;
-use crate::dom::attributes::append_attributes_to_new_element;
+use crate::dom::attributes::append_initial_attributes;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::element_factory::ElementRegistry;
-use crate::dom::element_factory::create_an_uncustomized_html_element;
+use crate::dom::element_factory::create_an_uncustomized_element;
 use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::element_interface::html_element_interface;
+use crate::dom::element_objects::ElementConstructor;
 use crate::dom::insert::insert;
 use crate::dom::insert::parser_insert;
 use crate::dom::links::append_new_child_for_parser;
@@ -33,6 +35,7 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
 use crate::dom::node_core::DOCUMENT_IS_HTML_DOCUMENT;
+use crate::dom::node_objects::ParserAllocations;
 use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
@@ -48,14 +51,11 @@ use crate::html::form_controls::is_resettable_html_element_class;
 use crate::html::form_controls::run_reset_algorithm_of_new_element;
 use crate::html::parser::insert_node_for_parser;
 use crate::html::parser::utf16_view_from_ffi;
-use crate::html::parser::web_html_parser_shared_element_data_cache;
 use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
 use crate::html::text_control::text_control_core;
 use crate::html::the_end::run_the_end_without_an_html_parser;
 use crate::namespace;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Sets the encoding of `document` to UTF-8, its source to `source`, and its mode to "quirks".
@@ -199,9 +199,10 @@ fn make_string(input: Utf16View<'_>, start: u32, length: u32, is_ascii: bool) ->
 }
 
 /// What making the elements of a tag name of the fragment takes.
-struct TagInterface {
+struct TagInterface<'a> {
     qualified_name: NonNull<QualifiedNameImpl>,
-    interface: NodeClassId,
+    constructor: ElementConstructor<'a>,
+    is_input: bool,
     resettable: bool,
     repeated_attributes: Option<RepeatedAttributes>,
 }
@@ -229,8 +230,7 @@ fn build(
     top_level_nodes: &mut RootedNodes<'_>,
 ) {
     // OPTIMIZATION: Elements with the same attributes share one attribute list, which the document keeps for them.
-    // SAFETY: The document is live, and this runs on the main thread.
-    let shared_lists = unsafe { web_html_parser_shared_element_data_cache(document.cell()) };
+    let shared_lists = crate::dom::document::shared_element_data_cache(document);
 
     // OPTIMIZATION: The nodes and their parents are new and detached. Link them without the checks or
     //               insertion steps that can do nothing for a tree no one has seen. Inserting the roots
@@ -238,6 +238,7 @@ fn build(
     // NB: The list keeps every open element alive, directly or through an ancestor. The parent links
     //     we set as we go are also the stack of open elements.
     let mut parent = initial_parent;
+    let allocations = ParserAllocations::new(&document);
 
     let mut recent_long_strings = RecentLongStrings::default();
     let mut find_or_make_string = |start: u32, length: u32, is_ascii: bool| match input {
@@ -271,7 +272,8 @@ fn build(
         let interface = html_element_interface(local_name);
         tag_interfaces.push(TagInterface {
             qualified_name,
-            interface,
+            constructor: ElementConstructor::for_parser(interface, &allocations),
+            is_input: interface == NodeClassId::HTMLInputElement,
             resettable: is_resettable_html_element_class(interface),
             repeated_attributes: None,
         });
@@ -285,11 +287,11 @@ fn build(
                 // SAFETY: The name is held.
                 let name = unsafe { tag_interface.qualified_name.as_ref() };
                 let element =
-                    create_an_uncustomized_html_element(main_thread, document, tag_interface.interface, name, registry);
+                    create_an_uncustomized_element(main_thread, document, tag_interface.constructor, name, registry);
                 if operation.length > 0 {
                     // OPTIMIZATION: An input element leaves the steps for its checked and value attributes to the reset
                     //               algorithm, which runs below. The scanner only takes the Text and Checkbox states.
-                    let is_input = tag_interface.interface == NodeClassId::HTMLInputElement;
+                    let is_input = tag_interface.is_input;
                     if is_input {
                         text_control_core(&element).set(INPUT_PARSER_IS_APPENDING_ATTRIBUTES, true);
                     }
@@ -351,7 +353,7 @@ fn build(
                         // SAFETY: The element is new and the names are held for the call.
                         //         The document keeps the lists, which nothing else borrows.
                         unsafe {
-                            append_attributes_to_new_element(
+                            append_initial_attributes(
                                 main_thread,
                                 element,
                                 &element_attributes,
@@ -396,7 +398,7 @@ fn build(
                 // OPTIMIZATION: Text in an element is made and appended to it in one step.
                 match parent {
                     None => top_level_nodes.push(create_text(main_thread, document, data)),
-                    Some(parent) => append_new_text_for_parser(main_thread, parent, data),
+                    Some(parent) => append_new_text_for_parser(main_thread, &allocations, parent, data),
                 }
             }
         }
@@ -414,6 +416,7 @@ fn build(
     for known in known_attribute_names {
         release_qualified_name(main_thread, known.qualified_name);
     }
+    allocations.finish(main_thread);
 }
 
 fn can_parse_in_context(context: NodeRef) -> bool {
@@ -583,9 +586,11 @@ fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input
 /// `document` must be a live document, `input` must name as many live code units as its length says, and the call must
 /// be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_try_parse_document_fast(document: &NodeCell, input: RustFfiHtmlUtf16View) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub unsafe extern "C" fn rust_html_try_parse_document_fast(
+    document: EntryNode<'_>,
+    input: RustFfiHtmlUtf16View,
+) -> bool {
+    let (mut main_thread, document) = document.enter();
     // SAFETY: Guaranteed by the caller.
     try_parse_document(&mut main_thread, document, unsafe { utf16_view_from_ffi(input) })
 }

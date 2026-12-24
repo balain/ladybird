@@ -54,10 +54,12 @@ use libgfx_rust::{
     IntRect, IntSize, InterpolationColorSpace, LineStyle, MaskKind, ScalingMode, ShouldAntiAlias, WindingRule,
     affine_to_matrix, enclosed_int_rect, enclosing_int_rect, translated_then_multiplied,
 };
+use std::any::Any;
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_void;
 use std::hash::Hasher;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Paints what a raster holds through the painter of the raster, from the canvas that the raster starts with.
 pub type PaintRaster<'a, Painter> = &'a mut dyn FnMut(&mut Painter, CanvasAtStart);
@@ -97,13 +99,20 @@ pub enum PaintSource<'a, Raster> {
     RasterPattern(&'a Raster, ImagePattern),
 }
 
+/// A frame of a video, which only the painter looks into, and which lives for as long as a source shares it.
+pub type OpaqueVideoFrame = Arc<dyn Any + Send + Sync>;
+
+/// A surface of a canvas, which only the painter looks into, and which lives for as long as a source shares it.
+pub type OpaqueSurface = Rc<dyn Any>;
+
 pub enum ImageSource {
     ImageFrame(ImageFrameSource),
-    Canvas(CanvasId),
-    VideoSink(VideoSinkHandle),
-    HeldVideoFrame {
+    /// The surface that holds the content of the canvas.
+    Canvas(OpaqueSurface),
+    /// The painter keeps the image it makes of the frame for as long as the frame is the one drawn last of the sink.
+    VideoFrame {
         sink_handle: VideoSinkHandle,
-        generation: u64,
+        frame: OpaqueVideoFrame,
     },
     /// A surface that holds the frame of another context.
     Surface(*mut c_void),
@@ -209,6 +218,7 @@ struct CanvasLevel {
     /// Pixels of the canvas outside of which the clips leave nothing, or None where nothing bounds them. They can hold
     /// more than the clips leave, never less.
     clip_bounds: Option<FloatRect>,
+    path_clip: Option<(ClipNodeIndex, SpatialNodeIndex)>,
     draws_onto_lcd_text_target: bool,
 }
 
@@ -240,6 +250,7 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 matrix: start.matrix,
                 draw_space: None,
                 clip_bounds: Some(start.clip_bounds.to_float()),
+                path_clip: None,
                 draws_onto_lcd_text_target: start.allows_lcd_text,
             },
             saved: Vec::new(),
@@ -369,6 +380,9 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
 
     pub fn push_layer(&mut self, layer: &ReplayLayer) {
         self.save();
+        if layer.filter_bytes_size != 0 {
+            self.level.path_clip = None;
+        }
         // SAFETY: The replay hands a painter filter bytes that outlive the call.
         self.grow_by_reach_of(unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) });
         let draws_content_onto_canvas_below = layer_draws_its_content_onto_the_canvas_below(layer);
@@ -540,23 +554,30 @@ impl CompositedContexts for NoCompositedContexts {
 }
 
 /// The frame state a replay paints a display list with: where the frame presents the scroll containers and the
-/// scrollbars, the time it shows a blinking caret at, and the frames of the contexts it draws.
+/// scrollbars, the time it shows a blinking caret at, and the frames of the contexts and the videos it draws.
 #[derive(Clone, Copy)]
 pub struct ReplayFrame<'a> {
     pub scroll_offsets: &'a [FloatPoint],
     pub scrollbars: &'a [ScrollbarShownByFrame],
     pub time_ns: i64,
     pub composited_contexts: &'a dyn CompositedContexts,
+    /// Answers the frame that a video sink shows now, which is none for a sink that shows none.
+    pub current_video_frame: &'a dyn Fn(VideoSinkHandle) -> Option<OpaqueVideoFrame>,
+    /// Answers the surface that a canvas shows now, which is none for a canvas that shows nothing.
+    pub current_canvas_surface: &'a dyn Fn(CanvasId) -> Option<OpaqueSurface>,
 }
 
 impl ReplayFrame<'_> {
-    /// A frame that scrolls nothing, presents no scrollbar of its own, and draws no other context.
+    /// A frame that scrolls nothing, presents no scrollbar of its own, and draws no other context, no video and no
+    /// canvas.
     pub fn unscrolled(time_ns: i64) -> Self {
         Self {
             scroll_offsets: &[],
             scrollbars: &[],
             time_ns,
             composited_contexts: &NoCompositedContexts,
+            current_video_frame: &|_| None,
+            current_canvas_surface: &|_| None,
         }
     }
 
@@ -1171,6 +1192,7 @@ fn rounded_rect(rect: IntRect, corner_radii: CornerRadii) -> RoundedRect {
 
 fn fill_rounded_rect_ring<Painter: ReplayPainter + ?Sized>(
     canvas: &mut ReplayCanvas<'_, Painter>,
+    tree: &VisualContextTree,
     command: &FillRoundedRectRing,
 ) {
     let rect = command.rect;
@@ -1219,16 +1241,24 @@ fn fill_rounded_rect_ring<Painter: ReplayPainter + ?Sized>(
         bottom_right: inner_corner(radii.bottom_right, right, bottom),
         bottom_left: inner_corner(radii.bottom_left, left, bottom),
     };
+    let inner = rounded_rect(inner, inner_radii);
+    if let Some((clip, space)) = canvas.level.path_clip
+        && canvas.draw_space() == Some(space)
+        && let ClipNodeData::Path(path) = &tree.clip_nodes[clip.0 as usize].data
+        && path.path.matches_rounded_rect(inner.rect, inner.corner_radii)
+    {
+        return;
+    }
     let ring = Shape::RoundedRectRing {
         outer: rounded_rect(rect, radii),
-        inner: rounded_rect(inner, inner_radii),
+        inner,
     };
     canvas.painter.fill(&ring, &paint);
 }
 
-fn shadow_paint<'a, Raster>(color: Color, blur_radius: i32) -> Paint<'a, Raster> {
+fn shadow_paint<'a, Raster>(color: Color, blur_radius: f32) -> Paint<'a, Raster> {
     Paint {
-        blur_sigma: (blur_radius / 2) as f32,
+        blur_sigma: blur_radius / 2.0,
         ..color_paint(color, 1.0, ShouldAntiAlias::Yes)
     }
 }
@@ -1257,8 +1287,7 @@ fn paint_path_box_shadow<Painter: ReplayPainter + ?Sized>(
         (true, true) => (shape, -command.spread_distance),
     };
     // Everything outside the shape casts an inner shadow, so it is a rect reaching past the blur with the shape cut out.
-    let margin =
-        command.spread_distance.abs() + offset.x.abs() + offset.y.abs() + (command.blur_radius * 2) as f32 + 1.0;
+    let margin = command.spread_distance.abs() + offset.x.abs() + offset.y.abs() + command.blur_radius * 2.0 + 1.0;
     let cut_out_of = command.inner.then(|| {
         bounds
             .inflated(margin * 2.0, margin * 2.0)
@@ -1515,7 +1544,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 glyphs: span_of_validated_values(payload, command.glyphs),
                 baseline_start: command.translation,
                 scale: command.scale,
-                horizontal_scale: 1.0,
+                horizontal_scale: command.horizontal_scale,
                 font_smoothing: command.font_smoothing,
                 lcd_antialiased: canvas.draws_glyph_run_with_lcd_antialiasing(&command),
                 stroke_width: command.stroke_width,
@@ -1533,12 +1562,12 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                     glyphs: span_of_validated_values(payload, command.glyphs),
                     baseline_start: command.translation,
                     scale: command.scale,
-                    horizontal_scale: 1.0,
+                    horizontal_scale: command.horizontal_scale,
                     font_smoothing: command.font_smoothing,
                     ..Default::default()
                 };
                 let paint = Paint {
-                    blur_sigma: (layer.blur_radius / 2) as f32,
+                    blur_sigma: layer.blur_radius / 2.0,
                     color_glyphs_as_silhouettes: true,
                     ..Paint::new(PaintSource::Color(layer.color))
                 };
@@ -1643,24 +1672,31 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         }
         DisplayListCommandType::DrawCanvas => {
             let command = read_command::<DrawCanvas>(payload);
+            let Some(surface) = (context.frame.current_canvas_surface)(command.canvas_id) else {
+                return;
+            };
             let draw = ImageDraw {
                 dst_rect: command.dst_rect.to_float(),
                 scaling_mode: command.scaling_mode,
                 ..Default::default()
             };
-            let source = ImageSource::Canvas(command.canvas_id);
+            let source = ImageSource::Canvas(surface);
             canvas
                 .painter
                 .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
         }
         DisplayListCommandType::DrawVideoFrame => {
             let command = read_command::<DrawVideoFrame>(payload);
+            let sink_handle = command.video_sink_handle;
+            let Some(frame) = (context.frame.current_video_frame)(sink_handle) else {
+                return;
+            };
             let draw = ImageDraw {
                 dst_rect: command.dst_rect.to_float(),
                 scaling_mode: command.scaling_mode,
                 ..Default::default()
             };
-            let source = ImageSource::VideoSink(command.video_sink_handle);
+            let source = ImageSource::VideoFrame { sink_handle, frame };
             canvas
                 .painter
                 .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
@@ -1908,7 +1944,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         }
         DisplayListCommandType::DrawLine => draw_line(canvas.painter, &read_command::<DrawLine>(payload)),
         DisplayListCommandType::FillRoundedRectRing => {
-            fill_rounded_rect_ring(canvas, &read_command::<FillRoundedRectRing>(payload));
+            fill_rounded_rect_ring(canvas, tree, &read_command::<FillRoundedRectRing>(payload));
         }
         DisplayListCommandType::PaintOuterBoxShadow => {
             let command = read_command::<PaintOuterBoxShadow>(payload);
@@ -1966,6 +2002,8 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             unreachable!("the replay skips declarations of mask content and compositor metadata")
         }
         DisplayListCommandType::Canvas2DFillPath
+        | DisplayListCommandType::Canvas2DSolidFillPath
+        | DisplayListCommandType::Canvas2DSolidStrokePath
         | DisplayListCommandType::Canvas2DStrokePath
         | DisplayListCommandType::Canvas2DDrawGlyphRuns
         | DisplayListCommandType::Canvas2DClearRect
@@ -2689,6 +2727,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                         ClipNodeData::Rect(clip) => self.canvas.push_clip(&replay_clip_of(clip)),
                         ClipNodeData::Path(clip_path) => {
                             self.canvas.push_clip_path(&clip_path.path, clip_path.fill_rule);
+                            self.canvas.level.path_clip = self.canvas.draw_space().map(|space| (clip, space));
                         }
                         ClipNodeData::Dead => unreachable!("a run never records under a tombstoned clip"),
                     }

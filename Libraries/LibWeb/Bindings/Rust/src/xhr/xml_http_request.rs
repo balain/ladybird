@@ -47,7 +47,7 @@ use crate::bindings::environment_settings_object::{
 use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, cell_into_abi, realm_is_window, with_temporary_execution_context, wrap,
+    Ref, Wrappable, allocate, cell_into_abi, inherits, realm_is_window, with_temporary_execution_context, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
@@ -56,7 +56,6 @@ use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::Event;
 use crate::dom::event::EventInit;
-use crate::domurl::url_input;
 use crate::domurl::url_search_params::URLSearchParams;
 use crate::fetch::body::{ProcessBodyIncrementally, incrementally_read};
 use crate::fetch::body_init::{XMLHttpRequestBodyInit, new_stream_with_byte_reading_support, safely_extract_body};
@@ -329,6 +328,7 @@ pub(crate) enum NullOrFailureOrBytes<'a> {
 
 // https://xhr.spec.whatwg.org/#xmlhttprequest
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct XMLHttpRequest {
     target: XMLHttpRequestEventTarget,
     realm: Gc<Realm>,
@@ -350,17 +350,23 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     send: Cell<bool>,
 
-    // https://xhr.spec.whatwg.org/#timeout
-    // timeout
-    //     An unsigned integer, initially 0.
-    #[gc(untraced)]
-    timeout: Cell<u32>,
-
     // https://xhr.spec.whatwg.org/#cross-origin-credentials
     // cross-origin credentials
     //     A boolean, initially false.
     #[gc(untraced)]
     cross_origin_credentials: Cell<bool>,
+
+    // https://xhr.spec.whatwg.org/#response-type
+    // response type
+    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
+    #[gc(untraced)]
+    response_type: Cell<XMLHttpRequestResponseType>,
+
+    // https://xhr.spec.whatwg.org/#timeout
+    // timeout
+    //     An unsigned integer, initially 0.
+    #[gc(untraced)]
+    timeout: Cell<u32>,
 
     // https://xhr.spec.whatwg.org/#request-method
     // request method
@@ -420,12 +426,6 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     received_bytes: RefCell<Vec<u8>>,
 
-    // https://xhr.spec.whatwg.org/#response-type
-    // response type
-    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
-    #[gc(untraced)]
-    response_type: Cell<XMLHttpRequestResponseType>,
-
     // https://xhr.spec.whatwg.org/#response-object
     // response object
     //     An object, failure, or null, initially null.
@@ -465,11 +465,7 @@ pub(crate) struct XMLHttpRequest {
     timeout_timer: GcRefCell<Option<CppTimer>>,
 }
 
-impl Inherits<XMLHttpRequestEventTarget> for XMLHttpRequest {
-    fn parent(&self) -> &XMLHttpRequestEventTarget {
-        &self.target
-    }
-}
+inherits!(XMLHttpRequest, XMLHttpRequestEventTarget, target);
 
 impl Wrappable for XMLHttpRequest {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
@@ -1225,11 +1221,11 @@ impl XMLHttpRequest {
         if parsed_url.serialized_host().is_some() {
             // 1. If the username argument is not null, set the username given parsedURL and username.
             if let Some(username) = &username {
-                parsed_url.set_username(url_input(username.units()));
+                parsed_url.set_username(username.units());
             }
             // 2. If the password argument is not null, set the password given parsedURL and password.
             if let Some(password) = &password {
-                parsed_url.set_password(url_input(password.units()));
+                parsed_url.set_password(password.units());
             }
         }
 

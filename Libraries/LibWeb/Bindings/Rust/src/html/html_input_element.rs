@@ -7,7 +7,6 @@
 //! The members of HTMLInputElement that are implemented in Rust.
 
 pub(crate) use super::autocomplete_element::{autocomplete, set_autocomplete};
-use core::ffi::c_void;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Date, Object, Value};
@@ -17,6 +16,7 @@ pub(crate) use super::form_associated_element::{
     check_validity, form, form_action, report_validity, set_custom_validity, set_form_action, validation_message,
     validity, will_validate,
 };
+use super::html_label_element::labels_of;
 pub(crate) use super::popover_target_attributes::{popover_target_element, set_popover_target_element};
 use super::text_control::{
     input_exception, selection_direction_or_null, selection_end_or_null, selection_start_or_null,
@@ -24,10 +24,11 @@ use super::text_control::{
 };
 pub(crate) use super::text_control::{select, set_range_text, set_range_text_in_range, set_selection_range};
 use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, interface_cell, interface_object_ref};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::node::node_of;
+use crate::dom::node_list::NodeList;
 use crate::file_api::file_list::FileList;
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
@@ -121,25 +122,6 @@ pub(crate) fn step_down(this: &DomNode, cx: &BrandedCallContext<'_>, n: i32) -> 
     dom_bindings::input_step_up_or_down(cx, this.cell(), true, n).map_err(input_exception)
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum InputElementDimension {
-    Height = 0,
-    Width = 1,
-}
-
-unsafe extern "C" {
-    fn web_html_input_element_dimension(element: *mut c_void, which: InputElementDimension) -> u32;
-    fn web_html_input_element_type(element: *mut c_void) -> usize;
-    fn web_html_input_element_files(element: *mut c_void) -> *mut c_void;
-    fn web_html_input_element_set_files(element: *mut c_void, files: *mut c_void);
-}
-
-fn dimension(this: &DomNode, which: InputElementDimension) -> u32 {
-    // SAFETY: The node is a live input element.
-    unsafe { web_html_input_element_dimension(this.as_ptr(), which) }
-}
-
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
 pub(crate) fn checked(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(dom_bindings::input_checked(cx, this.cell()))
@@ -152,24 +134,19 @@ pub(crate) fn set_checked(this: &DomNode, cx: &BrandedCallContext<'_>, value: bo
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-files
-pub(crate) fn files(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<FileList>>> {
-    // SAFETY: The node is a live input element.
-    let files = unsafe { web_html_input_element_files(this.as_ptr()) };
-    // SAFETY: LibWeb returns null or the live cell of a FileList, which the input element keeps alive.
-    Ok((!files.is_null()).then(|| unsafe { cell_from_abi::<FileList>(files) }))
+pub(crate) fn files(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<FileList>>> {
+    Ok(dom_bindings::input_files(cx, this.cell()).map(|files| interface_cell(&files).object()))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-files
-pub(crate) fn set_files(this: &DomNode, _: &BrandedCallContext<'_>, value: Option<Ref<FileList>>) -> WebIdlResult<()> {
-    let files = value.map_or(core::ptr::null_mut(), cell_into_abi);
-    // SAFETY: The node is a live input element, and the file list is null or live.
-    unsafe { web_html_input_element_set_files(this.as_ptr(), files) };
+pub(crate) fn set_files(this: &DomNode, cx: &BrandedCallContext<'_>, value: Option<Ref<FileList>>) -> WebIdlResult<()> {
+    dom_bindings::input_set_files(cx, this.cell(), value.map(interface_object_ref));
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
-pub(crate) fn height(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-    Ok(dimension(this, InputElementDimension::Height))
+pub(crate) fn height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::input_height(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
@@ -191,14 +168,12 @@ pub(crate) fn set_indeterminate(this: &DomNode, cx: &BrandedCallContext<'_>, val
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-list
 pub(crate) fn list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::input_list(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::input_list(cx, this.cell()).map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
-pub(crate) fn r#type(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
-    // SAFETY: The node is a live input element, and LibWeb returns an owned fly string.
-    Ok(unsafe { Utf16FlyString::from_raw_owned(web_html_input_element_type(this.as_ptr())) })
+pub(crate) fn r#type(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
+    Ok(dom_bindings::input_type(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
@@ -208,8 +183,8 @@ pub(crate) fn set_type(this: &DomNode, cx: &BrandedCallContext<'_>, value: Utf16
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
-pub(crate) fn width(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-    Ok(dimension(this, InputElementDimension::Width))
+pub(crate) fn width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::input_width(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
@@ -222,4 +197,9 @@ pub(crate) fn set_width(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32)
 pub(crate) fn show_picker(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     dom_bindings::input_show_picker(cx, this.cell())
         .map_err(|exception| dom_exception(exception.name, exception.message))
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+pub(crate) fn labels(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<NodeList>>> {
+    Ok(labels_of(this, cx))
 }

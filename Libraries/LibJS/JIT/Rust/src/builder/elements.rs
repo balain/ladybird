@@ -15,12 +15,14 @@ use super::GraphBuilder;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
+use crate::code::Dependency;
 use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::TypedArrayElement;
+use crate::snapshot::TypedArraySnapshot;
 use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
 use crate::snapshot::keyed_feedback_bits::INT32_INDEX;
@@ -99,6 +101,10 @@ impl GraphBuilder<'_, '_> {
     /// where the elements kind may be speculated on. Accesses take the
     /// checked offset: with a constant index, the bounds check folds away,
     /// and the check of the offset is all that keeps them behind it.
+    ///
+    /// Where the snapshot knows the storage offset too, the code depends on
+    /// it staying as it is, and loads and checks nothing. All views of the
+    /// start of a buffer then share one data address.
     pub(super) fn element_storage_and_bound(&mut self, kind: ElementsKind, address: NodeId) -> (NodeId, NodeId) {
         let count = |builder: &mut Self, op| builder.emit(op, &[address], Some(Repr::Int32));
         match kind {
@@ -109,22 +115,27 @@ impl GraphBuilder<'_, '_> {
                 (address, bound)
             }
             ElementsKind::TypedArray(_) => {
-                let fixed_length = self.graph.constant_value(address).and_then(|address| {
-                    self.graph
-                        .typed_array_constants
-                        .iter()
-                        .find(|(bits, _)| {
-                            self.runtime.heap_region_base + (bits & self.runtime.heap_region_offset_mask) == address
-                        })?
-                        .1
-                        .fixed_length
-                });
+                let fixed_length = self
+                    .typed_array_constant_at(address)
+                    .and_then(|array| array.fixed_length);
                 let offset =
                     |builder: &mut Self| builder.emit(Op::LoadTypedArrayDataOffset, &[address], Some(Repr::Pointer));
                 let data = |builder: &mut Self, offset| {
                     builder.emit(Op::TypedArrayDataAddress, &[offset], Some(Repr::Pointer))
                 };
+                let storage = self.typed_array_constant_at(address).and_then(|array| array.storage);
                 match fixed_length {
+                    Some(length)
+                        if i32::try_from(length).is_ok()
+                            && self.may_speculate(ExitKind::OutOfBounds)
+                            && let Some((array, offset)) = storage =>
+                    {
+                        self.assume(Dependency::TypedArrayStorage { array, offset });
+                        let offset = self.graph.typed_constant(offset, Repr::Pointer);
+                        let data = data(self, offset);
+                        self.constant_storage_owners.insert(data, address);
+                        (data, self.int32_constant(length as i32))
+                    }
                     Some(length) if i32::try_from(length).is_ok() && self.may_speculate(ExitKind::OutOfBounds) => {
                         let offset = offset(self);
                         let offset = self.emit_checked(Op::CheckTypedArrayStorage, &[offset], Some(Repr::Pointer));
@@ -138,6 +149,21 @@ impl GraphBuilder<'_, '_> {
                 }
             }
         }
+    }
+
+    /// The typed array at `address`, if the address is that of a typed array constant, refined or not.
+    fn typed_array_constant_at(&self, address: NodeId) -> Option<TypedArraySnapshot> {
+        let node = self.graph.node(address);
+        let address = match node.op {
+            Op::CellAddress => self.graph.cell_address_of(self.graph.constant_value(node.inputs[0])?),
+            Op::Constant(address) => address,
+            _ => return None,
+        };
+        self.graph
+            .typed_array_constants
+            .iter()
+            .find(|(bits, _)| self.graph.cell_address_of(*bits) == address)
+            .map(|(_, array)| *array)
     }
 
     /// The inputs of an access of the elements of `kind` with the `storage`
@@ -166,16 +192,20 @@ impl GraphBuilder<'_, '_> {
                 Op::TypedArrayDataAddress,
                 "typed arrays are accessed at their data address"
             );
-            let mut offset = self.graph.node(data.inputs[0]);
-            if offset.op == Op::CheckTypedArrayStorage {
-                offset = self.graph.node(offset.inputs[0]);
-            }
-            assert_eq!(
-                offset.op,
-                Op::LoadTypedArrayDataOffset,
-                "a data address is that of a storage offset"
-            );
-            inputs[count] = offset.inputs[0];
+            inputs[count] = if let Some(address) = self.constant_storage_owners.get(&storage) {
+                *address
+            } else {
+                let mut offset = self.graph.node(data.inputs[0]);
+                if offset.op == Op::CheckTypedArrayStorage {
+                    offset = self.graph.node(offset.inputs[0]);
+                }
+                assert_eq!(
+                    offset.op,
+                    Op::LoadTypedArrayDataOffset,
+                    "a data address is that of a storage offset"
+                );
+                offset.inputs[0]
+            };
             count += 1;
         }
         (inputs, count)
@@ -274,7 +304,8 @@ impl GraphBuilder<'_, '_> {
             let object = self.read(base)?;
             let index = self.read_value(property)?;
             let index = self.int32(index);
-            let value = self.emit(Op::ProbeDirectIndexedGetter, &[object, index], Some(Repr::Tagged));
+            let probe = Op::ProbeDirectIndexedGetter { reads_past_end: false };
+            let value = self.emit(probe, &[object, index], Some(Repr::Tagged));
             let value = self.exit_if_empty(value, ExitKind::SlowPath);
             self.write(dst, value)?;
             return Ok(true);

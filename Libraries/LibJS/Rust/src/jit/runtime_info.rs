@@ -10,13 +10,12 @@
 use core::mem::offset_of;
 use std::sync::OnceLock;
 
-use libjs_abi::Builtin;
 use libjs_abi::value as nan_box;
 use libjs_jit::bytecode::OpCode;
 use libjs_jit::codegen::{SlowPathCall, slow_path_call};
 use libjs_jit::snapshot::{
-    CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses, IntrinsicHelpers, RawNativeResult,
-    RuntimeInfo, RuntimeLayout, RuntimeOffsets, SlowPath, TypeofStrings,
+    BigIntOperationAddresses, CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses,
+    IntrinsicHelpers, RawNativeResult, RuntimeInfo, RuntimeLayout, RuntimeOffsets, SlowPath, TypeofStrings,
 };
 use libjs_runtime_macros::jit_function_address;
 
@@ -63,8 +62,11 @@ use crate::layout::realm::Realm;
 use crate::layout::shape::{Shape, WatchpointSet};
 use crate::layout::value::Value;
 use crate::layout::vm::VmHead;
+use crate::runtime::array_buffer::ArrayBuffer;
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::bound_function::BoundFunction;
+use crate::runtime::data_view::DataView;
+use crate::runtime::date::Date;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
 };
@@ -72,6 +74,7 @@ use crate::runtime::object::{ObjectMethods, PropertyKind};
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::string_object::StringObject;
 use crate::runtime::string_prototype::StringPrototype;
+use crate::runtime::value_storage;
 
 // JIT code compresses and decodes the compressed cell pointers of cells like the runtime does.
 const _: () =
@@ -177,6 +180,7 @@ fn runtime_offsets() -> RuntimeOffsets {
             ExecutionContext,
             caller_is_derived_construct
         )),
+        execution_context_returns_promise_to_caller: offset(offset_of!(ExecutionContext, returns_promise_to_caller)),
         execution_context_new_target: offset(offset_of!(ExecutionContext, new_target)),
         ecmascript_function_environment: offset(ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT_OFFSET),
         ecmascript_function_private_environment: offset(offset_of!(
@@ -199,6 +203,7 @@ fn runtime_layout() -> RuntimeLayout {
         indexed_storage_kind_none: IndexedStorageKind::None as u8,
         indexed_storage_kind_packed: IndexedStorageKind::Packed as u8,
         indexed_storage_kind_holey: IndexedStorageKind::Holey as u8,
+        indexed_elements_max_cell_capacity: value_storage::MAX_CELL_CAPACITY,
         object_flag_is_extensible: object_flag::IS_EXTENSIBLE,
         object_flag_has_magical_length: object_flag::HAS_MAGICAL_LENGTH_PROPERTY,
         object_class: core::ptr::from_ref(Object::CLASS) as u64,
@@ -213,6 +218,7 @@ fn runtime_layout() -> RuntimeLayout {
         object_flag_is_htmldda: object_flag::IS_HTMLDDA,
         object_flag_is_platform_object: object_flag::IS_PLATFORM_OBJECT,
         host_object_host_class: offset(offset_of!(crate::layout::host_object::HostObject, host_class)),
+        host_object_wrappable: offset(offset_of!(crate::layout::host_object::HostObject, wrappable)),
         host_class_parent: offset(offset_of!(crate::layout::host_class::JSHostClass, parent)),
         object_flag_is_global_object: object_flag::IS_GLOBAL_OBJECT,
         object_flag_requires_slow_add_own_property: object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY,
@@ -220,9 +226,12 @@ fn runtime_layout() -> RuntimeLayout {
         //     elements.
         named_properties_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
         shape_property_count: offset(offset_of!(Shape, property_count)),
-        typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, cached_data_offset)),
+        typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, window.cached_data_offset)),
         typed_array_cached_data_offset_invalid: TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64,
-        typed_array_array_length: offset(offset_of!(TypedArrayBase, array_length.length)),
+        typed_array_array_length: offset(offset_of!(TypedArrayBase, window.length.length)),
+        typed_array_byte_offset: offset(offset_of!(TypedArrayBase, window.byte_offset)),
+        typed_array_viewed_array_buffer: offset(offset_of!(TypedArrayBase, storage.viewed_array_buffer)),
+        array_buffer_shared_store_data_offset: offset(offset_of!(ArrayBuffer, shared_store_data_offset)),
         typed_array_kind: offset(offset_of!(TypedArrayBase, kind)),
         typed_array_kind_uint8: typed_array_kind::UINT8,
         typed_array_kind_uint8_clamped: typed_array_kind::UINT8_CLAMPED,
@@ -235,7 +244,7 @@ fn runtime_layout() -> RuntimeLayout {
         typed_array_kind_float64: typed_array_kind::FLOAT64,
         primitive_storage_cage_offset_mask: crate::gc::primitive_storage::cage_offset_mask() as u64,
         primitive_string_length: offset(offset_of!(PrimitiveString, length_in_utf16_code_units)),
-        primitive_string_storage: offset(offset_of!(PrimitiveString, utf16_string)),
+        primitive_string_storage: offset(offset_of!(PrimitiveString, storage)),
         primitive_string_is_interned: offset(offset_of!(PrimitiveString, deferred_kind_and_flags)),
         primitive_string_interned_mask: INTERNED_FLAG,
         primitive_string_deferred_kind_mask: DEFERRED_KIND_MASK,
@@ -252,21 +261,6 @@ fn runtime_layout() -> RuntimeLayout {
         // NB: Filled in by runtime_info().
         single_ascii_character_strings: 0,
         function_object_builtin: offset(offset_of!(Object, class_bits)),
-        builtin_string_prototype_char_code_at: Builtin::StringPrototypeCharCodeAt as u8,
-        builtin_string_prototype_char_at: Builtin::StringPrototypeCharAt as u8,
-        builtin_string_prototype_code_point_at: Builtin::StringPrototypeCodePointAt as u8,
-        builtin_math_abs: Builtin::MathAbs as u8,
-        builtin_math_floor: Builtin::MathFloor as u8,
-        builtin_math_ceil: Builtin::MathCeil as u8,
-        builtin_math_round: Builtin::MathRound as u8,
-        builtin_math_sqrt: Builtin::MathSqrt as u8,
-        builtin_math_exp: Builtin::MathExp as u8,
-        builtin_math_log: Builtin::MathLog as u8,
-        builtin_math_sin: Builtin::MathSin as u8,
-        builtin_math_cos: Builtin::MathCos as u8,
-        builtin_math_tan: Builtin::MathTan as u8,
-        builtin_math_pow: Builtin::MathPow as u8,
-        builtin_math_random: Builtin::MathRandom as u8,
         // NB: Filled in by runtime_info().
         empty_string: 0,
         typeof_strings: TypeofStrings::default(),
@@ -295,6 +289,9 @@ fn runtime_layout() -> RuntimeLayout {
         array_iterator_kind: offset(offset_of!(ArrayIterator, iteration_kind)),
         array_iterator_kind_value: PropertyKind::Value as u8,
         proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
+        date_class: core::ptr::from_ref(Date::CLASS) as u64,
+        date_value: offset(offset_of!(Date, date_value)),
+        data_view_class: core::ptr::from_ref(DataView::CLASS) as u64,
         declarative_environment_binding_values: offset(offset_of!(DeclarativeEnvironment, binding_values)),
         declarative_environment_serial: offset(offset_of!(GlobalDeclarativeEnvironment, serial_number)),
         realm_global_object: offset(offset_of!(Realm, global_object)),
@@ -372,6 +369,7 @@ fn runtime_layout() -> RuntimeLayout {
         class_cell_size: offset(offset_of!(Class, type_info.cell_size)),
         class_object_methods: offset(offset_of!(Class, object_methods)),
         object_methods_get_prototype_of: offset(offset_of!(ObjectMethods, internal_get_prototype_of)),
+        object_methods_is_extensible: offset(offset_of!(ObjectMethods, internal_is_extensible)),
         object_methods_is_cacheable_for_property_absence: offset(offset_of!(
             ObjectMethods,
             is_cacheable_for_property_absence
@@ -467,6 +465,38 @@ const _: () = {
         libjs_jit::snapshot::keyed_feedback_bits::TYPED_ARRAY_SHIFT
             == crate::layout::feedback::keyed_feedback_bits::TYPED_ARRAY_SHIFT
     );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::ARRAY_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::ARRAY_ITERATOR
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::MAP_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::MAP_ITERATOR
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::SET_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::SET_ITERATOR
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::STRING_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::STRING_ITERATOR
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::OTHER_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::OTHER_ITERATOR
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::FAST_ARRAY_MODE
+            == crate::layout::feedback::keyed_feedback_bits::FAST_ARRAY_MODE
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::ITERATOR_KINDS_MASK
+            == crate::layout::feedback::keyed_feedback_bits::ITERATOR_KINDS_MASK
+    );
+    assert!(
+        libjs_jit::snapshot::keyed_feedback_bits::ITERATED_ITERATOR
+            == crate::layout::feedback::keyed_feedback_bits::ITERATED_ITERATOR
+    );
 };
 
 // NB: JIT code reads the cells of the fly string cache as words, null if empty.
@@ -523,6 +553,7 @@ pub fn runtime_info(
         jit_call: jit_function_address!(super::calls::libjs_jit_call),
         call_forwarding_arguments: jit_function_address!(super::calls::libjs_jit_call_forwarding_arguments),
         finish_direct_call: jit_function_address!(super::calls::libjs_jit_finish_direct_call),
+        finish_async_call: jit_function_address!(super::calls::libjs_jit_finish_async_call),
         prepare_construct: jit_function_address!(super::calls::libjs_jit_prepare_construct),
         construct_result_error: jit_function_address!(super::calls::libjs_jit_construct_result_error),
         finish_direct_construct: jit_function_address!(super::calls::libjs_jit_finish_direct_construct),
@@ -542,7 +573,14 @@ pub fn runtime_info(
         open_array_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_array_iteration),
         // NB: Filled in by capture_snapshot(), which lists the cells as embedded cells.
         array_iterator_next: None,
+        map_iterator_next: None,
+        set_iterator_next: None,
+        string_iterator_next: None,
         array_iterator_return_watchpoint_set: None,
+        string_iteration_watchpoint_set: None,
+        map_iteration_watchpoint_set: None,
+        set_iteration_watchpoint_set: None,
+        array_iterator_iteration_watchpoint_set: None,
         array_iterator_next_watchpoint_set_address: None,
         array_iterator_method_watchpoint_set_address: None,
         jit_exit: jit_function_address!(super::entry_exit::libjs_jit_exit),
@@ -550,6 +588,7 @@ pub fn runtime_info(
         strictly_equals: addresses.strictly_equals,
         primitive_to_string: jit_function_address!(super::calls::libjs_jit_primitive_to_string),
         helper_calls: HelperCallAddresses(super::helper_calls::address),
+        big_int_operations: BigIntOperationAddresses(super::big_int_operations::address),
         float64_functions: Float64FunctionAddresses(super::calls::float64_function_address),
         to_object: jit_function_address!(super::calls::libjs_jit_to_object),
         remember_vm_cache_get: jit_function_address!(super::calls::libjs_jit_remember_vm_cache_get),
@@ -570,6 +609,8 @@ pub fn runtime_info(
         array_constructor: CellId::from_address(realm.intrinsics().array_constructor(vm).as_ptr() as u64),
         heap_region_base: vm.head.heap_region_base.get() as u64,
         heap_region_offset_mask: HEAP_REGION_OFFSET_MASK,
+        card_table: vm.head.card_table.get() as u64,
+        card_shift: libgc_api::layout::CARD_SHIFT as u8,
         primitive_storage_cage_base: vm.head.primitive_storage_cage_base.get() as u64,
         shifted_is_cell_pattern: nan_box::SHIFTED_IS_CELL_PATTERN,
         object_flag_is_function: object_flag::IS_FUNCTION,
@@ -609,8 +650,9 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
         jit_entry_slot_mask: JIT_ENTRY_SLOT_MASK,
         jit_entry_table_owners: offset(JIT_ENTRY_TABLE_OWNERS_OFFSET),
         metadata_can_inline_call: asm_call_metadata::CAN_INLINE_CALL,
-        metadata_needs_environment_or_this_value_resolution:
-            asm_call_metadata::NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION,
+        metadata_can_inline_async_call: asm_call_metadata::CAN_INLINE_ASYNC_CALL,
+        no_yield_continuation: ExecutionContext::NO_YIELD_CONTINUATION,
+        metadata_function_environment_needed: asm_call_metadata::FUNCTION_ENVIRONMENT_NEEDED,
         metadata_uses_this: asm_call_metadata::USES_THIS,
         metadata_strict: asm_call_metadata::STRICT,
         executable_registers_and_locals_and_constants_count: offset(offset_of!(

@@ -86,10 +86,10 @@ def resident_bytes(pid):
     if sys.platform == "darwin":
         output = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout
         return int(output.strip() or 0) * 1024
-    for line in open(f"/proc/{pid}/status"):
-        if line.startswith("RssAnon:"):
-            return int(line.split()[1]) * 1024
-    return 0
+    # Pages that the allocators freed stay resident until the kernel needs the memory.
+    with open(f"/proc/{pid}/smaps_rollup") as rollup:
+        fields = {line.split(":")[0]: int(line.split()[1]) for line in rollup if line.endswith("kB\n")}
+    return (fields["Anonymous"] - fields["LazyFree"]) * 1024
 
 
 def web_content_resident_bytes(root_pid):
@@ -150,15 +150,18 @@ def measure(webdriver_binary, server_port, frame_count, kind="link"):
                     break
                 time.sleep(0.2)
             assert payload["value"] is True, f"The {frame_count} frames never finished loading the sheet"
+            # Finish sweeping and release allocator pages before sampling RSS.
             status, payload, raw = helpers["request"](
                 port,
                 "POST",
                 f"/session/{session}/execute/sync",
-                {"script": "return internals.styleMemoryOfFrames();", "args": []},
+                {
+                    "script": "const bytes = internals.styleMemoryOfFrames(); internals.releaseMemory(); return bytes;",
+                    "args": [],
+                },
             )
             assert status == 200, raw
             style_bytes = payload["value"]
-            time.sleep(2)
             return web_content_resident_bytes(process.pid), style_bytes
         finally:
             try:

@@ -27,6 +27,7 @@ unsafe extern "C" fn on_origin(origin: *mut c_void, lent: *const FfiOrigin) {
 }
 
 // https://w3c.github.io/FileAPI/#blob-url-entry
+#[repr(transparent)]
 pub struct BlobUrlEntry(NonNull<c_void>);
 
 impl BlobUrlEntry {
@@ -49,6 +50,23 @@ impl BlobUrlEntry {
         // SAFETY: This keeps a reference to the entry, and the origin outlives the call.
         unsafe { url_rust_blob_url_entry_environment_origin(self.as_ptr(), (&raw mut origin).cast(), on_origin) };
         origin.expect("LibURL lends the origin")
+    }
+}
+
+/// The slot of a URL's blob URL entry, which a UrlRef leaves out.
+pub trait BlobUrlEntrySlot {
+    fn entry(&self) -> Option<&BlobUrlEntry>;
+}
+
+impl BlobUrlEntrySlot for Option<BlobUrlEntry> {
+    fn entry(&self) -> Option<&BlobUrlEntry> {
+        self.as_ref()
+    }
+}
+
+impl BlobUrlEntrySlot for () {
+    fn entry(&self) -> Option<&BlobUrlEntry> {
+        None
     }
 }
 

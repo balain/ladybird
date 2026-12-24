@@ -8,8 +8,8 @@
 
 #include <LibGC/Ptr.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/TextTrack.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Bindings/TextTrack.h>
 
 namespace Web::HTML {
 
@@ -21,9 +21,6 @@ class TextTrack final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(TextTrack, text_track)
 
 public:
-    // Creates a text track, which corresponds to the track element if one is given.
-    [[nodiscard]] static GC::Ref<TextTrack> create(GC::Ptr<HTMLTrackElement> = {});
-
     GC::Ref<DOM::EventTarget> event_target() const;
 };
 

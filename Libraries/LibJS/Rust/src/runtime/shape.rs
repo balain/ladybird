@@ -27,7 +27,7 @@ use crate::layout::property_lookup_cache::ObjectPropertyIteratorCacheData;
 pub use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::descriptor_array::{DescriptorArray, MAX_DESCRIPTOR_COUNT, PropertyMetadata};
-use crate::runtime::object::IntegrityLevel;
+use crate::runtime::object::{CopyPropertiesWith, IntegrityLevel};
 use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
@@ -122,10 +122,11 @@ struct RareData {
     prototype_transitions: HashMap<usize, GcWeak<Shape>, RandomState>,
     delete_transitions: HashMap<PropertyKey, GcWeak<Shape>, RandomState>,
     child_prototype_shapes: Vec<GcWeak<Shape>>,
-    own_string_keys: Option<OwnStringKeys>,
-    /// The shape a new object gets when it takes a copy of the properties of an object of this shape (see
-    /// `Object::copy_properties_to_new_object()`).
-    copy_shape: Option<Gc<Shape>>,
+    own_keys: Option<OwnKeys>,
+    /// How objects of the new object shape and of up to two other shapes take a copy of the properties of an object of
+    /// this shape (see `Object::copy_properties_in_one_go()`). Boxed, as most shapes with rare data are never copied
+    /// from.
+    copy_plans: Option<Box<CopyPlans>>,
     /// The destination prototype chains under which [[Set]] of the properties of this shape creates them
     /// (see `Object::set_of_properties_of_creates_them()`).
     set_creates_properties: SetCreatesPropertiesCache,
@@ -138,6 +139,66 @@ struct RareData {
     watched_slots: HashMap<u32, WatchedSlot, RandomState>,
     /// The offsets of the slots whose value changed while watched (see `Shape::was_slot_replaced()`).
     replaced_slots: Vec<u32>,
+}
+
+/// How an object of the shape `target` takes a copy of the own enumerable properties of an object of the shape that
+/// keeps the plan, all of them data properties: it gets the shape `result`, `facts` tell the rest, and each slot of the
+/// source moves to a slot of the target. A slot below the property count of the target shape holds a property the
+/// target had. Both shapes are weak, so the plan keeps neither shape, nor a prototype, alive, and a collection clears
+/// them before anything reads them, or rewrites them where the shapes moved. A plan is only followed while both
+/// shapes live.
+pub struct CopyPlan {
+    pub target: GcWeak<Shape>,
+    pub result: GcWeak<Shape>,
+    pub facts: CopyFacts,
+    pub moves: Box<[CopyMove]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CopyFacts {
+    /// Whether the target has some of the properties.
+    pub changes_existing: bool,
+    /// Whether the properties the target has are all writable, so that [[Set]] of each only changes its value.
+    pub existing_are_writable: bool,
+    /// Whether the properties the target has all have the attributes of a new data property, so that
+    /// CreateDataProperty of each only changes its value.
+    pub existing_are_default: bool,
+    /// Whether the target has no properties and gets all properties of the source in their slots.
+    pub keeps_slots: bool,
+}
+
+/// The copy plans of a shape: the first place is for the new object shape of the realm, the shape of `{}`, which
+/// spreads and `Object.assign({}, ...)` copy onto, so that those keep their plan whatever else the shape is copied onto.
+/// The other two places are for other target shapes.
+#[derive(Default)]
+struct CopyPlans {
+    plans: [Option<CopyPlan>; 3],
+    /// How many copies onto other target shapes found no place since a plan last took one of the other places.
+    copies_without_place: Cell<u8>,
+    /// Which of the other places a plan takes next once both hold live plans.
+    next_replaced: Cell<u8>,
+}
+
+/// How many copies onto other target shapes find no place before a new plan replaces one of the two plans there, so
+/// that a target shape that lives but takes no more copies keeps a place for no longer than that, and a source copied
+/// onto many target shapes in turn makes a plan for one copy in this many.
+const COPIES_BEFORE_REPLACING_A_PLAN: u8 = 64;
+
+impl CopyFacts {
+    /// Whether the target takes the properties it has, by [[Set]] or by CreateDataProperty.
+    #[inline(always)]
+    pub fn takes_existing(self, copy_with: CopyPropertiesWith) -> bool {
+        match copy_with {
+            CopyPropertiesWith::Set => self.existing_are_writable,
+            CopyPropertiesWith::CreateDataProperty => self.existing_are_default,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CopyMove {
+    pub from: u32,
+    pub to: u32,
 }
 
 /// Keep the usual single destination inline. Object.assign() can copy properties of the same
@@ -215,8 +276,8 @@ impl ShapeKey {
     }
 }
 
-/// The string keys of the properties of a shape, as with_own_string_keys() caches them.
-struct OwnStringKeys {
+/// The string and symbol keys of the properties of a shape, as with_own_keys() caches them.
+struct OwnKeys {
     /// The dictionary generation of the shape when the keys were collected. Changing the properties of a shape in
     /// place changes its generation.
     generation: u32,
@@ -224,6 +285,8 @@ struct OwnStringKeys {
     /// The enumerable subset of `keys` when at least one string property is non-enumerable, or `None` when every entry
     /// in `keys` is enumerable.
     enumerable_keys: Option<Box<[Value]>>,
+    /// The symbol keys, without private names.
+    symbol_keys: Box<[Value]>,
 }
 
 /// The parts of a shape the interpreter does not read: one word that is null, a forward transition (an owned GcWeak)
@@ -337,32 +400,33 @@ unsafe impl Trace for ShapeStorage {
 }
 
 // SAFETY: Visits the keys.
-unsafe impl Trace for OwnStringKeys {
+unsafe impl Trace for OwnKeys {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // SAFETY: The keys are the shape's own, which only with_own_string_keys() replaces, and nothing writes them.
+        // SAFETY: The keys are the shape's own, which only with_own_keys() replaces, and nothing writes them.
         unsafe { visitor.visit_owned_values(&self.keys) };
         if let Some(enumerable_keys) = &self.enumerable_keys {
             // SAFETY: As above.
             unsafe { visitor.visit_owned_values(enumerable_keys) };
         }
+        // SAFETY: As above.
+        unsafe { visitor.visit_owned_values(&self.symbol_keys) };
     }
 }
 
-// SAFETY: Visits the keys of delete transitions, the own string keys, the copy shape, the shapes of integrity levels and
-//         the watchpoint sets of slots. Transition targets, child prototype shapes and cached destination prototype
-//         chains are weak. Addresses used as keys are only compared.
+// SAFETY: Visits the keys of delete transitions, the own keys, the shapes of integrity levels and the watchpoint
+//         sets of slots. Transition targets, child prototype shapes, cached destination prototype chains and the shapes
+//         of copy plans are weak. Addresses used as keys are only compared.
 unsafe impl Trace for RareData {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // FIXME: The delete transition keys should be weak, but we have to mark them for now in case they go stale.
         for property_key in self.delete_transitions.keys() {
             property_key.trace(visitor);
         }
-        self.own_string_keys.trace(visitor);
+        self.own_keys.trace(visitor);
         // NB: The shapes and watchpoint sets are visited as owned slots, so that a collection that moves them rewrites
         //     them here rather than keeping them where they are.
         // SAFETY: The rare data is the shape's own, which only the shape's own methods change, and only its destructor
         //         frees.
-        unsafe { visitor.visit_owned_option(&self.copy_shape) };
         for shape in &self.integrity_level_shapes {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_option(shape) };
@@ -646,6 +710,8 @@ impl Shape {
 
     fn with_property_table<R>(&self, vm: &Vm, callback: impl FnOnce(&mut PropertyTable) -> R) -> R {
         let property_table = self.dictionary_property_table();
+        // SAFETY: New keys in the table are traced by its own cell, including symbols.
+        unsafe { libgc_api::member::remember(property_table.as_ptr()) };
         callback(&mut property_table.table.borrow_mut(vm))
     }
 
@@ -671,6 +737,9 @@ impl Shape {
 
     /// The extra of this shape, which it gets now if it had none, and which takes over its forward transition.
     fn ensure_extra(&self) -> &ShapeExtra {
+        // SAFETY: The extra, including its Members, lives outside the heap. Changes to its caches,
+        //         transition keys and rare data need a barrier on the shape that owns it.
+        unsafe { libgc_api::member::remember(self) };
         #[cfg_attr(
             ladybird_gc_lints,
             expect(gc_container_on_stack, reason = "nothing is allocated before the shape owns the map")
@@ -702,13 +771,17 @@ impl Shape {
     }
 
     /// The rare data of this shape, if it has any.
+    #[inline]
     fn rare_data(&self) -> Option<Ref<'_, RareData>> {
         Ref::filter_map(self.extra()?.rare_data.borrow(), |rare_data| rare_data.as_deref()).ok()
     }
 
     fn with_existing_rare_data<R>(&self, vm: &Vm, callback: impl FnOnce(&mut RareData) -> R) -> Option<R> {
         let mut rare_data = self.extra()?.rare_data.borrow_mut(vm);
-        Some(callback(rare_data.as_deref_mut()?))
+        let rare_data = rare_data.as_deref_mut()?;
+        // SAFETY: As in ensure_extra(), for changes that skip creating the extra.
+        unsafe { libgc_api::member::remember(self) };
+        Some(callback(rare_data))
     }
 
     fn with_rare_data<R>(&self, vm: &Vm, callback: impl FnOnce(&mut RareData) -> R) -> R {
@@ -1161,24 +1234,26 @@ impl Shape {
 
     pub fn cached_enumerable_string_key_count(&self) -> Option<usize> {
         let rare_data = self.rare_data()?;
-        let keys = rare_data.own_string_keys.as_ref()?;
+        let keys = rare_data.own_keys.as_ref()?;
         (keys.generation == self.dictionary_generation())
             .then(|| keys.enumerable_keys.as_deref().unwrap_or(&keys.keys).len())
     }
 
-    /// Calls `callback` with all own string keys of this shape in insertion order, and the enumerable subset of those
-    /// string keys, both as slices of string values. They are made the first time they are asked for, and kept on the
-    /// shape until its properties change. The callback must not allocate cells.
-    pub fn with_own_string_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[Value]) -> R) -> R {
+    /// Calls `callback` with all own string keys of this shape in insertion order, the enumerable subset of those
+    /// string keys, and the own symbol keys other than private names in insertion order, as slices of values. They are
+    /// made the first time they are asked for, and kept on the shape until its properties change. The callback must not
+    /// allocate cells.
+    pub fn with_own_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[Value], &[Value]) -> R) -> R {
         let generation = self.dictionary_generation();
         let is_cached = self.rare_data().is_some_and(|rare_data| {
             rare_data
-                .own_string_keys
+                .own_keys
                 .as_ref()
-                .is_some_and(|own_string_keys| own_string_keys.generation == generation)
+                .is_some_and(|own_keys| own_keys.generation == generation)
         });
         if !is_cached {
             let mut property_keys = Vec::with_capacity(self.property_count() as usize);
+            let symbol_keys = MarkedVec::new(vm);
             let mut all_enumerable = true;
             self.for_each_property_in_insertion_order(|property_key, metadata| {
                 if property_key.is_string() {
@@ -1188,6 +1263,8 @@ impl Shape {
                         NonSymbolPropertyKey::from(property_key.as_string().clone()),
                         is_enumerable,
                     ));
+                } else if property_key.is_symbol() && !property_key.is_private() {
+                    symbol_keys.push(Value::from_symbol(property_key.as_symbol()));
                 }
                 ControlFlow::Continue(())
             });
@@ -1196,7 +1273,7 @@ impl Shape {
                 keys.push(property_key.to_value(vm));
             }
             self.with_rare_data(vm, |rare_data| {
-                rare_data.own_string_keys = Some(OwnStringKeys {
+                rare_data.own_keys = Some(OwnKeys {
                     generation,
                     keys: keys.values().iter().copied().collect(),
                     enumerable_keys: if all_enumerable {
@@ -1210,29 +1287,81 @@ impl Shape {
                                 .collect(),
                         )
                     },
+                    symbol_keys: symbol_keys.values().iter().copied().collect(),
                 });
             });
         }
-        let rare_data = self.rare_data().expect("the shape has its own string keys");
-        let own_string_keys = rare_data
-            .own_string_keys
-            .as_ref()
-            .expect("the shape has its own string keys");
-        let enumerable_keys = own_string_keys
-            .enumerable_keys
-            .as_deref()
-            .unwrap_or(&own_string_keys.keys);
-        callback(&own_string_keys.keys, enumerable_keys)
+        let rare_data = self.rare_data().expect("the shape has its own keys");
+        let own_keys = rare_data.own_keys.as_ref().expect("the shape has its own keys");
+        let enumerable_keys = own_keys.enumerable_keys.as_deref().unwrap_or(&own_keys.keys);
+        callback(&own_keys.keys, enumerable_keys, &own_keys.symbol_keys)
     }
 
-    /// The shape a new object gets when it takes a copy of the properties of an object of this shape, if it was kept.
-    pub fn cached_copy_shape(&self) -> Option<Gc<Shape>> {
-        self.rare_data().and_then(|rare_data| rare_data.copy_shape)
+    /// Which kept plan copies the properties of an object of this shape to an object of the shape `target`, if one
+    /// does, with the shape the target gets and the facts of the plan.
+    #[inline(always)]
+    pub fn find_copy_plan(&self, target: Gc<Shape>) -> Option<(usize, Gc<Shape>, CopyFacts)> {
+        let rare_data = self.rare_data()?;
+        let (index, plan) = rare_data
+            .copy_plans
+            .as_ref()?
+            .plans
+            .iter()
+            .enumerate()
+            .find_map(|(index, plan)| {
+                plan.as_ref()
+                    .filter(|plan| plan.target.get() == Some(target))
+                    .map(|plan| (index, plan))
+            })?;
+        Some((index, plan.result.get()?, plan.facts))
     }
 
-    pub fn set_cached_copy_shape(&self, vm: &Vm, copy_shape: Gc<Shape>) {
+    /// Calls `callback` with the kept plan that find_copy_plan() found at `index`.
+    #[inline]
+    pub fn with_copy_plan<R>(&self, index: usize, callback: impl FnOnce(&CopyPlan) -> R) -> R {
+        let rare_data = self.rare_data().expect("the shape keeps the plan");
+        let plans = rare_data.copy_plans.as_ref().expect("the shape keeps the plan");
+        callback(plans.plans[index].as_ref().expect("the shape keeps the plan"))
+    }
+
+    /// Where this shape keeps a new copy plan, for an object of the new object shape of the realm if
+    /// `onto_new_object_shape`: its own place, which no other target shape takes. A plan for another target shape takes
+    /// one of the other two places that holds none, or a plan one of whose shapes died. Where both hold live plans,
+    /// every COPIES_BEFORE_REPLACING_A_PLAN-th copy replaces one of them in turn, and the others take no place.
+    pub fn place_for_copy_plan(&self, onto_new_object_shape: bool) -> Option<usize> {
+        if onto_new_object_shape {
+            return Some(0);
+        }
+        let Some(rare_data) = self.rare_data() else {
+            return Some(1);
+        };
+        let Some(plans) = rare_data.copy_plans.as_ref() else {
+            return Some(1);
+        };
+        if let Some(index) = (1..3).find(|&index| {
+            plans.plans[index]
+                .as_ref()
+                .is_none_or(|plan| plan.target.get().is_none() || plan.result.get().is_none())
+        }) {
+            return Some(index);
+        }
+        let copies_without_place = plans.copies_without_place.get() + 1;
+        if copies_without_place < COPIES_BEFORE_REPLACING_A_PLAN {
+            plans.copies_without_place.set(copies_without_place);
+            return None;
+        }
+        plans.copies_without_place.set(0);
+        let next_replaced = plans.next_replaced.get() ^ 1;
+        plans.next_replaced.set(next_replaced);
+        Some(1 + usize::from(next_replaced))
+    }
+
+    /// Keeps `plan` at `index`, which place_for_copy_plan() gave.
+    pub fn keep_copy_plan(&self, vm: &Vm, index: usize, plan: CopyPlan) {
         assert!(!self.is_dictionary());
-        self.with_rare_data(vm, |rare_data| rare_data.copy_shape = Some(copy_shape));
+        self.with_rare_data(vm, |rare_data| {
+            rare_data.copy_plans.get_or_insert_with(Box::default).plans[index] = Some(plan);
+        });
     }
 
     /// Whether [[Set]] of the properties of this shape was found to create them under the prototype chain that has
@@ -1346,7 +1475,7 @@ impl Shape {
         }
     }
 
-    fn invalidate_prototype_if_needed_for_change_without_transition(&self, vm: &Vm) {
+    pub(crate) fn invalidate_prototype_if_needed_for_change_without_transition(&self, vm: &Vm) {
         if !self.is_prototype_shape() {
             return;
         }
@@ -1528,9 +1657,9 @@ impl Shape {
             .is_some_and(|rare_data| rare_data.replaced_slots.contains(&offset))
     }
 
-    /// Notes that the value in slot `offset` of the object of this prototype shape changes, which fires the watchpoint
-    /// set of the slot.
-    pub fn note_slot_replacement(&self, vm: &Vm, offset: u32) {
+    /// Notes that the value `replaced` in slot `offset` of the object of this prototype shape changes, which fires the
+    /// watchpoint set of the slot.
+    pub fn note_slot_replacement(&self, vm: &Vm, offset: u32, replaced: Value) {
         if !self.has_watched_slots() {
             return;
         }
@@ -1547,6 +1676,12 @@ impl Shape {
         });
         if let Some(watchpoint_set) = watchpoint_set.flatten() {
             watchpoint_set.fire(vm);
+            // NB: Property lookup cache entries for the values an accessor with a cached value key keeps on receivers
+            //     rely on the prototype chain only (see `Object::internal_get()`), and watch its slot to learn of
+            //     its replacement.
+            if replaced.is_accessor() && replaced.as_accessor().cached_value_key().is_some() {
+                self.invalidate_prototype_if_needed_for_change_without_transition(vm);
+            }
         }
     }
 
@@ -1612,14 +1747,19 @@ impl Shape {
             return None;
         }
         if self.is_dictionary() {
-            return self
-                .dictionary_property_table()
-                .table
-                .borrow()
-                .get(property_key)
-                .copied();
+            return self.dictionary_lookup(property_key);
         }
         self.descriptors()?.lookup(property_key, self.property_count())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dictionary_lookup(&self, property_key: &PropertyKey) -> Option<PropertyMetadata> {
+        self.dictionary_property_table()
+            .table
+            .borrow()
+            .get(property_key)
+            .copied()
     }
 
     /// Calls `callback` with each property in insertion order, until it breaks. The shape stays borrowed meanwhile, so

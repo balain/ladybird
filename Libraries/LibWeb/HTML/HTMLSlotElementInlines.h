@@ -10,7 +10,6 @@
 
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RustFFI.h>
-#include <LibWeb/DOM/Text.h>
 
 namespace Web::HTML {
 
@@ -23,15 +22,12 @@ inline DOM::RustFFI::SlotCore const& slot_core(HTMLSlotElement const& slot)
 }
 
 // https://dom.spec.whatwg.org/#slot-assigned-nodes, which libweb_rust keeps in the slot's core. NB: The list is current
-// only once assign_slottables_if_needed() has brought it up to date.
+// only once rust_html_slot_assign_slottables_if_needed() has brought it up to date.
 inline ReadonlySpan<GC::Member<DOM::Node>> assigned_nodes_internal(HTMLSlotElement const& slot)
 {
     auto const& core = slot_core(slot);
     return { core.assigned_nodes.items, core.assigned_nodes.size };
 }
-
-// NB: Brings the assigned nodes of the slots of the shadow tree of the slot up to date, if it is in one.
-WEB_API void assign_slottables_if_needed(HTMLSlotElement const&);
 
 }
 
@@ -43,22 +39,15 @@ inline GC::Ptr<HTML::HTMLSlotElement> Element::assigned_slot_internal() const
     return static_cast<HTML::HTMLSlotElement*>(assigned_slot_in_core());
 }
 
-inline GC::Ptr<HTML::HTMLSlotElement> Text::assigned_slot_internal() const
-{
-    return static_cast<HTML::HTMLSlotElement*>(assigned_slot_in_core());
-}
-
-// NB: Elements keep their assigned slot in their cores, and Text nodes in the cores in their rare data. Ancestor walks
-//     ask this of every node they pass, so it is inline and checks the node's flag before finding the core.
+// NB: Elements keep their assigned slot in their cores, and Text nodes in their extras. Ancestor walks ask this of every
+//     node they pass, so it is inline and checks the node's flag first.
 inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_for_node(GC::Ref<Node> node)
 {
     if (!node->has_assigned_slot())
         return nullptr;
     if (auto const* element = as_if<Element>(*node))
         return element->assigned_slot_internal();
-    if (auto const* text = as_if<Text>(*node))
-        return text->assigned_slot_internal();
-    return nullptr;
+    return static_cast<HTML::HTMLSlotElement*>(const_cast<Node*>(RustFFI::rust_dom_text_assigned_slot(node.ptr())));
 }
 
 }

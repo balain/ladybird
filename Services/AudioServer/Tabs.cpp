@@ -159,16 +159,19 @@ Audio::CaptureDevices& Tabs::capture_devices()
     return *m_capture_devices;
 }
 
-ErrorOr<IPC::TransportHandle> Tabs::connect_client(u64 tab_id)
+ErrorOr<void> Tabs::connect_client(u64 tab_id, IPC::ChannelEnd<AudioServerEndpoint> const& client)
 {
-    auto paired_transports = TRY(IPC::Transport::create_paired());
-    auto handle = move(paired_transports.remote_handle);
-
     auto& tab = tab_for(tab_id);
     auto client_id = m_next_client_id++;
-    auto connection = Audio::ServerConnection::construct(move(paired_transports.local), client_id, tab.mixer, capture_devices(), [tab_id](ByteString const& device_id, Audio::PlaybackGroupId group, Function<void(bool)> on_decided) {
+    auto connection_or_error = client.connect<Audio::ServerConnection>(client_id, tab.mixer, capture_devices(), [tab_id](ByteString const& device_id, Audio::PlaybackGroupId group, Function<void(bool)> on_decided) {
         Tabs::the().request_capture_permission(tab_id, device_id, group, move(on_decided));
     });
+    if (connection_or_error.is_error()) {
+        if (tab.connections.is_empty())
+            m_tabs.remove(tab_id);
+        return connection_or_error.release_error();
+    }
+    auto connection = connection_or_error.release_value();
     connection->set_capture_permitted(m_tabs_with_capture_permission.contains(tab_id));
     connection->on_death = [tab_id, client_id] {
         Tabs::the().connection_died(tab_id, client_id);
@@ -180,7 +183,7 @@ ErrorOr<IPC::TransportHandle> Tabs::connect_client(u64 tab_id)
         Tabs::the().m_capture_activity.stream_stopped(tab_id, group);
     };
     tab.connections.set(client_id, move(connection));
-    return handle;
+    return {};
 }
 
 void Tabs::set_capture_permission(u64 tab_id, bool granted)
@@ -241,15 +244,9 @@ void Tabs::request_capture_permission(u64 tab_id, ByteString const& device_id, A
         on_decided(false);
         return;
     }
-    auto request_id = m_next_capture_request_id++;
-    m_pending_capture_decisions.set(request_id, move(on_decided));
-    control_connection->async_capture_requested(tab_id, request_id, device_id, group);
-}
-
-void Tabs::capture_decided(u64 request_id, bool allowed)
-{
-    if (auto on_decided = m_pending_capture_decisions.take(request_id); on_decided.has_value())
-        on_decided.value()(allowed);
+    control_connection->async_capture_requested(tab_id, device_id, group, [on_decided = move(on_decided)](IPC::ReplyOr<bool> allowed) {
+        on_decided(!allowed.is_error() && allowed.value());
+    });
 }
 
 void Tabs::connection_died(u64 tab_id, int client_id)

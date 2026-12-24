@@ -24,6 +24,7 @@ namespace Web::WebExtensions {
 // scripts that go into it.
 WEB_API void document_has_content_scripts(DOM::Document&, Vector<ContentScriptsOfExtension>);
 
+WEB_API void cancel_declared_content_scripts(u64 extension_load_serial);
 void queue_idle_content_scripts(DOM::Document&);
 WEB_API void run_content_scripts_whose_time_came(DOM::Document&);
 
@@ -36,11 +37,10 @@ using ContentInjectionCallback = Function<void(ContentInjectionOutcome, Optional
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/scripting/executeScript
 // Does what tabs.executeScript(), scripting.executeScript() and the like asked for in the active document, once its
 // time came, and calls the callback.
-WEB_API void inject_content(DOM::Document&, ContentInjection, ContentInjectionCallback);
+WEB_API void inject_content(DOM::Document&, u64 injection_id, ContentInjection, ContentInjectionCallback);
 
-// The load of the extension with the UUID went away. Its injections whose time did not come do nothing, and the Hub,
-// which settled them already, hears nothing more of them.
-WEB_API void cancel_injections(String const& extension_uuid, u64 extension_load_serial);
+// An injection whose time did not come does nothing, and its callback is not called.
+WEB_API void cancel_injection(u64 injection_id);
 
 // The document went away or stopped being active. Its content scripts and injections whose time did not come do nothing,
 // and the Hub hears of those injections.

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
@@ -31,16 +32,24 @@ struct ClassifiedUserInput {
     Optional<URL::URL> url;
 };
 
+WEBVIEW_API Optional<String> single_label_hostname(StringView);
+WEBVIEW_API Optional<URL::URL> single_word_search_url(StringView);
+WEBVIEW_API void check_single_word_search(StringView, BrowsingSession&, Function<void(URL::URL)> on_resolved);
 WEBVIEW_API ClassifiedUserInput classify_user_input(StringView, AppendTLD = AppendTLD::No);
 WEBVIEW_API ClassifiedUserInput classify_user_input_ignoring_local_files(StringView, AppendTLD = AppendTLD::No);
 WEBVIEW_API Optional<URL::URL> sanitize_url(StringView, Optional<SearchEngine> const& search_engine = {}, AppendTLD = AppendTLD::No);
 WEBVIEW_API bool location_looks_like_url(StringView, AppendTLD = AppendTLD::No);
+WEBVIEW_API StringView address_text_without_scheme(StringView);
 WEBVIEW_API bool is_url_handled_internally(URL::URL const&);
 WEBVIEW_API Optional<URL::URL> url_from_text(StringView);
 WEBVIEW_API Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls);
 // The user info, host and port of an http(s) URL, without "www.". This is how url_for_display() starts.
 WEBVIEW_API String authority_for_display(URL::URL const&);
 WEBVIEW_API String url_for_display(URL::URL const&);
+WEBVIEW_API String url_for_editing(URL::URL const&);
+WEBVIEW_API String url_for_matching(URL::URL const&);
+WEBVIEW_API String address_text_for_editing(StringView);
+WEBVIEW_API Vector<String> serialized_forms_of_address_text(StringView);
 
 struct URLParts {
     StringView scheme_and_subdomain;

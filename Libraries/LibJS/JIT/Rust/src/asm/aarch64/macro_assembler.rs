@@ -9,6 +9,7 @@
 use super::super::Address;
 use super::super::Architecture;
 use super::super::AsmError;
+use super::super::AtomicOperation;
 use super::super::Condition;
 use super::super::DoubleCondition;
 use super::super::Fpr;
@@ -27,6 +28,7 @@ use super::super::relocation::CellEncoding;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::RelocationKind;
+use super::super::stack_probes::needs_stack_probes;
 use super::*;
 use ak::ZoneMap;
 use ak::ZoneVec;
@@ -68,6 +70,15 @@ fn encodings(registers: impl Iterator<Item = u8>) -> ([u8; 32], usize) {
         count += 1;
     }
     (encodings, count)
+}
+
+/// The size of an atomic access of `size` bytes (1, 2 or 4).
+fn atomic_size(size: u32) -> AtomicSize {
+    match size {
+        1 => AtomicSize::Byte,
+        2 => AtomicSize::Half,
+        _ => AtomicSize::Word,
+    }
 }
 
 fn condition_code(condition: Condition) -> Cond {
@@ -222,6 +233,17 @@ impl MacroAssembler<'_> {
             VALUE_SCRATCH
         };
         self.load_store(op, source.0, address);
+    }
+
+    /// Moves the stack pointer, which is at an address that was touched, down by `size`, touching the pages on the way
+    /// (see `crate::asm::stack_probes`).
+    fn take_stack(&mut self, size: i32) {
+        if needs_stack_probes(size) {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, VALUE_SCRATCH, SP, i64::from(size));
+            self.assembler.move_stack_pointer_down_to(VALUE_SCRATCH, Some(size));
+        } else if size != 0 {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(size));
+        }
     }
 
     /// `dst = lhs +/- imm`. Either register may be SP.
@@ -864,6 +886,18 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst, src);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.clz(W32, dst, src);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W32, dst, src);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W64, dst, src);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.assembler.lsl(W32, dst, src, amount);
     }
@@ -952,6 +986,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label) {
         self.branch_compare_imm(W64, condition, lhs, imm, target);
+    }
+
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, _temp: Gpr, target: Label) {
+        // CMP can shift its right operand. Equality is symmetric, so put the constant on the left.
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_imm(W32, VALUE_SCRATCH, u64::from(imm));
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 48);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1097,6 +1139,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.fmov_to_gpr(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.fmov_single_from_gpr(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(FP_SCRATCH, src);
+        self.assembler.fmov_single_to_gpr(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.assembler.fadd(dst, lhs, rhs);
     }
@@ -1131,6 +1183,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.frintp(dst, src);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler
+            .float_unary(FloatUnary::RoundTowardZero, FloatSize::Double, dst, src);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
+    }
+
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_half_from_double(dst, src);
+        self.assembler.fcvt_double_from_half(dst, dst);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {
@@ -1203,9 +1270,8 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
         self.push_registers(&gprs[..gpr_count], false);
         self.push_registers(&fprs[..fpr_count], true);
-        if frame.locals_size != 0 {
-            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
-        }
+        // NB: The pushes touched the stack down to where the locals start.
+        self.take_stack(frame.locals_size as i32);
     }
 
     fn emit_epilogue(&mut self, frame: &MachineFrame) {
@@ -1217,5 +1283,96 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.pop_registers(&fprs[..fpr_count], true);
         self.pop_registers(&gprs[..gpr_count], false);
         self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
+    }
+
+    fn atomic_load32(&mut self, size: u32, dst: Gpr, address: &Address) {
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.load_acquire(atomic_size(size), dst, ADDRESS_SCRATCH);
+    }
+
+    fn atomic_store32(&mut self, size: u32, address: &Address, src: Gpr) {
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.store_release(atomic_size(size), src, ADDRESS_SCRATCH);
+    }
+
+    // NB: The exclusive loops below take ARMv8.0 instructions, which every AArch64 processor has. The acquire load
+    //     and release store make each sequentially consistent with the acquire loads and release stores above.
+
+    fn atomic_rmw32(&mut self, op: AtomicOperation, size: u32, old: Gpr, address: &Address, operand: Gpr, temp: Gpr) {
+        debug_assert!(old != operand && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take three instructions at most with
+        //     the operation between them.
+        self.assembler.reserve_room(4 * 4);
+        let retry = self.assembler.new_label();
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        let new = match op {
+            AtomicOperation::Add => {
+                self.assembler.add(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Sub => {
+                self.assembler.sub(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::And => {
+                self.assembler.and(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Or => {
+                self.assembler.orr(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Xor => {
+                self.assembler.eor(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Exchange => operand,
+        };
+        self.assembler.store_exclusive_release(size, temp, new, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+    }
+
+    fn atomic_compare_exchange32(
+        &mut self,
+        size: u32,
+        old: Gpr,
+        address: &Address,
+        expected: Gpr,
+        replacement: Gpr,
+        temp: Gpr,
+    ) {
+        debug_assert!(old != expected && old != replacement && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take four instructions with the
+        //     comparison between them, and the forward branch grows a pool by one veneer.
+        self.assembler.reserve_room(6 * 4);
+        let (retry, done) = (self.assembler.new_label(), self.assembler.new_label());
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        // NB: Only the low bytes of `expected` are compared.
+        match size {
+            AtomicSize::Byte => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxtb, 0),
+            AtomicSize::Half => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxth, 0),
+            _ => self.assembler.cmp(W32, old, expected),
+        }
+        self.assembler.b_cond(Cond::Ne, done);
+        self.assembler
+            .store_exclusive_release(size, temp, replacement, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+        self.assembler.bind(done);
+    }
+
+    fn spin_loop_hint(&mut self) {
+        self.assembler.isb_sy();
+    }
+
+    fn allocate_stack(&mut self, bytes: i64) {
+        // NB: The prologue may have moved the stack pointer without touching where it ended up.
+        self.assembler.touch_stack_pointer();
+        self.take_stack(i32::try_from(bytes).expect("stack allocations are smaller than 2 GiB"));
     }
 }

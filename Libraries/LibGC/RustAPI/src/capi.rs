@@ -26,13 +26,24 @@ pub struct CellTypeInfo {
     pub traced_on_owner_thread: Option<unsafe extern "C" fn(cell: *const c_void) -> bool>,
 }
 
-/// LibGC's heap, which Rust only ever refers to. It has no size and is not Unpin, so a reference to it claims nothing
-/// about the memory LibGC changes behind it.
+/// LibGC's heap, which Rust only ever refers to. It has no size, holds an UnsafeCell and is not Unpin, so a reference
+/// to it claims nothing about the memory LibGC changes behind it.
 #[repr(C)]
 pub struct GCHeap {
-    _private: [u8; 0],
+    _private: core::cell::UnsafeCell<[u8; 0]>,
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
+
+// A struct that holds an UnsafeCell does not implement RefUnwindSafe, so this stops compiling if the heap loses it.
+const _: fn() = || {
+    trait AmbiguousIfRefUnwindSafe<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfRefUnwindSafe<()> for T {}
+    struct RefUnwindSafe;
+    impl<T: ?Sized + core::panic::RefUnwindSafe> AmbiguousIfRefUnwindSafe<RefUnwindSafe> for T {}
+    let _ = <GCHeap as AmbiguousIfRefUnwindSafe<_>>::check;
+};
 
 #[repr(C)]
 pub struct GCVisitor {
@@ -61,6 +72,7 @@ pub struct GCWeakImpl {
 
 pub const GC_COLLECTION_TYPE_COLLECT_GARBAGE: i32 = 0;
 pub const GC_COLLECTION_TYPE_COLLECT_EVERYTHING: i32 = 1;
+pub const GC_COLLECTION_TYPE_COLLECT_YOUNG_GARBAGE: i32 = 2;
 
 pub const GC_RECORDED_SLOT_VALUE: c_int = 0;
 pub const GC_RECORDED_SLOT_CELL_POINTER: c_int = 1;
@@ -75,11 +87,9 @@ pub struct GCLayout {
     pub max_cell_alignment: u32,
     pub cell_type_info_size: u32,
     pub weak_impl_pointer_offset: u32,
-    pub free_cell_next_offset: u32,
-    pub free_cell_link_mask: u32,
     pub local_cursor_offset: u32,
     pub local_end_offset: u32,
-    pub local_cell_size_offset: u32,
+    pub local_stride_offset: u32,
     pub heap_allocated_bytes_since_last_gc_offset: u32,
     pub heap_gc_bytes_threshold_offset: u32,
     pub heap_total_allocated_bytes_offset: u32,
@@ -90,6 +100,7 @@ pub struct GCLayout {
     pub identity_hash_state_offset: u32,
     pub identity_hash_hashed: u8,
     pub identity_hash_moved: u8,
+    pub card_shift: u8,
 }
 
 /// The generation of the storage's table entry in the high 32 bits and the entry's index in the low 32 bits.
@@ -126,15 +137,11 @@ unsafe extern "C" {
     pub fn gc_heap_collect_garbage_without_scanning_the_stack(heap: &GCHeap);
     pub safe fn gc_heap_moves_everything() -> bool;
     pub safe fn gc_heap_set_moves_everything_for_testing(heap: &GCHeap, moves_everything: bool);
-    pub safe fn gc_heap_is_marking_for_collection(heap: &GCHeap) -> bool;
+    pub safe fn gc_heap_is_marking_for_full_collection(heap: &GCHeap) -> bool;
     pub safe fn gc_heap_is_returning_memory_to_system(heap: &GCHeap) -> bool;
     pub safe fn gc_heap_defer_gc(heap: &GCHeap);
     pub safe fn gc_heap_undefer_gc(heap: &GCHeap);
-    pub safe fn gc_heap_deferral_state(
-        heap: &GCHeap,
-        deferrals: &mut *mut usize,
-        collect_when_deferrals_end: &mut *mut bool,
-    );
+    pub safe fn gc_heap_deferral_state(heap: &GCHeap, deferrals: &mut *mut usize, deferred_work: &mut *mut u8);
     pub safe fn gc_heap_should_collect_on_every_allocation(heap: &GCHeap) -> bool;
     pub safe fn gc_heap_set_should_collect_on_every_allocation(heap: &GCHeap, should_collect: bool);
     pub safe fn gc_heap_set_incremental_sweep_enabled(heap: &GCHeap, enabled: bool);
@@ -143,6 +150,11 @@ unsafe extern "C" {
     pub fn gc_heap_enqueue_post_gc_task(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
     pub fn gc_heap_enqueue_post_move_task(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
     pub fn gc_heap_register_sweep_callback(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
+    pub fn gc_heap_register_before_timer_collection_callback(
+        heap: *mut GCHeap,
+        callback: GCCallback,
+        context: *mut c_void,
+    );
     pub safe fn gc_heap_did_allocate_external_memory(heap: &GCHeap, size: usize);
     pub safe fn gc_heap_did_free_external_memory(heap: &GCHeap, size: usize);
 
@@ -154,6 +166,7 @@ unsafe extern "C" {
     ) -> *mut GCAllocator;
     pub fn gc_allocator_destroy(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_traced_on_owner_thread_only(allocator: *mut GCAllocator);
+    pub fn gc_allocator_set_has_write_barriers(allocator: *mut GCAllocator, values_offset: u32);
     pub fn gc_allocator_set_movable(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_large(allocator: *mut GCAllocator);
     pub safe fn gc_large_cell_capacity(size: usize) -> usize;
@@ -162,9 +175,11 @@ unsafe extern "C" {
         allocator: *mut GCAllocator,
         size: usize,
     ) -> *mut c_void;
+    pub fn gc_heap_try_resize_large_storage_cell(heap: *mut GCHeap, cell: *mut c_void, new_size: usize) -> bool;
     pub fn gc_heap_allocate_cell(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;
+    pub fn gc_heap_finish_local_allocations(heap: *mut GCHeap);
     pub fn gc_heap_allocate_storage_cell(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;
-    pub fn gc_heap_allocator_local_free_list(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut *mut c_void;
+    pub fn gc_heap_allocator_local_free_list(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;
     pub fn gc_cell_heap(cell: *const c_void) -> *mut GCHeap;
     pub fn gc_cell_heap_context(cell: *const c_void) -> *mut c_void;
     pub fn gc_cell_type_info(cell: *const c_void) -> *const CellTypeInfo;
@@ -235,8 +250,9 @@ unsafe extern "C" {
 
 // On Windows, a variable that a DLL exports is only reachable through the DLL's import table, which the reference has
 // to go through.
-#[cfg_attr(windows, link(name = "lagom-gc", kind = "dylib"))]
+#[cfg_attr(all(windows, ladybird_shared_libs), link(name = "lagom-gc", kind = "dylib"))]
 unsafe extern "C" {
     /// The base NaN-boxed cell values are relative to; zero until gc_heap_region_base() first runs.
     pub static js_heap_region_base: usize;
+    pub static gc_card_table: *mut u8;
 }

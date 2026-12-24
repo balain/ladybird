@@ -12,32 +12,33 @@ use core::mem::MaybeUninit;
 use core::ops::Range;
 use core::ptr::NonNull;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
-    IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, Promise, PromiseCapability, PropertyKey, Realm,
-    ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Vm, create_typed_array_on_buffer,
+    GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, Promise, PromiseCapability, PropertyKey,
+    Realm, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Vm, create_typed_array_on_buffer,
     get_iterator_from_method_impl, get_view_byte_length, host_class_of, host_data_of, is_typed_array_out_of_bounds,
-    is_view_out_of_bounds, iterator_step_value, make_data_view_with_buffer_witness_record,
-    make_typed_array_with_buffer_witness_record, to_well_formed, typed_array_byte_length, wrappable_of,
+    is_view_out_of_bounds, iterated_array_like_element, iterator_step_value, make_data_view_with_buffer_witness_record,
+    make_typed_array_with_buffer_witness_record, packed_array_iteration_is_unobservable, to_well_formed,
+    typed_array_byte_length, wrappable_of,
 };
 
 use crate::ak_format::ak_formatted;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
 use crate::bindings::promise::WebIdlPromise;
-use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 use crate::bindings::services::{web_bindings_window_proxy_in_world, web_bindings_wrappable_implements_interface};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::{WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_object_if_created};
 
-/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
-/// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
+/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
 #[repr(transparent)]
-#[derive(Clone, Eq, PartialEq, Trace)]
+#[derive(Clone, Eq, Hash, PartialEq, Trace)]
 pub(crate) struct UsvString(Utf16String);
 
 impl UsvString {
@@ -156,20 +157,27 @@ impl From<UsvString> for Utf16String {
 }
 
 /// https://webidl.spec.whatwg.org/#idl-ByteString
-#[derive(Clone, Eq, PartialEq, Trace)]
-pub(crate) struct ByteString(Vec<u8>);
+#[derive(Clone, Eq, Hash, PartialEq, Trace)]
+pub(crate) struct ByteString {
+    string: Utf16String,
+}
 
 impl ByteString {
-    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+    pub(crate) fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        Self {
+            string: Utf16String::from_latin1(bytes.as_ref()),
+        }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match self.string.as_units() {
+            Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => bytes,
+            Utf16StringUnits::Utf16(_) => unreachable!("a ByteString has one byte per code unit"),
+        }
     }
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.0
+        self.as_bytes().to_vec()
     }
 }
 
@@ -197,18 +205,16 @@ pub(crate) fn to_usv_string(vm: &Vm, value: Value) -> ThrowCompletionOr<UsvStrin
     Ok(UsvString(to_well_formed(&string)))
 }
 
-/// https://webidl.spec.whatwg.org/#es-ByteString
+// https://webidl.spec.whatwg.org/#js-to-ByteString
 pub(crate) fn to_byte_string(vm: &Vm, value: Value) -> ThrowCompletionOr<ByteString> {
     // 1. Let x be ? ToString(V).
     let x = value.to_utf16_string(vm)?;
 
-    let code_units = match x.as_units() {
-        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => return Ok(ByteString(bytes.to_vec())),
-        Utf16StringUnits::Utf16(code_units) => code_units,
-    };
-
     // 2. If the value of any element of x is greater than 255, then throw a TypeError.
-    if let Some((index, code_unit)) = code_units.iter().enumerate().find(|(_, code_unit)| **code_unit > 0xFF) {
+    let units = x.as_units();
+    if let Utf16StringUnits::Utf16(code_units) = units
+        && let Some((index, code_unit)) = code_units.iter().enumerate().find(|(_, code_unit)| **code_unit > 0xFF)
+    {
         let message = format!(
             "Invalid byte 0x{code_unit:X} at index {index}, must be an integer no less than 0 and no greater than 0xFF"
         );
@@ -217,40 +223,26 @@ pub(crate) fn to_byte_string(vm: &Vm, value: Value) -> ThrowCompletionOr<ByteStr
 
     // 3. Return an IDL ByteString value whose length is the length of x, and where the value of each element is the
     //    value of the corresponding element of x.
-    Ok(ByteString(
-        code_units.iter().map(|code_unit| *code_unit as u8).collect(),
-    ))
+    let string = match units {
+        Utf16StringUnits::Ascii(_) | Utf16StringUnits::Latin1(_) => x,
+        Utf16StringUnits::Utf16(code_units) => Utf16String::from_utf16(code_units),
+    };
+    Ok(ByteString { string })
 }
 
-/// The value of an enumeration that a JS value names, https://webidl.spec.whatwg.org/#js-enumeration: the index of
-/// the string that the value converts to among the values of the enumeration, which are ASCII.
-pub(crate) fn to_enumeration_value(
-    vm: &Vm,
-    value: Value,
-    enumeration_name: &str,
-    enumeration_values: &[&str],
-) -> ThrowCompletionOr<usize> {
-    // 1. Let S be the result of calling ? ToString(V).
-    let string = value.to_utf16_string(vm)?;
+pub(crate) trait Enumeration: Sized {
+    fn from_string(s: &Utf16String) -> Option<Self>;
+}
 
-    // 2. If S is not one of E's enumeration values, then throw a TypeError.
-    // 3. Return the enumeration value of type E that is equal to S.
-    let index = enumeration_values
+pub(crate) fn enumeration_index(string: &Utf16String, enumeration_values: &[&str]) -> Option<usize> {
+    enumeration_values
         .iter()
         .position(|enumeration_value| match string.as_units() {
             Utf16StringUnits::Ascii(units) => units == enumeration_value.as_bytes(),
             // NB: Every enumeration value is ASCII.
             Utf16StringUnits::Latin1(_) => false,
             Utf16StringUnits::Utf16(units) => units.iter().copied().eq(enumeration_value.bytes().map(u16::from)),
-        });
-    match index {
-        Some(index) => Ok(index),
-        None => vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::InvalidEnumerationValue,
-            &[&string, &enumeration_name],
-        ),
-    }
+        })
 }
 
 /// A value of an enumeration, with AK's one-word representation of it when it is a short string, which is computed when
@@ -1024,8 +1016,7 @@ pub(crate) fn buffer_source_if(
     if let Some(typed_array) = object.downcast::<TypedArrayBase>()
         && let Some(rules) = types.array_buffer_view_type
     {
-        let type_name = format!("{:?}", typed_array.kind());
-        check_buffer_of_buffer_source(vm, &typed_array.viewed_array_buffer(), &type_name, rules)?;
+        check_buffer_of_buffer_source(vm, &typed_array.viewed_array_buffer(), typed_array.class_name(), rules)?;
         return Ok(Some(BufferSource::TypedArray(typed_array)));
     }
 
@@ -1053,8 +1044,7 @@ pub(crate) fn to_array_buffer_view(
         //     1. If types includes a typed array type whose name is the value of V's [[TypedArrayName]] internal slot,
         //        then return the result of converting V to that type.
         if let Some(typed_array) = object.downcast::<TypedArrayBase>() {
-            let type_name = format!("{:?}", typed_array.kind());
-            check_buffer_of_buffer_source(vm, &typed_array.viewed_array_buffer(), &type_name, rules)?;
+            check_buffer_of_buffer_source(vm, &typed_array.viewed_array_buffer(), typed_array.class_name(), rules)?;
             return Ok(ArrayBufferView::TypedArray(typed_array));
         }
     }
@@ -1116,8 +1106,7 @@ pub(crate) fn iterator_method(vm: &Vm, value: Value) -> ThrowCompletionOr<Option
     value.get_method(vm, &PropertyKey::from(vm.well_known_symbols().iterator))
 }
 
-/// An IDL sequence in `sequence` created from an iterable and its iterator getter method,
-/// https://webidl.spec.whatwg.org/#create-sequence-from-iterable
+// https://webidl.spec.whatwg.org/#create-sequence-from-iterable
 pub(crate) fn sequence_from_iterable<T, S: SequenceStorage<T>>(
     vm: &Vm,
     iterable: Value,
@@ -1126,6 +1115,21 @@ pub(crate) fn sequence_from_iterable<T, S: SequenceStorage<T>>(
     mut element_from_js: impl FnMut(Value) -> ThrowCompletionOr<T>,
 ) -> ThrowCompletionOr<S> {
     // 1. Let iteratorRecord be ? GetIteratorFromMethod(iterable, method).
+    // OPTIMIZATION: The built-in array iterator captures next once, but conversion can change the length and elements.
+    if iterable.is_object()
+        && let Some(array) = iterable.as_object().downcast::<Array>()
+        && let Some(realm) = vm.current_realm()
+        && packed_array_iteration_is_unobservable(vm, realm, &array, method)
+    {
+        let mut i = 0;
+        while i < array.indexed_array_like_size() {
+            let next = iterated_array_like_element(vm, &array, u64::from(i))?;
+            sequence.append(element_from_js(next)?);
+            i += 1;
+        }
+        return Ok(sequence);
+    }
+
     let iterator_record = get_iterator_from_method_impl(vm, iterable, method)?;
 
     // 2. Initialize i to be 0.
@@ -1141,32 +1145,39 @@ pub(crate) fn sequence_from_iterable<T, S: SequenceStorage<T>>(
     Ok(sequence)
 }
 
-pub(crate) trait RecordStorage<K, V> {
-    /// https://infra.spec.whatwg.org/#map-set
-    fn set(&mut self, key: K, value: V);
-}
-
-impl<K: PartialEq, V> RecordStorage<K, V> for Vec<(K, V)> {
-    fn set(&mut self, key: K, value: V) {
-        match self.iter_mut().find(|(existing_key, _)| *existing_key == key) {
-            Some(entry) => entry.1 = value,
-            None => self.push((key, value)),
-        }
+pub(crate) trait RecordKey: Clone + Eq + core::hash::Hash {
+    fn can_match_another_key(&self) -> bool {
+        false
     }
 }
 
-impl<K: PartialEq + Trace + Clone + 'static, V: Trace + Clone + 'static> RecordStorage<K, V> for MarkedVec<'_, (K, V)> {
-    fn set(&mut self, key: K, value: V) {
-        let index = self.values().iter().position(|(existing_key, _)| *existing_key == key);
-        match index {
-            Some(index) => MarkedVec::set(self, index, (key, value)),
-            None => self.push((key, value)),
-        }
+impl RecordKey for Utf16String {}
+impl RecordKey for ByteString {}
+
+impl RecordKey for UsvString {
+    fn can_match_another_key(&self) -> bool {
+        matches!(self.units(), Utf16StringUnits::Utf16(units) if units.contains(&0xfffd))
     }
 }
 
-/// https://webidl.spec.whatwg.org/#js-record
-pub(crate) fn record_from_js<K: PartialEq, V, R: RecordStorage<K, V>>(
+pub(crate) trait RecordStorage<K, V>: SequenceStorage<(K, V)> {
+    fn replace(&mut self, index: usize, entry: (K, V));
+}
+
+impl<K, V> RecordStorage<K, V> for Vec<(K, V)> {
+    fn replace(&mut self, index: usize, entry: (K, V)) {
+        self[index] = entry;
+    }
+}
+
+impl<K: Trace + Clone + 'static, V: Trace + Clone + 'static> RecordStorage<K, V> for MarkedVec<'_, (K, V)> {
+    fn replace(&mut self, index: usize, entry: (K, V)) {
+        self.set(index, entry);
+    }
+}
+
+// https://webidl.spec.whatwg.org/#js-record
+pub(crate) fn record_from_js<K: RecordKey, V, R: RecordStorage<K, V>>(
     vm: &Vm,
     value: Value,
     storage: R,
@@ -1181,6 +1192,8 @@ pub(crate) fn record_from_js<K: PartialEq, V, R: RecordStorage<K, V>>(
 
     // 2. Let result be a new empty instance of record<K, V>.
     let mut result = storage;
+    let mut length = 0;
+    let mut positions = None;
 
     // 3. Let keys be ? O.[[OwnPropertyKeys]]().
     let keys = object.internal_own_property_keys(vm)?;
@@ -1208,7 +1221,19 @@ pub(crate) fn record_from_js<K: PartialEq, V, R: RecordStorage<K, V>>(
         let typed_value = value_from_js(value)?;
 
         // 4. Set result[typedKey] to typedValue.
-        result.set(typed_key, typed_value);
+        // Note: It’s possible that typedKey is already in result, if K is USVString and key contains unpaired
+        //       surrogates.
+        // OPTIMIZATION: Only index keys that can collide or come from a platform object's custom enumeration.
+        if object.is_platform_object() || typed_key.can_match_another_key() {
+            let positions = positions.get_or_insert_with(HashMap::new);
+            let position = *positions.entry(typed_key.clone()).or_insert(length);
+            if position < length {
+                result.replace(position, (typed_key, typed_value));
+                continue;
+            }
+        }
+        result.append((typed_key, typed_value));
+        length += 1;
     }
 
     // 5. Return result.
@@ -1262,6 +1287,31 @@ pub(crate) fn dictionary_member(
 /// An IDL value converted to a JS value, https://webidl.spec.whatwg.org/#js-type-mapping
 pub(crate) trait ToJs {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value>;
+}
+
+impl<T: ToJs> ToJs for Option<T> {
+    // https://webidl.spec.whatwg.org/#nullable-to-js
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
+        // 1. If the IDL nullable type T? value is null, then the JavaScript value is null.
+        let Some(value) = self else {
+            return Ok(Value::NULL);
+        };
+
+        // 2. Otherwise, the JavaScript value is the result of converting the IDL nullable type value to the inner IDL type T.
+        value.to_js(cx)
+    }
+}
+
+impl<T: ToJs> ToJs for Vec<T> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
+        sequence_to_js(cx, self, |element| element.to_js(cx))
+    }
+}
+
+impl<T: ToJs + Trace + Clone + 'static> ToJs for MarkedVec<'_, T> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
+        rooted_sequence_to_js(cx, self, |element| element.clone().to_js(cx))
+    }
 }
 
 impl ToJs for () {
@@ -1407,18 +1457,13 @@ impl ToJs for UsvString {
     }
 }
 
-/// https://webidl.spec.whatwg.org/#js-ByteString
+// https://webidl.spec.whatwg.org/#ByteString-to-js
 impl ToJs for ByteString {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         // The result of converting an IDL ByteString value to a JavaScript value is a String value whose length is the
         // length of the ByteString, and the value of each element of which is the value of the corresponding element
         // of the ByteString.
-        let string = if self.0.is_ascii() {
-            Utf16String::from_ascii(&self.0)
-        } else {
-            Utf16String::from_utf16(&self.0.iter().map(|byte| u16::from(*byte)).collect::<Vec<_>>())
-        };
-        string.to_js(cx)
+        self.string.to_js(cx)
     }
 }
 
@@ -1622,41 +1667,103 @@ impl ToJs for CppInterface {
     }
 }
 
-/// An IDL sequence converted to a JS value, https://webidl.spec.whatwg.org/#js-sequence, with the conversion of its
-/// elements.
+// https://webidl.spec.whatwg.org/#sequence-to-js
 pub(crate) fn sequence_to_js<T>(
     cx: &BrandedCallContext<'_>,
-    sequence: Vec<T>,
+    sequence: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     mut element_to_js: impl FnMut(T) -> ThrowCompletionOr<Value>,
 ) -> ThrowCompletionOr<Value> {
     // 1. Let n be the length of S.
+    let sequence = sequence.into_iter();
+    let n = sequence.len();
+
     // 2. Let A be a new Array object created as if by the expression [].
-    let array = Array::create(cx.vm(), cx.realm(), sequence.len() as u64, None)?;
+    // OPTIMIZATION: Keep converted values rooted and initialize the array with all its indexed properties at once.
+    if n > u32::MAX as usize {
+        return cx
+            .vm()
+            .throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array"]);
+    }
+    let elements = MarkedVec::with_capacity(cx.vm(), n);
 
     // 3. Initialize i to be 0.
     // 4. While i < n:
-    for (index, element) in sequence.into_iter().enumerate() {
-        // 1. Let V be the value in S at index i.
-        // 2. Let E be the result of converting V to a JavaScript value.
-        let element = element_to_js(element)?;
+    for v in sequence {
+        //     1. Let V be the value in S at index i.
+        //     2. Let E be the result of converting V to a JavaScript value.
+        let e = element_to_js(v)?;
 
-        // 3. Let P be the result of calling ! ToString(i).
-        // 4. Perform ! CreateDataPropertyOrThrow(A, P, E).
-        // 5. Set i to i + 1.
-        let index = u32::try_from(index).expect("an array of the length of the sequence was created");
-        array.create_data_property(cx.vm(), &PropertyKey::from(index), element, None, None)?;
+        //     3. Let P be the result of calling ! ToString(i).
+        //     4. Perform ! CreateDataPropertyOrThrow(A, P, E).
+        //     5. Set i to i + 1.
+        elements.push(e);
     }
 
     // 5. Return A.
-    Ok(Value::from_object(array))
+    Ok(Value::from_object(Array::create_from_list(
+        cx.vm(),
+        cx.realm(),
+        &elements,
+    )))
 }
 
-/// https://webidl.spec.whatwg.org/#js-frozen-array
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct FrozenArray(crate::bindings::world::StoredValue);
+
+impl FrozenArray {
+    pub(crate) fn from_values(cx: &BrandedCallContext<'_>, values: impl ToJs) -> WebIdlResult<Self> {
+        let array = frozen_array_to_js(cx, values.to_js(cx))?;
+        Ok(Self(array.into()))
+    }
+
+    pub(crate) fn from_frozen_object(array: Gc<Object>) -> Self {
+        Self(Value::from_object(array).into())
+    }
+}
+
+#[derive(Trace)]
+struct WorldArray {
+    #[gc(untraced)]
+    world: WrapperWorld,
+    array: FrozenArray,
+}
+
+// Retain each world's array strongly so keeping an element alive also preserves its identity.
+#[derive(Default, Trace)]
+pub(crate) struct WorldArrays(GcRefCell<Vec<WorldArray>>);
+
+impl WorldArrays {
+    pub(crate) fn get_or_create(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        create: impl FnOnce() -> WebIdlResult<FrozenArray>,
+    ) -> WebIdlResult<FrozenArray> {
+        let world = wrapper_world_of(cx.vm(), cx.realm());
+        if let Some(entry) = self.0.borrow().iter().find(|entry| entry.world == world) {
+            return Ok(entry.array);
+        }
+        let array = create()?;
+        self.0.borrow_mut(cx.vm()).push(WorldArray { world, array });
+        Ok(array)
+    }
+
+    pub(crate) fn clear(&self, vm: &Vm) {
+        self.0.borrow_mut(vm).clear();
+    }
+}
+
+impl ToJs for FrozenArray {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
+        self.0.to_js(cx)
+    }
+}
+
+// https://webidl.spec.whatwg.org/#dfn-create-frozen-array
 pub(crate) fn frozen_array_to_js(
     cx: &BrandedCallContext<'_>,
     array: ThrowCompletionOr<Value>,
 ) -> ThrowCompletionOr<Value> {
-    // 1. Let array be the result of converting the sequence of type T to a JavaScript value.
+    // 1. Let array be the result of converting the sequence of values of type T to a JavaScript value.
     let array = array?;
 
     // 2. Perform ! SetIntegrityLevel(array, "frozen").
@@ -1673,15 +1780,9 @@ pub(crate) fn frozen_array_to_js(
 pub(crate) fn rooted_sequence_to_js<T: Trace + Clone + 'static>(
     cx: &BrandedCallContext<'_>,
     sequence: MarkedVec<'_, T>,
-    mut element_to_js: impl FnMut(&T) -> ThrowCompletionOr<Value>,
+    element_to_js: impl FnMut(&T) -> ThrowCompletionOr<Value>,
 ) -> ThrowCompletionOr<Value> {
-    let array = Array::create(cx.vm(), cx.realm(), sequence.len() as u64, None)?;
-    for (index, element) in sequence.values().iter().enumerate() {
-        let element = element_to_js(element)?;
-        let index = u32::try_from(index).expect("an array of the length of the sequence was created");
-        array.create_data_property(cx.vm(), &PropertyKey::from(index), element, None, None)?;
-    }
-    Ok(Value::from_object(array))
+    sequence_to_js(cx, sequence.values().iter(), element_to_js)
 }
 
 /// The elements of a sequence of a dictionary in a MarkedVec, which keeps them alive while the dictionary is converted.

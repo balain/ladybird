@@ -6,6 +6,7 @@
 
 //! The title element, https://html.spec.whatwg.org/multipage/semantics.html#the-title-element
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::UnsafeCell;
 
 use ak::Utf16StringUnits;
@@ -26,14 +27,11 @@ use crate::dom::pre_insert::PreInsertValidity;
 use crate::dom::pre_insert::pre_insert;
 use crate::dom::queries::child_text_content;
 use crate::dom::queries::descendant_text_content;
-use crate::dom::replace::replace;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::BorrowedString;
 use crate::html::html_element::the_html_element;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::strings::strip_and_collapse_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The title element whose text the text attribute's setter replaces, while it does.
 #[repr(transparent)]
@@ -90,6 +88,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     // NB: A disconnected title element isn't the document's title element, so changing its text changes nothing.
     if title_text_replacement(main_thread) != Some(element) && element.is_connected() {
@@ -134,6 +133,7 @@ pub(crate) fn svg_title_children_changed_steps(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     _: ChildrenChangeKind,
+    _: Option<NodeRef>,
     _: Option<NodeRef>,
 ) {
     if title_text_replacement(main_thread) != Some(element) {
@@ -274,93 +274,18 @@ pub(crate) fn set_document_title(
     Ok(())
 }
 
-/// https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
-pub(crate) fn body_element(document: NodeRef) -> Option<NodeRef> {
-    // The body element of a document is the first of the html element's children that is either a body element or a
-    // frameset element, or null if there is no such element.
-    let html = the_html_element(document)?;
-    first_child_where(html, is_body_or_frameset)
-}
-
-fn is_body_or_frameset(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLBodyElement) || node.class_id().is_a(NodeClassId::HTMLFrameSetElement)
-}
-
-/// Why setting the body of a document throws.
-pub enum SetBodyError {
-    /// A "HierarchyRequestError" DOMException: the new value is not a body or frameset element.
-    NotABodyOrFrameset,
-    /// A "HierarchyRequestError" DOMException: the document has no document element.
-    MissingDocumentElement,
-    /// The exception that replacing or appending the new body throws.
-    Insertion(PreInsertValidity),
-}
-
-/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-body
-pub(crate) fn set_document_body(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    new_body: Option<NodeRef>,
-) -> Result<(), SetBodyError> {
-    // 1. If the new value is not a body or frameset element, then throw a "HierarchyRequestError" DOMException.
-    let Some(new_body) = new_body.filter(|&node| is_body_or_frameset(node)) else {
-        return Err(SetBodyError::NotABodyOrFrameset);
-    };
-
-    // 3. Otherwise, if the body element is not null, then replace the body element with the new value within the body
-    //    element's parent and return.
-    let validity = if let Some(existing_body) = body_element(document) {
-        let parent = existing_body.parent().expect("the body element has a parent");
-        replace(main_thread, existing_body, new_body, parent, &[new_body])
-    }
-    // 4. If there is no document element, then throw a "HierarchyRequestError" DOMException.
-    else if let Some(document_element) = document_element(document) {
-        // 5. Append the new value to the document element.
-        pre_insert(main_thread, new_body, document_element, None, &[new_body])
-    } else {
-        return Err(SetBodyError::MissingDocumentElement);
-    };
-    match validity {
-        PreInsertValidity::Valid => Ok(()),
-        validity => Err(SetBodyError::Insertion(validity)),
-    }
-}
-
 /// The title of `document`, as the raw word of a string that the caller takes, for C++.
 /// https://html.spec.whatwg.org/multipage/dom.html#document.title
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_document_title(document: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_document_title(document: EntryNode<'_>) -> usize {
+    let (main_thread, document) = document.enter();
     document_title(&main_thread, document).into_raw()
 }
 
 /// The title element of `document`, or null, for C++.
 /// https://html.spec.whatwg.org/multipage/dom.html#the-title-element-2
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_document_title_element(document: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_document_title_element(document: EntryNode<'_>) -> *const NodeCell {
+    let (_, document) = document.enter();
     title_element(document).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
-}
-
-/// The body element of `document`, or null, for C++.
-/// https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_document_body_element(document: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    body_element(document).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }

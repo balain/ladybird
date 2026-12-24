@@ -71,6 +71,52 @@ PagePrompts::PagePrompts(QWidget& host, WebContentView& view, Function<void(Popo
         if (m_passkey_popover)
             m_passkey_popover->dismiss();
     };
+
+    m_view.on_request_display_capture_choice = [this](ScreenCapture::SelectionOptions options, URL::Origin const& origin_of_asking_document, auto reply) {
+        show_display_source_picker(options, origin_of_asking_document, AK::move(reply));
+    };
+}
+
+void PagePrompts::withdraw_display_source_picker()
+{
+    if (!m_display_source_picker)
+        return;
+    auto* picker = m_display_source_picker.data();
+    m_display_source_picker = nullptr;
+    picker->withdraw();
+    picker->deleteLater();
+}
+
+void PagePrompts::show_display_source_picker(ScreenCapture::SelectionOptions options, URL::Origin const& origin_of_asking_document, IPC::Reply<Optional<WebView::DisplayCaptureChoice>> reply)
+{
+    // NB: The Hub asks for one choice at a time in the whole browser, so a picker that is still up was given up on.
+    withdraw_display_source_picker();
+
+    // The sources are listed before the picker has a window, which is thus not among them.
+    auto requester = DisplaySourcePicker::requester_name(origin_of_asking_document, m_view.permission_origin(), m_view.url().scheme() == "file"sv);
+    auto* picker = new DisplaySourcePicker(&m_host, requester, list_display_sources(options));
+    picker->update_chrome_style(m_host.palette());
+    picker->adjustSize();
+    m_place_popover(*picker);
+    picker->on_shown = [this, picker] {
+        m_place_popover(*picker);
+    };
+    reply.on_cancelled([this, picker] {
+        if (m_display_source_picker == picker)
+            withdraw_display_source_picker();
+    });
+    picker->on_answer = [this, picker, reply = AK::move(reply)](Optional<WebView::DisplayCaptureChoice> choice) {
+        if (m_display_source_picker == picker)
+            m_display_source_picker = nullptr;
+        picker->deleteLater();
+        reply(choice);
+    };
+    m_display_source_picker = picker;
+
+    if (is_host_shown_to_user())
+        picker->show();
+    else
+        picker->suspend();
 }
 
 bool PagePrompts::is_host_shown_to_user() const
@@ -86,6 +132,13 @@ void PagePrompts::host_visibility_changed()
     else
         m_permission_prompts.suspend();
 
+    if (m_display_source_picker) {
+        if (is_shown_to_user)
+            m_display_source_picker->resume();
+        else
+            m_display_source_picker->suspend();
+    }
+
     if (!m_passkey_popover)
         return;
     if (is_shown_to_user)
@@ -98,6 +151,8 @@ void PagePrompts::update_chrome_style()
 {
     if (m_passkey_popover)
         m_passkey_popover->update_chrome_style(m_host.palette());
+    if (m_display_source_picker)
+        m_display_source_picker->update_chrome_style(m_host.palette());
 }
 
 void PagePrompts::did_crash()

@@ -122,6 +122,14 @@ impl Payload<'_> {
         f32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
     }
 
+    fn shadow_blur_radius_at(self, offset: usize) -> Result<(), ValidationError> {
+        let radius = self.f32_at(offset);
+        if !radius.is_finite() || radius < 0.0 {
+            return Err("Shadow blur radius must be finite and nonnegative");
+        }
+        Ok(())
+    }
+
     fn bool_at(self, offset: usize) -> Result<(), ValidationError> {
         if self.u8_at(offset) > 1 {
             return Err("Display list command has an invalid bool");
@@ -304,6 +312,13 @@ fn validate_canvas_2d_paint(payload: Payload, offset: usize) -> Result<(), Valid
     )
 }
 
+fn validate_canvas_2d_global_alpha(global_alpha: f32) -> Result<(), ValidationError> {
+    if !(0.0..=1.0).contains(&global_alpha) {
+        return Err("Canvas 2D stream command has a global alpha outside 0 to 1");
+    }
+    Ok(())
+}
+
 fn validate_canvas_2d_compositing(payload: Payload, offset: usize) -> Result<(), ValidationError> {
     payload.span_at(offset + offset_of!(Canvas2DCompositing, filter))?;
     payload.bool_at(offset + offset_of!(Canvas2DCompositing, has_filter))?;
@@ -313,11 +328,7 @@ fn validate_canvas_2d_compositing(payload: Payload, offset: usize) -> Result<(),
         payload.filter_span_at(offset + offset_of!(Canvas2DCompositing, filter))?;
     }
     payload.bool_at(offset + offset_of!(Canvas2DCompositing, filter_in_bitmap_space))?;
-    // The global alpha is the opacity of what the canvas draws, which only a value from 0 to 1 is.
-    let global_alpha = payload.f32_at(offset + offset_of!(Canvas2DCompositing, global_alpha));
-    if !(0.0..=1.0).contains(&global_alpha) {
-        return Err("Canvas 2D stream command has a global alpha outside 0 to 1");
-    }
+    validate_canvas_2d_global_alpha(payload.f32_at(offset + offset_of!(Canvas2DCompositing, global_alpha)))?;
     payload.enum_at::<CompositingAndBlendingOperator>(
         offset + offset_of!(Canvas2DCompositing, compositing_and_blending_operator),
     )?;
@@ -360,6 +371,9 @@ fn validate_command_fields(
             }
             p.array_span_at::<DisplayListGlyph>(offset_of!(DrawGlyphRun, glyphs))?;
             p.enum_at::<GlyphRunOrientation>(offset_of!(DrawGlyphRun, orientation))?;
+            if !p.f32_at(offset_of!(DrawGlyphRun, horizontal_scale)).is_finite() {
+                return Err("Glyph run horizontal scale must be finite");
+            }
         }
         T::FillRect => {
             p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillRect, compositing_and_blending_operator))?;
@@ -478,10 +492,21 @@ fn validate_command_fields(
         }
         T::PaintTextShadow => {
             p.array_span_at::<DisplayListGlyph>(offset_of!(PaintTextShadow, glyphs))?;
-            p.array_span_at::<TextShadowLayer>(offset_of!(PaintTextShadow, layers))?;
+            let layer_count = p.array_span_at::<TextShadowLayer>(offset_of!(PaintTextShadow, layers))?;
+            let (layers_start, _) = p.span_at(offset_of!(PaintTextShadow, layers))?;
+            for layer in 0..layer_count {
+                let offset = layers_start + layer * size_of::<TextShadowLayer>();
+                p.shadow_blur_radius_at(offset + offset_of!(TextShadowLayer, blur_radius))?;
+            }
             p.enum_at::<GlyphRunOrientation>(offset_of!(PaintTextShadow, orientation))?;
+            if !p.f32_at(offset_of!(PaintTextShadow, horizontal_scale)).is_finite() {
+                return Err("Text shadow horizontal scale must be finite");
+            }
         }
+        T::PaintOuterBoxShadow => p.shadow_blur_radius_at(offset_of!(PaintOuterBoxShadow, blur_radius))?,
+        T::PaintInnerBoxShadow => p.shadow_blur_radius_at(offset_of!(PaintInnerBoxShadow, blur_radius))?,
         T::PaintPathBoxShadow => {
+            p.shadow_blur_radius_at(offset_of!(PaintPathBoxShadow, blur_radius))?;
             p.span_at(offset_of!(PaintPathBoxShadow, shape_path_data))?;
             p.span_at(offset_of!(PaintPathBoxShadow, spread_shadow_shape_path_data))?;
             p.bool_at(offset_of!(PaintPathBoxShadow, inner))?;
@@ -536,11 +561,22 @@ fn validate_command_fields(
             p.bool_at(offset_of!(CompositorScrollbar, ignores_pointer_input))?;
         }
         T::PaintScrollBar => p.bool_at(offset_of!(PaintScrollBar, vertical))?,
+        T::Canvas2DSolidFillPath => {
+            p.span_at(offset_of!(Canvas2DSolidFillPath, path_data))?;
+            validate_canvas_2d_global_alpha(p.f32_at(offset_of!(Canvas2DSolidFillPath, global_alpha)))?;
+            p.enum_at::<WindingRule>(offset_of!(Canvas2DSolidFillPath, winding_rule))?;
+        }
         T::Canvas2DFillPath => {
             p.span_at(offset_of!(Canvas2DFillPath, path_data))?;
             validate_canvas_2d_paint(p, offset_of!(Canvas2DFillPath, paint))?;
             p.enum_at::<WindingRule>(offset_of!(Canvas2DFillPath, winding_rule))?;
             validate_canvas_2d_compositing(p, offset_of!(Canvas2DFillPath, compositing))?;
+        }
+        T::Canvas2DSolidStrokePath => {
+            p.span_at(offset_of!(Canvas2DSolidStrokePath, path_data))?;
+            validate_canvas_2d_global_alpha(p.f32_at(offset_of!(Canvas2DSolidStrokePath, global_alpha)))?;
+            p.enum_at::<CapStyle>(offset_of!(Canvas2DSolidStrokePath, cap_style))?;
+            p.enum_at::<JoinStyle>(offset_of!(Canvas2DSolidStrokePath, join_style))?;
         }
         T::Canvas2DStrokePath => {
             p.span_at(offset_of!(Canvas2DStrokePath, path_data))?;
@@ -584,10 +620,10 @@ fn validate_command_fields(
                 return Err("Canvas 2D pixels do not fill their size");
             }
             p.enum_at::<Canvas2DColorSpace>(offset_of!(Canvas2DPutPixels, color_space))?;
+            p.bool_at(offset_of!(Canvas2DPutPixels, replaces_every_pixel_of_canvas))?;
         }
-        T::PaintOuterBoxShadow
-        | T::PaintInnerBoxShadow
-        | T::FillRectWithRoundedCorners
+        T::Canvas2DPutImageFrame => p.bool_at(offset_of!(Canvas2DPutImageFrame, replaces_every_pixel_of_canvas))?,
+        T::FillRectWithRoundedCorners
         | T::FillRoundedRectRing
         | T::DrawEllipse
         | T::BackdropFilterRegion
@@ -601,8 +637,7 @@ fn validate_command_fields(
         | T::Canvas2DSave
         | T::Canvas2DRestore
         | T::Canvas2DReset
-        | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => {}
+        | T::Canvas2DClearCanvas => {}
     }
     Ok(())
 }
@@ -863,7 +898,7 @@ mod tests {
         builder.append(
             &PaintOuterBoxShadow {
                 color: Color::default(),
-                blur_radius: i32::MAX,
+                blur_radius: i32::MAX as f32,
                 device_content_rect: IntRect::new(0, 0, 10, 10),
                 content_corner_radii: CornerRadii::default(),
                 shadow_rect: IntRect::new(0, 0, 10, 10),
@@ -940,6 +975,92 @@ mod tests {
             validate(&blur[..blur.len() - 1]),
             Err("Display list command has a malformed filter")
         );
+    }
+
+    #[test]
+    fn shadow_blur_radii_must_be_finite_and_nonnegative() {
+        use libgfx_rust::CornerRadii;
+
+        fn check(command: &impl DisplayListCommand, data: &[u8], expected: Result<(), ValidationError>) {
+            let mut builder = DisplayListBuilder::new();
+            builder.append(command, data, ContextRef::default());
+            let recorded = builder.finish();
+            let runs = run_table_bytes(&recorded.command_runs);
+            assert_eq!(validate_tape(&recorded.bytes, &runs).map(|_| ()), expected);
+        }
+
+        let invalid = Err("Shadow blur radius must be finite and nonnegative");
+        for (blur_radius, expected) in [
+            (0.0_f32, Ok(())),
+            (0.5, Ok(())),
+            (f32::NAN, invalid),
+            (f32::INFINITY, invalid),
+            (f32::NEG_INFINITY, invalid),
+            (-0.25, invalid),
+        ] {
+            let rect = IntRect::new(0, 0, 10, 10);
+            check(
+                &PaintOuterBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    device_content_rect: rect,
+                    content_corner_radii: CornerRadii::default(),
+                    shadow_rect: rect,
+                    shadow_corner_radii: CornerRadii::default(),
+                },
+                &[],
+                expected,
+            );
+            check(
+                &PaintInnerBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    device_content_rect: rect,
+                    content_corner_radii: CornerRadii::default(),
+                    outer_shadow_rect: rect,
+                    inner_shadow_rect: rect,
+                    inner_shadow_corner_radii: CornerRadii::default(),
+                },
+                &[],
+                expected,
+            );
+            check(
+                &PaintPathBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    spread_distance: 0.0,
+                    offset: Default::default(),
+                    shape_path_bounding_rect: rect.to_float(),
+                    shape_path_data: DisplayListDataSpan::default(),
+                    spread_shadow_shape_path_data: DisplayListDataSpan::default(),
+                    inner: false,
+                },
+                &[],
+                expected,
+            );
+            let mut layers = [0; size_of::<[TextShadowLayer; 2]>()];
+            let start = size_of::<TextShadowLayer>() + offset_of!(TextShadowLayer, blur_radius);
+            layers[start..start + 4].copy_from_slice(&blur_radius.to_ne_bytes());
+            check(
+                &PaintTextShadow {
+                    font_id: FontResourceId(1),
+                    glyphs: DisplayListDataSpan::default(),
+                    layers: DisplayListDataSpan {
+                        offset: size_of::<PaintTextShadow>() as u32,
+                        size: layers.len() as u32,
+                    },
+                    shadows_bounding_rect: rect,
+                    rect,
+                    translation: Default::default(),
+                    scale: 1.0,
+                    horizontal_scale: 1.0,
+                    orientation: GlyphRunOrientation::Horizontal,
+                    font_smoothing: 0,
+                },
+                &layers,
+                expected,
+            );
+        }
     }
 
     #[test]

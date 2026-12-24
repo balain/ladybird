@@ -9,8 +9,6 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibIPC/Limits.h>
-#include <LibWeb/Bindings/ImageData.h>
-#include <LibWeb/Bindings/Module.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/FileAPI/FileList.h>
@@ -21,6 +19,8 @@
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/WebIDL/DOMException.h>
+#include <LibWebCommon/Bindings/ImageData.h>
+#include <LibWebCommon/Bindings/Module.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <fcntl.h>
@@ -274,6 +274,15 @@ TEST_CASE(ipc_serializable_object_has_no_version_framing)
     append_little_endian_double(expected, 3.0);
     append_little_endian_double(expected, 4.0);
     EXPECT_EQ(record.data.span(), expected.span());
+}
+
+TEST_CASE(principal_realm_exposes_secure_context_interfaces)
+{
+    // The principal realm is a secure context from its creation, so the interfaces that are [SecureContext] are exposed
+    // on its global object.
+    auto& settings = principal_test_settings();
+    EXPECT(Web::HTML::is_secure_context(settings));
+    EXPECT_EQ(evaluate_for_testing(settings, "typeof CryptoKey"sv).string, "function"_utf16);
 }
 
 TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
@@ -860,7 +869,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
 {
     (void)test_settings();
     {
-        auto exception = Web::WebIDL::DOMException::create("AbortError"_utf16_fly_string, "stop"_utf16);
+        auto exception = create_test_value(test_settings(), "new DOMException(\"stop\", \"AbortError\")"sv);
         Vector<u8> body;
         append_storage_string(body, "AbortError"sv);
         append_storage_string(body, "stop"sv);

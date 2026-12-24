@@ -10,16 +10,14 @@ use crate::ipc_types::audio_server::{self, messages};
 use crate::limits::MAX_AUDIO_SAMPLE_RATE;
 use crate::output_session::OutputSession;
 use crate::playback_group_id::PlaybackGroupId;
-use crate::playback_stream::{AudioDataRequestCallback, OutputState};
+use crate::playback_stream::{AudioDataRequestCallback, OutputState, PlaybackStreamRequestCompletion};
 use crate::remote_playback_stream::RemotePlaybackStream;
 use ak::error::{Error, ErrorOr};
 use ak::time::Duration;
 use libcore_rust::event_loop_handle::EventLoopHandle;
-use libipc_rust::transport::{Transport, TransportCallback};
+use libipc_rust::transport::Transport;
 use libipc_rust::wire::{EndpointMessage, Misbehavior};
-use libipc_rust::{Connection, DispatcherSlot};
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use libipc_rust::{ChannelEnd, Connection, DispatcherSlot};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -29,34 +27,29 @@ const MINIMUM_RING_LATENCY_MS: u32 = 30;
 type ServerConnection = Connection<audio_client::Endpoint, audio_server::Endpoint>;
 type ServerDispatcherSlot = DispatcherSlot<audio_client::Endpoint, audio_server::Endpoint>;
 
-// The factory reaches the Browser, which brokers the connection. It calls the callback once with the transport of a
-// new connection, or the reason there is none. The factory is called on the thread of the event loop that it was
-// installed with, and the connection is made there. Any thread may call the callback.
-pub type TransportFactory = Box<dyn Fn(TransportCallback) + Send + Sync>;
-pub type AcquisitionCallback = Box<dyn FnOnce(ErrorOr<Arc<ClientConnection>>) + Send>;
+// Gets the server's end of a new channel to the AudioServer, through the Browser. If there is no server to be had, the
+// end is dropped, and the connection dies. It is called on the thread of the event loop that it was installed with.
+pub type ServerConnector = Box<dyn Fn(AudioServerEnd) + Send + Sync>;
+pub type AudioServerEnd = ChannelEnd<{ audio_server::ENDPOINT_MAGIC }>;
 // Resolves once the server reports the device format; rejects if it cannot open a device or dies first.
 pub type StreamCreationCompletion = Box<dyn FnOnce(ErrorOr<Arc<RemotePlaybackStream>>) + Send>;
 // Control thread. on_complete runs here when the server reports the request done or the connection dies, with the
 // stream if it is still alive; it holds no reference to the stream.
 pub(crate) type RequestCompletion = Box<dyn FnOnce(Option<Arc<RemotePlaybackStream>>) + Send>;
 
-struct InstalledTransportFactory {
-    factory: Arc<TransportFactory>,
+struct InstalledServerConnector {
+    connector: Arc<ServerConnector>,
     control_loop: EventLoopHandle,
 }
 
 struct ProcessState {
-    transport_factory: Option<InstalledTransportFactory>,
+    server_connector: Option<InstalledServerConnector>,
     connection: Option<Arc<ClientConnection>>,
-    acquisitions_awaiting_transport: Vec<AcquisitionCallback>,
-    transport_is_requested: bool,
 }
 
 static PROCESS_STATE: Mutex<ProcessState> = Mutex::new(ProcessState {
-    transport_factory: None,
+    server_connector: None,
     connection: None,
-    acquisitions_awaiting_transport: Vec::new(),
-    transport_is_requested: false,
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,30 +59,23 @@ pub(crate) enum StreamRequest {
     Discard,
 }
 
-struct PendingRequest {
-    stream_id: u64,
-    on_complete: RequestCompletion,
-}
-
-struct PendingStream {
-    completion: StreamCreationCompletion,
-    session: Arc<OutputSession>,
-    callback: AudioDataRequestCallback,
-    initial_state: OutputState,
-    target_latency_ms: u32,
-}
-
 struct ControlState {
     next_stream_id: u64,
-    next_request_id: u64,
-    pending_streams: BTreeMap<u64, PendingStream>,
-    pending_requests: BTreeMap<u64, PendingRequest>,
+
     is_dead: bool,
+}
+
+struct QueuedRequest {
+    // Weak, so that a request does not keep the pump calling the data callback of a stream that was dropped.
+    stream: Weak<RemotePlaybackStream>,
+    request: StreamRequest,
+    completion: PlaybackStreamRequestCompletion,
 }
 
 struct PumpState {
     // Streams register themselves for their lifetime; the pump takes a reference only if one is still alive.
     streams: Vec<(u64, Weak<RemotePlaybackStream>)>,
+    requests: Vec<QueuedRequest>,
     pump_should_exit: bool,
     pump_woken: bool,
     pump_period: Duration,
@@ -111,73 +97,38 @@ pub struct ClientConnection {
 }
 
 impl ClientConnection {
-    // The connections that the factory makes belong to the event loop, which must be that of the calling thread.
-    pub fn set_transport_factory(event_loop: &EventLoopHandle, factory: Option<TransportFactory>) {
-        let factory = factory.map(|factory| InstalledTransportFactory {
-            factory: Arc::new(factory),
+    // Connections are dispatched on the event loop, whichever thread acquires them.
+    pub fn set_server_connector(event_loop: &EventLoopHandle, connector: Option<ServerConnector>) {
+        let connector = connector.map(|connector| InstalledServerConnector {
+            connector: Arc::new(connector),
             control_loop: event_loop.clone(),
         });
-        let replaced_factory = std::mem::replace(&mut PROCESS_STATE.lock().unwrap().transport_factory, factory);
-        drop(replaced_factory);
+        let replaced_connector = std::mem::replace(&mut PROCESS_STATE.lock().unwrap().server_connector, connector);
+        drop(replaced_connector);
     }
 
-    pub fn has_transport_factory() -> bool {
-        PROCESS_STATE.lock().unwrap().transport_factory.is_some()
+    pub fn has_server_connector() -> bool {
+        PROCESS_STATE.lock().unwrap().server_connector.is_some()
     }
 
-    // The process's connection, established on first use and replaced after it dies. Every request made while it is
-    // being established is answered by that one attempt, in the order the requests were made.
-    pub fn acquire_asynchronously(callback: AcquisitionCallback) {
+    // The process's connection, established on first use and replaced after it dies.
+    pub fn acquire() -> ErrorOr<Arc<ClientConnection>> {
         let mut process_state = PROCESS_STATE.lock().unwrap();
-        if let Some(connection) = process_state.connection.clone() {
-            drop(process_state);
-            callback(Ok(connection));
-            return;
+        if let Some(connection) = &process_state.connection {
+            return Ok(connection.clone());
         }
-        let Some(transport_factory) = &process_state.transport_factory else {
-            drop(process_state);
-            callback(Err(Error::from_string_literal(
-                "No audio server transport factory is installed",
-            )));
-            return;
+        let Some(server_connector) = &process_state.server_connector else {
+            return Err(Error::from_string_literal("No audio server connector is installed"));
         };
-        let factory = transport_factory.factory.clone();
-        let control_loop = transport_factory.control_loop.clone();
+        let connector = server_connector.connector.clone();
+        let control_loop = server_connector.control_loop.clone();
 
-        process_state.acquisitions_awaiting_transport.push(callback);
-        if process_state.transport_is_requested {
-            return;
-        }
-        process_state.transport_is_requested = true;
+        let (transport, client) = AudioServerEnd::with_transport_of_peer().map_err(Error::from)?;
+        let connection = ClientConnection::construct_on(transport, control_loop.clone());
+        process_state.connection = Some(connection.clone());
         drop(process_state);
-        let factory_loop = control_loop.clone();
-        let on_transport: TransportCallback = Box::new(move |transport| {
-            let connection_loop = control_loop.clone();
-            run_on_control_loop(&control_loop, move || {
-                let mut process_state = PROCESS_STATE.lock().unwrap();
-                assert!(process_state.transport_is_requested);
-                process_state.transport_is_requested = false;
-                let acquisitions = std::mem::take(&mut process_state.acquisitions_awaiting_transport);
-                let transport = match transport {
-                    Ok(transport) => transport,
-                    Err(error) => {
-                        drop(process_state);
-                        for acquisition in acquisitions {
-                            acquisition(Err(error));
-                        }
-                        return;
-                    }
-                };
-
-                let connection = ClientConnection::construct_on(transport, connection_loop);
-                process_state.connection = Some(connection.clone());
-                drop(process_state);
-                for acquisition in acquisitions {
-                    acquisition(Ok(connection.clone()));
-                }
-            });
-        });
-        run_on_control_loop(&factory_loop, move || factory(on_transport));
+        run_on_control_loop(&control_loop, move || connector(client));
+        Ok(connection)
     }
 
     // The process's connection, if it has one now.
@@ -185,20 +136,7 @@ impl ClientConnection {
         PROCESS_STATE.lock().unwrap().connection.clone()
     }
 
-    // Fails unless the connection exists or the factory answers before it returns.
-    pub fn acquire() -> ErrorOr<Arc<ClientConnection>> {
-        let result = Arc::new(Mutex::new(None));
-        ClientConnection::acquire_asynchronously(Box::new({
-            let result = result.clone();
-            move |connection| *result.lock().unwrap() = Some(connection)
-        }));
-        let result = result.lock().unwrap().take();
-        result.unwrap_or(Err(Error::from_string_literal(
-            "The audio server connection is still being established",
-        )))
-    }
-
-    // The connection belongs to the event loop, which must be that of the calling thread.
+    // The connection is dispatched on the event loop.
     pub(crate) fn construct_on(transport: Transport, control_loop: EventLoopHandle) -> Arc<ClientConnection> {
         Arc::new_cyclic(|weak_self: &Weak<ClientConnection>| {
             let (connection, dispatcher) = ServerDispatcherSlot::connect(transport, {
@@ -216,6 +154,7 @@ impl ClientConnection {
             let pump = Arc::new(Pump {
                 mutex: Mutex::new(PumpState {
                     streams: Vec::new(),
+                    requests: Vec::new(),
                     pump_should_exit: false,
                     pump_woken: false,
                     pump_period: Duration::from_milliseconds(25),
@@ -226,10 +165,11 @@ impl ClientConnection {
                 .name("Audio Pump".into())
                 .spawn({
                     let pump = pump.clone();
+                    let control_loop = control_loop.clone();
                     move || {
                         #[cfg(target_vendor = "apple")]
                         libipc_rust::mach::set_current_thread_qos_to_user_interactive();
-                        pump_thread_main(&pump);
+                        pump_thread_main(&pump, &control_loop);
                     }
                 })
                 .expect("the pump thread starts");
@@ -239,9 +179,7 @@ impl ClientConnection {
                 dispatcher,
                 control: Mutex::new(ControlState {
                     next_stream_id: 1,
-                    next_request_id: 1,
-                    pending_streams: BTreeMap::new(),
-                    pending_requests: BTreeMap::new(),
+
                     is_dead: false,
                 }),
                 pump,
@@ -292,13 +230,6 @@ impl ClientConnection {
             }
         }
 
-        let pending_streams = std::mem::take(&mut self.control.lock().unwrap().pending_streams);
-        for (_, pending) in pending_streams {
-            (pending.completion)(Err(Error::from_string_literal(
-                "Audio server connection died before the stream was created",
-            )));
-        }
-
         let live_streams: Vec<Arc<RemotePlaybackStream>> = {
             let pump_state = self.pump.mutex.lock().unwrap();
             pump_state
@@ -309,11 +240,6 @@ impl ClientConnection {
         };
         for stream in &live_streams {
             stream.connection_lost();
-        }
-
-        let pending_requests = std::mem::take(&mut self.control.lock().unwrap().pending_requests);
-        for (_, request) in pending_requests {
-            (request.on_complete)(self.find_live_stream(request.stream_id));
         }
     }
 
@@ -346,19 +272,54 @@ impl ClientConnection {
             let mut control = self.control.lock().unwrap();
             let stream_id = control.next_stream_id;
             control.next_stream_id = stream_id.wrapping_add(1);
-            control.pending_streams.insert(
-                stream_id,
-                PendingStream {
-                    completion,
-                    session,
-                    callback,
-                    initial_state,
-                    target_latency_ms,
-                },
-            );
             stream_id
         };
-        self.post(messages::CreateStream { stream_id, session_id });
+        let client = Arc::downgrade(self);
+        let result = self
+            .connection
+            .call(messages::CreateStream { stream_id, session_id }, move |response| {
+                let (Some(client), Ok(response)) = (client.upgrade(), response) else {
+                    return completion(Err(Error::from_string_literal(
+                        "Audio server connection died before the stream was created",
+                    )));
+                };
+                let Some(sample_specification) = response.sample_specification else {
+                    return completion(Err(Error::from_string_literal(
+                        "Audio server could not open an output device",
+                    )));
+                };
+                let device_latency_ms = response.device_latency_ms;
+                if !sample_specification.is_valid() || sample_specification.sample_rate() > MAX_AUDIO_SAMPLE_RATE {
+                    client.post(messages::DestroyStream { stream_id });
+                    completion(Err(Error::from_string_literal(
+                        "Audio server reported an invalid device format",
+                    )));
+                    return;
+                }
+                let mut ring_latency_ms = MINIMUM_RING_LATENCY_MS;
+                if target_latency_ms > device_latency_ms.wrapping_add(MINIMUM_RING_LATENCY_MS) {
+                    ring_latency_ms = target_latency_ms.wrapping_sub(device_latency_ms);
+                }
+                {
+                    let mut pump_state = client.pump.mutex.lock().unwrap();
+                    pump_state.pump_period = pump_state
+                        .pump_period
+                        .min(Duration::from_milliseconds(i64::from((ring_latency_ms / 4).max(1))));
+                }
+                let stream = RemotePlaybackStream::create(
+                    &client,
+                    stream_id,
+                    session,
+                    sample_specification,
+                    ring_latency_ms,
+                    initial_state,
+                    callback,
+                );
+                completion(Ok(stream));
+            });
+        if let Err(unsent) = result {
+            unsent.fail();
+        }
     }
 
     pub(crate) fn session_rebound(&self, session_id: u64, group: PlaybackGroupId) {
@@ -376,24 +337,25 @@ impl ClientConnection {
     }
 
     pub(crate) fn send_request(&self, stream_id: u64, request: StreamRequest, on_complete: RequestCompletion) {
-        let request_id = {
-            let mut control = self.control.lock().unwrap();
-            if control.is_dead {
-                drop(control);
-                on_complete(self.find_live_stream(stream_id));
-                return;
-            }
-            let request_id = control.next_request_id;
-            control.next_request_id = request_id.wrapping_add(1);
-            control
-                .pending_requests
-                .insert(request_id, PendingRequest { stream_id, on_complete });
-            request_id
+        let stream = self
+            .find_live_stream(stream_id)
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        let finish = move || on_complete(stream.upgrade());
+        let result = match request {
+            StreamRequest::Resume => self
+                .connection
+                .call(messages::ResumeStream { stream_id }, move |_| finish()),
+            StreamRequest::Drain => self
+                .connection
+                .call(messages::DrainStream { stream_id }, move |_| finish()),
+            StreamRequest::Discard => self
+                .connection
+                .call(messages::DiscardStream { stream_id }, move |_| finish()),
         };
-        match request {
-            StreamRequest::Resume => self.post(messages::ResumeStream { stream_id, request_id }),
-            StreamRequest::Drain => self.post(messages::DrainStream { stream_id, request_id }),
-            StreamRequest::Discard => self.post(messages::DiscardStream { stream_id, request_id }),
+        if let Err(unsent) = result {
+            unsent.fail();
         }
     }
 
@@ -422,6 +384,23 @@ impl ClientConnection {
         }
     }
 
+    // Any thread. The pump applies the requests in order, while no data callback is running.
+    pub(crate) fn queue_request(
+        &self,
+        stream: Weak<RemotePlaybackStream>,
+        request: StreamRequest,
+        completion: PlaybackStreamRequestCompletion,
+    ) {
+        let mut pump_state = self.pump.mutex.lock().unwrap();
+        pump_state.requests.push(QueuedRequest {
+            stream,
+            request,
+            completion,
+        });
+        pump_state.pump_woken = true;
+        self.pump.condition.notify_one();
+    }
+
     // Any thread.
     pub(crate) fn wake_pump(&self) {
         let mut pump_state = self.pump.mutex.lock().unwrap();
@@ -446,73 +425,6 @@ impl Drop for ClientConnection {
 }
 
 impl audio_client::Handler for Arc<ClientConnection> {
-    fn stream_created(&mut self, message: client_messages::StreamCreated) -> Result<(), Misbehavior> {
-        let client_messages::StreamCreated {
-            stream_id,
-            sample_specification,
-            device_latency_ms,
-        } = message;
-        let pending = self.control.lock().unwrap().pending_streams.remove(&stream_id);
-        let Some(pending) = pending else {
-            self.post(messages::DestroyStream { stream_id });
-            return Ok(());
-        };
-        if !sample_specification.is_valid() || sample_specification.sample_rate() > MAX_AUDIO_SAMPLE_RATE {
-            self.post(messages::DestroyStream { stream_id });
-            (pending.completion)(Err(Error::from_string_literal(
-                "Audio server reported an invalid device format",
-            )));
-            return Ok(());
-        }
-        let mut ring_latency_ms = MINIMUM_RING_LATENCY_MS;
-        if pending.target_latency_ms > device_latency_ms.wrapping_add(MINIMUM_RING_LATENCY_MS) {
-            ring_latency_ms = pending.target_latency_ms.wrapping_sub(device_latency_ms);
-        }
-        {
-            let mut pump_state = self.pump.mutex.lock().unwrap();
-            pump_state.pump_period = pump_state
-                .pump_period
-                .min(Duration::from_milliseconds(i64::from((ring_latency_ms / 4).max(1))));
-        }
-        let stream = RemotePlaybackStream::create(
-            self,
-            stream_id,
-            pending.session,
-            sample_specification,
-            ring_latency_ms,
-            pending.initial_state,
-            pending.callback,
-        );
-        (pending.completion)(Ok(stream));
-        Ok(())
-    }
-
-    fn stream_creation_failed(&mut self, message: client_messages::StreamCreationFailed) -> Result<(), Misbehavior> {
-        let pending = self.control.lock().unwrap().pending_streams.remove(&message.stream_id);
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        (pending.completion)(Err(Error::from_string_literal(
-            "Audio server could not open an output device",
-        )));
-        Ok(())
-    }
-
-    fn stream_request_completed(
-        &mut self,
-        message: client_messages::StreamRequestCompleted,
-    ) -> Result<(), Misbehavior> {
-        let request = match self.control.lock().unwrap().pending_requests.entry(message.request_id) {
-            Entry::Vacant(_) => return Ok(()),
-            Entry::Occupied(entry) if entry.get().stream_id != message.stream_id => {
-                return Err(Misbehavior("Request completed for another stream"));
-            }
-            Entry::Occupied(entry) => entry.remove(),
-        };
-        (request.on_complete)(self.find_live_stream(message.stream_id));
-        Ok(())
-    }
-
     fn stream_lost(&mut self, message: client_messages::StreamLost) -> Result<(), Misbehavior> {
         if let Some(stream) = self.find_live_stream(message.stream_id) {
             stream.connection_lost();
@@ -521,20 +433,6 @@ impl audio_client::Handler for Arc<ClientConnection> {
     }
 
     fn devices_changed(&mut self, _: client_messages::DevicesChanged) -> Result<(), Misbehavior> {
-        Ok(())
-    }
-
-    fn record_stream_created(&mut self, message: client_messages::RecordStreamCreated) -> Result<(), Misbehavior> {
-        self.post(messages::DestroyRecordStream {
-            stream_id: message.stream_id,
-        });
-        Ok(())
-    }
-
-    fn record_stream_creation_failed(
-        &mut self,
-        _: client_messages::RecordStreamCreationFailed,
-    ) -> Result<(), Misbehavior> {
         Ok(())
     }
 
@@ -547,7 +445,19 @@ impl audio_client::Handler for Arc<ClientConnection> {
     }
 }
 
-fn pump_thread_main(pump: &Pump) {
+// Must not be called while a data callback is running.
+fn apply_queued_requests(pump: &Pump, control_loop: &EventLoopHandle) {
+    let requests = std::mem::take(&mut pump.mutex.lock().unwrap().requests);
+    for queued in requests {
+        if let Some(stream) = queued.stream.upgrade() {
+            stream.apply_request(queued.request, queued.completion);
+        } else {
+            control_loop.deferred_invoke(move || (queued.completion)(Ok(())));
+        }
+    }
+}
+
+fn pump_thread_main(pump: &Pump, control_loop: &EventLoopHandle) {
     let mut scratch = Vec::new();
     let mut streams: Vec<Arc<RemotePlaybackStream>> = Vec::new();
     let mut locker = pump.mutex.lock().unwrap();
@@ -555,15 +465,18 @@ fn pump_thread_main(pump: &Pump) {
         streams.extend(locker.streams.iter().filter_map(|(_, stream)| stream.upgrade()));
         locker.pump_woken = false;
 
-        if streams.is_empty() {
+        if streams.is_empty() && locker.requests.is_empty() {
             locker = pump.condition.wait(locker).unwrap();
             continue;
         }
 
         let period = locker.pump_period;
         drop(locker);
+        apply_queued_requests(pump, control_loop);
         for stream in &streams {
             stream.fill(&mut scratch);
+            // A request that came during the callback applies before the next stream is asked for data.
+            apply_queued_requests(pump, control_loop);
         }
         // Drop the references before sleeping, so a stream's last reference does not idle here.
         streams.clear();
@@ -573,6 +486,9 @@ fn pump_thread_main(pump: &Pump) {
             locker = pump.condition.wait_timeout(locker, period.to_std_duration()).unwrap().0;
         }
     }
+    drop(locker);
+    // The requests that are left are for streams that are gone, and still have to complete.
+    apply_queued_requests(pump, control_loop);
 }
 
 #[cfg(all(test, unix))]

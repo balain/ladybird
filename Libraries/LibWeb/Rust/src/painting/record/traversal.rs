@@ -122,7 +122,6 @@ fn record_display_list_impl<O: Observer>(
         ink_bounds_audit: super::ink_bounds::InkBoundsAudit::new(),
         source_recording,
         run_draws_vector_image_placeholders: false,
-        run_image_draws: Vec::new(),
         live_producer: false,
         producer_reads_window_focus: std::cell::Cell::new(false),
         producer_reads_accumulated_scale: std::cell::Cell::new(false),
@@ -145,7 +144,7 @@ fn record_display_list_impl<O: Observer>(
     let prologue = recorder.take_run_chunk();
     let prologue_id = prologue.as_ref().map(|chunk| chunk.recorded().id);
     let has_inspector_overlays = inputs.inspector_highlight.is_some()
-        || inputs.grid_overlays.is_some()
+        || !inputs.grid_overlays.is_empty()
         || !inputs.flex_overlays.is_empty()
         || inputs.caret_debug_rect.is_some();
     let find_in_page_current_match_bounces =
@@ -256,8 +255,6 @@ fn record_display_list_impl<O: Observer>(
         accumulated_scales,
         capture_log: recorder.observer.finish(),
         vector_image_ids_by_request: Vec::new(),
-        // The publication gathers these from the chunks, which include those reused from the recording before.
-        image_draw_scales: Arc::default(),
         resources: Default::default(),
         display_list_id: 0,
         surface_clear_color: None,

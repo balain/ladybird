@@ -28,6 +28,9 @@ use crate::css::custom_properties::{
 use crate::css::rule::CompiledFunction;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, custom_property_references};
 use custom_property_environments::{CustomPropertyName, retained_store};
+pub(super) use libweb_css_parser::css::style::{
+    substituted_tokens, unresolved_reading_attributes, value_reads_attributes,
+};
 
 static EMPTY_CUSTOM_FUNCTIONS: CustomFunctionRegistry<'static> = CustomFunctionRegistry::empty();
 
@@ -36,57 +39,38 @@ static EMPTY_CUSTOM_FUNCTIONS: CustomFunctionRegistry<'static> = CustomFunctionR
 /// the style update, and a record demanded after it still resolves against these.
 #[derive(Clone, Default)]
 pub(super) struct DocumentMediaSnapshot {
-    values: Vec<crate::css::parser::query_parser::FfiMediaFeatureValue>,
-    /// Lent no output flag: `take_in` clears the one the host's context points to.
-    length: Option<crate::css::style_compute::FfiLengthResolutionContext>,
+    features: Option<crate::css::media_features::MediaFeatureEnvironment>,
 }
-
-// SAFETY: The only pointer the snapshot holds is the length context's output flag, which `take_in`
-// clears before keeping the context.
-unsafe impl Send for DocumentMediaSnapshot {}
-unsafe impl Sync for DocumentMediaSnapshot {}
 
 impl DocumentMediaSnapshot {
     /// Take in what the host lent with the inputs, and clear the borrowed fields so the inputs
     /// compare by value from here on.
     ///
     /// # Safety
-    /// The borrowed fields must name a live array of their stated length and a live length
-    /// context, or nothing, for this call.
+    /// The borrowed fields must name live media features, or nothing, for this call.
     pub(super) unsafe fn take_in(&mut self, inputs: &mut bridge::FfiDocumentStyleComputationInputs) {
-        self.values.clear();
-        if !inputs.media_feature_values.is_none() && inputs.media_feature_value_count != 0 {
-            self.values.extend_from_slice(unsafe {
-                ak::slice_from_raw_parts(
-                    inputs.media_feature_values.as_pointer().cast(),
-                    inputs.media_feature_value_count,
-                )
-            });
-        }
-        self.length = unsafe {
+        // SAFETY: The caller lends the features for this call.
+        self.features = unsafe {
             inputs
-                .media_length_resolution_context
+                .media_features
                 .as_pointer()
-                .cast::<crate::css::style_compute::FfiLengthResolutionContext>()
+                .cast::<crate::css::media_features::MediaFeatureEnvironment>()
                 .as_ref()
         }
-        .map(|&context| crate::css::style_compute::FfiLengthResolutionContext {
-            resolved_viewport_relative_length: std::ptr::null_mut(),
-            ..context
-        });
-        inputs.media_feature_values = bridge::FfiHostHandle::default();
-        inputs.media_feature_value_count = 0;
-        inputs.media_length_resolution_context = bridge::FfiHostHandle::default();
+        .copied();
+        inputs.media_features = bridge::FfiHostHandle::default();
     }
 
     /// The snapshot as the resolver reads a media environment, borrowing from it.
     pub(super) fn environment(&self) -> crate::css::parser::query_parser::FfiMediaEnvironment<'_> {
-        crate::css::parser::query_parser::FfiMediaEnvironment::new(&self.values, self.length.as_ref())
+        crate::css::parser::query_parser::FfiMediaEnvironment::new(self.features.as_ref())
     }
 
     /// What lengths resolve against for a document without styled elements.
-    pub(super) fn length(&self) -> Option<&crate::css::style_compute::FfiLengthResolutionContext> {
-        self.length.as_ref()
+    pub(super) fn length(&self) -> Option<crate::css::style_compute::FfiLengthResolutionContext> {
+        self.features.map(|features| {
+            crate::css::style_compute::FfiLengthResolutionContext::outside_an_element(features.viewport)
+        })
     }
 }
 
@@ -366,18 +350,6 @@ pub(super) fn engine_resolution_context<'a>(
     }
 }
 
-/// The token stream a written value substitutes: itself, or the shorthand a longhand pending its
-/// substitution takes its part of.
-fn substituted_tokens(value: &StyleValueData) -> &StyleValueData {
-    match value {
-        StyleValueData::PendingSubstitution {
-            original_shorthand_value,
-            ..
-        } => substituted_tokens(original_shorthand_value.data()),
-        value => value,
-    }
-}
-
 /// Custom property names, sorted and without duplicates.
 pub(crate) type CustomPropertyNames = Arc<[Arc<[u16]>]>;
 
@@ -513,19 +485,6 @@ pub(super) fn sorted_custom_property_names(mut names: Vec<Arc<[u16]>>) -> Custom
     names.sort_unstable();
     names.dedup();
     names.into()
-}
-
-/// Whether a written value substitutes `attr()`, which reads the element's attributes.
-pub(super) fn value_reads_attributes(value: &StyleValueData) -> bool {
-    unresolved_reading_attributes(value).is_some()
-}
-
-/// The tokens a written value substitutes, where they substitute `attr()`.
-pub(super) fn unresolved_reading_attributes(value: &StyleValueData) -> Option<&crate::css::style_value::UnresolvedBox> {
-    match substituted_tokens(value) {
-        StyleValueData::Unresolved(unresolved) if unresolved.presence().attr => Some(unresolved),
-        _ => None,
-    }
 }
 
 /// Whether a written value substitutes `inherit()`, which reads the custom-property environment
@@ -729,7 +688,7 @@ impl RetainedState {
             });
         }
         Some(crate::css::cascaded_properties::StyleQueryInputs {
-            length: *self.document_media.length()?,
+            length: self.document_media.length()?,
             tree_counting,
             color_scheme: self.document_style_computation_inputs.preferred_color_scheme,
             // Opaque black, the initial color.

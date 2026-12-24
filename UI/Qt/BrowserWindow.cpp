@@ -27,6 +27,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/DevToolsBanner.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ExtensionShortcut.h>
 #include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
@@ -82,6 +83,8 @@
 #endif
 
 namespace Ladybird {
+
+static BrowserWindow* s_resize_cursor_owner;
 
 static constexpr int LADYBIRD_MENU_WIDTH = 280;
 static constexpr int WINDOW_RESIZE_BORDER_WIDTH = 6;
@@ -493,6 +496,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     initialize_application_menu();
     initialize_ladybird_menu();
     initialize_window_context_menu();
+    update_extension_shortcuts();
     update_chrome_style();
 
     m_toast = new ExclusiveAccessToast { this };
@@ -578,6 +582,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
 BrowserWindow::~BrowserWindow()
 {
     qApp->removeEventFilter(this);
+    clear_resize_cursor();
 
     // NB: A window that goes away without a close event tells the Hub that it closes too, before its tabs do.
     m_closing_for_hub = true;
@@ -591,13 +596,12 @@ BrowserWindow::~BrowserWindow()
     }
 }
 
-void BrowserWindow::initialize_application_actions()
+#if defined(AK_OS_MACOS)
+static constexpr auto minimize_shortcut = Qt::CTRL | Qt::Key_M;
+#endif
+
+static void for_each_tab_shortcut(Function<void(QKeySequence const&, Optional<int>)> const& visit)
 {
-    auto& application = Application::the();
-
-    // Add all actions to the window itself. This allows shortcuts to activate when the system menu bar is not visible.
-    application.add_global_application_actions(*this);
-
     // On Linux, Alt+number is the conventional shortcut for selecting a tab.
     Vector<Qt::KeyboardModifier, 2> tab_selection_modifiers { Qt::ControlModifier };
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
@@ -605,18 +609,67 @@ void BrowserWindow::initialize_application_actions()
 #endif
 
     for (auto modifier : tab_selection_modifiers) {
-        for (int i = 0; i < 8; ++i) {
-            new QShortcut(QKeySequence(modifier | static_cast<Qt::Key>(Qt::Key_1 + i)), this, [this, i]() {
-                if (m_tabs_container->count() > 1)
-                    m_tabs_container->set_current_index(min(i, m_tabs_container->count() - 1));
-            });
-        }
-
-        new QShortcut(QKeySequence(modifier | Qt::Key_9), this, [this]() {
-            if (m_tabs_container->count() > 1)
-                m_tabs_container->set_current_index(m_tabs_container->count() - 1);
-        });
+        for (int i = 0; i < 8; ++i)
+            visit(QKeySequence(modifier | static_cast<Qt::Key>(Qt::Key_1 + i)), i);
+        visit(QKeySequence(modifier | Qt::Key_9), {});
     }
+}
+
+QList<QKeySequence> BrowserWindow::window_shortcuts()
+{
+    QList<QKeySequence> shortcuts;
+    for_each_tab_shortcut([&](auto const& key, auto) { shortcuts.append(key); });
+#if defined(AK_OS_MACOS)
+    shortcuts.append(minimize_shortcut);
+#endif
+    return shortcuts;
+}
+
+void BrowserWindow::initialize_application_actions()
+{
+    // The window needs its own shortcuts when the system menu bar is hidden.
+    Application::the().add_global_application_actions(*this);
+
+    for_each_tab_shortcut([this](auto const& key, Optional<int> index) {
+        new QShortcut(key, this, [this, index] {
+            int last = m_tabs_container->count() - 1;
+            if (last > 0)
+                m_tabs_container->set_current_index(min(index.value_or(last), last));
+        });
+    });
+}
+
+void BrowserWindow::update_extension_shortcuts()
+{
+    for (auto* shortcut : m_extension_shortcuts)
+        delete shortcut;
+    m_extension_shortcuts.clear();
+    m_extension_digit_shortcuts.clear();
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub)
+        return;
+    auto const& keys = hub->extension_shortcuts(is_private() == WebView::IsPrivate::Yes);
+    if (keys.is_empty())
+        return;
+    auto reserved = Application::the().shortcuts_for_window(*this);
+    for (auto const& key : keys) {
+        auto sequence = key_sequence_for_extension_shortcut(qstring_from_ak_string(key));
+        if (sequence.isEmpty() || reserved.contains(sequence))
+            continue;
+        if (sequence[0].key() >= Qt::Key_0 && sequence[0].key() <= Qt::Key_9) {
+            m_extension_digit_shortcuts.set(key);
+            continue;
+        }
+        auto* shortcut = new QShortcut(sequence, this, [this, key] { activate_extension_command(key); });
+        shortcut->setAutoRepeat(false);
+        m_extension_shortcuts.append(shortcut);
+    }
+}
+
+void BrowserWindow::activate_extension_command(String const& key)
+{
+    if (m_current_tab && m_current_tab->is_loaded())
+        HubConnection::the().async_extension_command_activated(view().view_id(), key);
 }
 
 void BrowserWindow::initialize_application_menu()
@@ -630,7 +683,7 @@ void BrowserWindow::initialize_application_menu()
     menuBar()->insertMenu(Application::the().help_menu()->menuAction(), window_menu);
 
     auto* minimize_action = window_menu->addAction("Minimize");
-    minimize_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
+    minimize_action->setShortcut(minimize_shortcut);
     connect(minimize_action, &QAction::triggered, this, [this] { showMinimized(); });
 
     auto* zoom_action = window_menu->addAction("Zoom");
@@ -1528,14 +1581,8 @@ void BrowserWindow::discard_tab(Tab& tab)
     //     reviews a report would lose the report, which only its page holds, and one with an unfinished edit of its
     //     address would lose the edit.
     auto index = tab_index(&tab);
-    if (index < 0 || &tab == m_current_tab || tab.is_pinned() || tab.is_in_report_review() || tab.location_edit_with_parked_editing()) {
+    if (index < 0 || &tab == m_current_tab || !tab.may_be_discarded()) {
         tab.view().decline_discard();
-        return;
-    }
-    if (!tab.is_loaded() || !tab.session_tab_id().has_value()) {
-        dbgln("Unable to discard tab {}", tab.url());
-        if (tab.is_loaded())
-            tab.view().decline_discard();
         return;
     }
 
@@ -1673,7 +1720,7 @@ int BrowserWindow::constrain_insertion_index(int index, bool pinned) const
 void BrowserWindow::pin_tab(Tab& tab, Optional<int> pinned_index)
 {
     auto index = tab_index(&tab);
-    if (index < 0 || tab.is_pinned())
+    if (index < 0 || tab.is_pinned() || !tab.can_be_pinned())
         return;
 
     auto pinned_count = pinned_tab_count();
@@ -1786,6 +1833,129 @@ void BrowserWindow::request_to_close_tab(int index)
 {
     auto* tab = m_tabs_container->tab(index);
     tab->request_close();
+}
+
+class BrowserWindow::TabCloseOperation final : public QObject {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    TabCloseOperation(TabWidget& widget, Vector<QPointer<Tab>> tabs, Tab& destination_tab)
+        : m_remaining_tabs(AK::move(tabs))
+        , m_destination_tab(&destination_tab)
+    {
+        connect(&widget, &TabWidget::tab_replaced, this, &TabCloseOperation::did_replace_tab);
+        connect(widget.tab_bar(), &TabBar::selection_changed, this, [this] { m_should_restore_selection = false; });
+    }
+
+    static void start(BrowserWindow& window, Vector<QPointer<Tab>> tabs, Tab& fallback)
+    {
+        if (tabs.is_empty())
+            return;
+
+        if (auto* operation = window.m_tab_close_operation.data()) {
+            for (auto& tab : tabs) {
+                if (!tab->has_pending_close_request() && !operation->m_remaining_tabs.contains_slow(tab))
+                    operation->m_remaining_tabs.append(tab);
+            }
+            return;
+        }
+
+        auto* active_tab = window.current_tab();
+        auto& destination_tab = tabs.contains_slow(active_tab) ? fallback : *active_tab;
+        auto operation = make<TabCloseOperation>(window.tab_widget(), AK::move(tabs), destination_tab);
+        window.m_tab_close_operation = operation.ptr();
+        run(window, AK::move(operation));
+    }
+
+private:
+    static void run(BrowserWindow& window, NonnullOwnPtr<TabCloseOperation> operation)
+    {
+        if (window.m_tab_close_operation != operation.ptr())
+            return;
+
+        // A tab close takes over from any pending window close. Clear the saved active tab
+        // so canceling the window close keeps the current tab and selection.
+        window.m_window_close_original_active_tab = nullptr;
+        window.cancel_window_close_preflight();
+        auto& tab_widget = window.tab_widget();
+
+        while (!operation->m_remaining_tabs.is_empty()) {
+            auto tab = operation->m_remaining_tabs.take_last();
+            if (!tab || window.tab_index(tab) < 0 || tab->has_pending_close_request())
+                continue;
+
+            // A tab can be pinned while another page is asking to stay.
+            if (tab->is_pinned())
+                continue;
+
+            if (!tab->is_loaded() || !tab->view().needs_beforeunload_check()) {
+                if (tab == window.current_tab() && operation->m_destination_tab)
+                    tab_widget.set_current_tab(operation->m_destination_tab);
+                tab->request_close();
+                continue;
+            }
+
+            // Only a visible page can ask to stay.
+            tab_widget.set_current_tab(tab);
+            operation->m_should_restore_selection = true;
+
+            tab->request_close([window = QPointer { &window }, operation = AK::move(operation)](Tab& tab, Tab::CloseDecision decision) mutable {
+                auto* selected = window->current_tab();
+                if (selected && selected != &tab && (selected->is_pinned() || !operation->m_remaining_tabs.contains_slow(selected)))
+                    operation->m_destination_tab = selected;
+
+                if (decision == Tab::CloseDecision::Interrupted) {
+                    // Finish handling the crash or moving all the tabs before closing any more of them.
+                    QTimer::singleShot(0, window, [window, operation = AK::move(operation)]() mutable {
+                        run(*window, AK::move(operation));
+                    });
+                    return;
+                }
+
+                if (decision == Tab::CloseDecision::Approved) {
+                    operation->restore_selection(*window);
+                    if (!window->definitely_close_tab(window->tab_index(&tab)) || !window)
+                        return;
+                }
+                run(*window, AK::move(operation));
+            });
+            return;
+        }
+    }
+
+    void did_replace_tab(Tab& old_tab, Tab& new_tab)
+    {
+        if (m_destination_tab == &old_tab)
+            m_destination_tab = &new_tab;
+        if (auto it = m_remaining_tabs.find(&old_tab); it != m_remaining_tabs.end())
+            *it = &new_tab;
+    }
+
+    void restore_selection(BrowserWindow& window)
+    {
+        if (m_should_restore_selection && m_destination_tab && window.tab_index(m_destination_tab) >= 0)
+            window.tab_widget().set_current_tab(m_destination_tab);
+    }
+
+    Vector<QPointer<Tab>> m_remaining_tabs;
+    QPointer<Tab> m_destination_tab;
+    bool m_should_restore_selection { false };
+};
+
+void BrowserWindow::request_to_close_tabs(Tab& tab, TabsToClose which)
+{
+    auto index = tab_index(&tab);
+    if (index < 0)
+        return;
+    auto first = which == TabsToClose::Following ? index + 1 : 0;
+    Vector<QPointer<Tab>> tabs;
+    for (int i = max(first, pinned_tab_count()); i < tab_count(); ++i) {
+        auto* target = tab_at(i);
+        if (target == &tab)
+            continue;
+        tabs.append(target);
+    }
+    TabCloseOperation::start(*this, AK::move(tabs), tab);
 }
 
 int BrowserWindow::tab_index(Tab* tab)
@@ -2319,12 +2489,9 @@ bool BrowserWindow::event(QEvent* event)
         // A quit raises and closes windows in its own order, so the restore order keeps how they were used before it.
         if (!Application::the().is_quit_in_progress())
             report_activation_to_session_store();
-        QTimer::singleShot(0, this, [this] {
-            refresh_resize_cursor_at_current_position(true);
-        });
-        QTimer::singleShot(50, this, [this] {
-            refresh_resize_cursor_at_current_position(true);
-        });
+        auto refresh_cursor = [this] { refresh_resize_cursor(mapFromGlobal(QCursor::pos())); };
+        QTimer::singleShot(0, this, refresh_cursor);
+        QTimer::singleShot(50, this, refresh_cursor);
     } else if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide) {
         clear_resize_cursor();
         m_alt_key_pressed_alone = false;
@@ -2337,10 +2504,27 @@ bool BrowserWindow::event(QEvent* event)
 bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 {
     auto* widget = as_if<QWidget>(object);
+    if (widget && s_resize_cursor_owner) {
+        if ((event->type() == QEvent::Show && widget->windowType() == Qt::Popup)
+            || (event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
+            || ((event->type() == QEvent::Enter || event->type() == QEvent::MouseMove) && widget->window() != s_resize_cursor_owner))
+            s_resize_cursor_owner->clear_resize_cursor();
+    }
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
     if constexpr (show_menu_bar_option_available())
         handle_menu_bar_event(*widget, *event);
+    if (!m_extension_digit_shortcuts.is_empty() && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
+        && widget == QApplication::focusWidget() && !qobject_cast<WebContentView*>(widget)) {
+        auto const& key_event = static_cast<QKeyEvent const&>(*event);
+        auto shortcut = extension_digit_shortcut(key_event);
+        if (m_extension_digit_shortcuts.contains(shortcut)) {
+            event->accept();
+            if (event->type() == QEvent::KeyPress && !key_event.isAutoRepeat())
+                activate_extension_command(shortcut);
+            return true;
+        }
+    }
     if (!has_chrome_in_titlebar())
         return QMainWindow::eventFilter(object, event);
 
@@ -2379,13 +2563,30 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
         return true;
     }
 
+    if (event->type() == QEvent::Leave) {
+        if (widget == this)
+            clear_resize_cursor();
+        else if (s_resize_cursor_owner == this)
+            update_resize_cursor(mapFromGlobal(QCursor::pos()));
+        return QMainWindow::eventFilter(object, event);
+    }
+
+    if (event->type() == QEvent::MouseButtonRelease) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->buttons() == Qt::NoButton && !QApplication::overrideCursor())
+            refresh_resize_cursor(mapFromGlobal(mouse_event->globalPosition().toPoint()));
+        return QMainWindow::eventFilter(object, event);
+    }
+
+    auto is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick;
+    if (!is_press && event->type() != QEvent::Enter && event->type() != QEvent::MouseMove)
+        return QMainWindow::eventFilter(object, event);
+
+    auto position = widget->mapTo(this, static_cast<QSinglePointEvent*>(event)->position().toPoint());
     auto is_button = qobject_cast<QAbstractButton*>(object) != nullptr;
 
     // The window controls run to the window's edge. While the window can be resized, that edge still resizes it.
     if (is_button && uses_client_side_decorations() && !isMaximized() && !isFullScreen()) {
-        auto is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick;
-        auto is_mouse_event = is_press || event->type() == QEvent::MouseMove;
-        auto position = is_mouse_event ? widget->mapTo(this, static_cast<QMouseEvent*>(event)->position().toPoint()) : mapFromGlobal(QCursor::pos());
         if (auto edges = resize_edges_for_position(position); edges & (Qt::LeftEdge | Qt::RightEdge)) {
             // NB: Even if the resize does not start, a press here must not reach the button and close the window.
             if (is_press) {
@@ -2398,25 +2599,13 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
         }
     }
 
-    if (is_button && (event->type() == QEvent::Enter || event->type() == QEvent::MouseMove || event->type() == QEvent::Leave)) {
-        clear_resize_cursor();
-    } else if (event->type() == QEvent::Enter) {
-        update_resize_cursor(mapFromGlobal(QCursor::pos()));
-    } else if (event->type() == QEvent::MouseMove) {
-        auto* mouse_event = static_cast<QMouseEvent*>(event);
-        update_resize_cursor(widget->mapTo(this, mouse_event->position().toPoint()));
-    } else if (event->type() == QEvent::Leave) {
-        auto position = mapFromGlobal(QCursor::pos());
-        if (rect().contains(position))
-            update_resize_cursor(position);
-        else
+    if (!is_press) {
+        if (is_button)
             clear_resize_cursor();
-    } else if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick) {
+        else
+            update_resize_cursor(position);
         return QMainWindow::eventFilter(object, event);
     }
-
-    if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick)
-        return QMainWindow::eventFilter(object, event);
 
     if (is_button)
         return QMainWindow::eventFilter(object, event);
@@ -2425,7 +2614,6 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
     if (mouse_event->button() != Qt::LeftButton)
         return QMainWindow::eventFilter(object, event);
 
-    auto position = widget->mapTo(this, mouse_event->position().toPoint());
     auto edges = uses_client_side_decorations() ? resize_edges_for_position(position) : Qt::Edges {};
     if (event->type() == QEvent::MouseButtonPress && !isMaximized() && !isFullScreen()) {
         if (edges != Qt::Edges {}) {
@@ -2504,7 +2692,8 @@ Optional<Qt::CursorShape> BrowserWindow::resize_cursor_for_edges(Qt::Edges edges
 
 void BrowserWindow::update_resize_cursor(QPoint const& position)
 {
-    if (!uses_client_side_decorations() || isMaximized() || isFullScreen() || !rect().contains(position)) {
+    if (!uses_client_side_decorations() || isMaximized() || isFullScreen() || !rect().contains(position)
+        || QApplication::activePopupWidget() || QApplication::mouseButtons() != Qt::NoButton) {
         clear_resize_cursor();
         return;
     }
@@ -2515,28 +2704,24 @@ void BrowserWindow::update_resize_cursor(QPoint const& position)
         return;
     }
 
-    if (m_resize_cursor_active)
+    if (s_resize_cursor_owner == this) {
         QApplication::changeOverrideCursor(*cursor_shape);
-    else {
+    } else if (!QApplication::overrideCursor()) {
+        s_resize_cursor_owner = this;
         QApplication::setOverrideCursor(*cursor_shape);
-        m_resize_cursor_active = true;
     }
 }
 
-void BrowserWindow::refresh_resize_cursor_at_current_position(bool force_reapply)
+void BrowserWindow::refresh_resize_cursor(QPoint const& position)
 {
-    auto position = mapFromGlobal(QCursor::pos());
+    if (!isActiveWindow() || !isVisible() || !underMouse() || (s_resize_cursor_owner && s_resize_cursor_owner != this))
+        return;
+
+    clear_resize_cursor();
     auto* child = childAt(position);
     for (auto* object = child; object; object = qobject_cast<QWidget*>(object->parent())) {
-        if (qobject_cast<QAbstractButton*>(object)) {
-            clear_resize_cursor();
+        if (qobject_cast<QAbstractButton*>(object) && !(resize_edges_for_position(position) & (Qt::LeftEdge | Qt::RightEdge)))
             return;
-        }
-    }
-
-    if (force_reapply && m_resize_cursor_active) {
-        QApplication::restoreOverrideCursor();
-        m_resize_cursor_active = false;
     }
 
     update_resize_cursor(position);
@@ -2544,11 +2729,11 @@ void BrowserWindow::refresh_resize_cursor_at_current_position(bool force_reapply
 
 void BrowserWindow::clear_resize_cursor()
 {
-    if (!m_resize_cursor_active)
+    if (s_resize_cursor_owner != this)
         return;
 
+    s_resize_cursor_owner = nullptr;
     QApplication::restoreOverrideCursor();
-    m_resize_cursor_active = false;
 }
 
 ExtensionSidePanel& BrowserWindow::open_extension_side_panel(Optional<u64> hub_view_id, String extension_id)
@@ -2622,8 +2807,11 @@ void BrowserWindow::changeEvent(QEvent* event)
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange) {
         update_chrome_style();
         update_menu_bar_window_control_icons();
+        m_tabs_container->update_window_button_icons();
         update_tab_button_icons();
     } else if (event->type() == QEvent::WindowStateChange) {
+        if (isMaximized() || isFullScreen())
+            clear_resize_cursor();
         if (isFullScreen()) {
             m_alt_key_pressed_alone = false;
             hide_temporary_menu_bar();
@@ -2976,6 +3164,7 @@ void BrowserWindow::report_session_window_geometry()
 
 void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> on_complete)
 {
+    m_tab_close_operation.clear();
     m_window_close_active_tab_index = static_cast<i64>(max(m_tabs_container->current_index(), 0));
     m_window_close_original_active_tab = m_current_tab;
     m_window_close_current_preflight_tab = nullptr;
@@ -2985,6 +3174,7 @@ void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> o
     if (m_current_tab)
         tabs.append(m_current_tab);
     for_each_tab([&](auto& tab) {
+        tab.clear_close_decision_callback();
         if (&tab != m_current_tab)
             tabs.append(&tab);
     });

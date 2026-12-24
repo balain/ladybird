@@ -11,9 +11,15 @@ use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
 
+use libgc_api::Trace;
+
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
+use crate::dom::trace::WrappableMember;
+use crate::html::data_list_suggestions::ShownSuggestions;
+use crate::html::image_button::ImageButtonState;
+use crate::html::input_shadow_tree::InputShadowParts;
 use crate::stage::MainThread;
 
 /// The state of an input element that only inputs of some types keep.
@@ -24,12 +30,31 @@ pub(crate) struct InputExtras {
     /// The positions of the ticks that a range input shows for the suggestions of its suggestions source element, as
     /// percentages of its range.
     pub(crate) slider_tick_positions: RefCell<Vec<f64>>,
+    pub(crate) image_button: ImageButtonState,
+    pub(crate) shadow_parts: InputShadowParts,
+    pub(crate) shown_suggestions: ShownSuggestions,
+    /// The FileList of the selected files, or null while nothing has needed one.
+    /// https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
+    pub(crate) selected_files: WrappableMember,
 }
 
 /// The state of an input element that only inputs of some types keep, which an input that never needed any keeps none
 /// of.
 #[derive(Default)]
 pub(crate) struct InputExtrasField(OnceCell<Box<InputExtras>>);
+
+// SAFETY: Visits the state of an image button, the parts of the shadow tree and the selected files in place, in memory
+//         that the input owns until it is destroyed. The other fields hold no cells.
+unsafe impl Trace for InputExtrasField {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        if let Some(extras) = self.0.get() {
+            extras.image_button.trace(visitor);
+            extras.shadow_parts.trace(visitor);
+            extras.selected_files.trace(visitor);
+        }
+    }
+}
 
 /// The extras of `input`, an input element, if it ever needed any.
 pub(crate) fn input_extras<'a>(input: NodeRef) -> Option<&'a InputExtras> {

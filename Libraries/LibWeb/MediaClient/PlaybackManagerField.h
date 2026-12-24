@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
-#include <AK/StdLibExtras.h>
 #include <AK/Types.h>
 #include <LibWeb/MediaClient/RustFFI.h>
 
@@ -20,17 +19,8 @@ class PlaybackManagerField {
     AK_MAKE_NONMOVABLE(PlaybackManagerField);
 
 public:
-    PlaybackManagerField() = default;
-    ~PlaybackManagerField() { clear(); }
-
     RustFFI::RemotePlaybackManager const* playback_manager() const { return m_playback_manager; }
     u64 generation() const { return m_generation; }
-
-    void clear()
-    {
-        if (auto const* playback_manager = exchange(m_playback_manager, nullptr))
-            RustFFI::media_client_playback_manager_destroy(playback_manager);
-    }
 
 private:
     RustFFI::RemotePlaybackManager const* m_playback_manager { nullptr };

@@ -11,6 +11,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibIPC/Connection.h>
+#include <LibThreading/Thread.h>
 #include <LibWebView/ProcessManager.h>
 
 namespace WebView {
@@ -35,6 +36,8 @@ Optional<ProcessType> process_type_from_name(StringView name)
         return ProcessType::AudioServer;
     if (name == "ladybird-camera"sv)
         return ProcessType::CameraServer;
+    if (name == "ladybird-screen"sv)
+        return ProcessType::ScreenCaptureServer;
     if (name == "ladybird-video"sv)
         return ProcessType::VideoDecoderServer;
     if (name == "ladybird-webrtc"sv)
@@ -68,6 +71,8 @@ StringView process_name_from_type(ProcessType type)
         return "ladybird-audio"sv;
     case ProcessType::CameraServer:
         return "ladybird-camera"sv;
+    case ProcessType::ScreenCaptureServer:
+        return "ladybird-screen"sv;
     case ProcessType::VideoDecoderServer:
         return "ladybird-video"sv;
     case ProcessType::WebRTCClient:
@@ -104,7 +109,11 @@ ProcessManager::ProcessManager()
 #endif
 }
 
-ProcessManager::~ProcessManager() = default;
+ProcessManager::~ProcessManager()
+{
+    m_memory_limit_measurement->manager = nullptr;
+    m_displayed_memory_measurement->manager = nullptr;
+}
 
 Optional<Process&> ProcessManager::find_process(pid_t pid)
 {
@@ -215,6 +224,7 @@ Optional<Process> ProcessManager::remove_process(u64 child_id)
         return {};
     auto pid = process->pid();
     m_child_ids_by_pid.remove(pid);
+    m_displayed_memory_in_use.remove(pid);
     m_statistics.processes.remove_first_matching([&](auto const& info) {
         return (info->pid == pid);
     });
@@ -243,6 +253,12 @@ void ProcessManager::remove_all_processes()
     // table rather than one being destroyed.
     m_child_ids_by_pid.clear();
     auto processes = move(m_processes);
+#if defined(LADYBIRD_PGO_GENERATE)
+    for (auto& entry : processes) {
+        if (auto process = entry.value.take_core_process({}); process.has_value())
+            m_removed_processes.append(process.release_value());
+    }
+#endif
     processes.clear();
 }
 
@@ -281,6 +297,9 @@ void ProcessManager::update_all_process_statistics()
 {
     verify_event_loop();
     (void)update_process_statistics(m_statistics);
+    // NB: A process that is not measured yet shows its attributed memory until then.
+    for (auto& process : m_statistics.processes)
+        process->memory_usage_bytes = memory_to_display(process->pid, process->memory_usage_bytes).value_or(process->memory_usage_bytes);
 }
 
 u64 ProcessManager::default_web_content_memory_limit()
@@ -322,23 +341,8 @@ void ProcessManager::check_web_content_memory_use()
 {
     verify_event_loop();
 
-    // A helper this near the limit is asked to release memory, so that a page that only holds much garbage or many
-    // caches does not have to be ended. The limit itself is not relaxed for it: a runaway helper does not shrink,
-    // and waiting for it would only let it grow further.
-    auto warning_threshold = m_web_content_memory_limit / 4 * 3;
-    // NB: Releasing memory is costly for a helper, and one that stays near the limit most likely has nothing left to
-    //     release. It is asked again, but each time after twice the wait, until it has been well below the limit for
-    //     a while.
-    static constexpr auto first_warning_interval = AK::Duration::from_seconds(10);
-    static constexpr auto longest_warning_interval = AK::Duration::from_seconds(640);
-
-    struct HelperAndMemoryUse {
-        u64 child_id { 0 };
-        u64 memory_usage_in_bytes { 0 };
-    };
-    Vector<HelperAndMemoryUse> helpers_near_limit;
-    Vector<HelperAndMemoryUse> helpers_over_limit;
-    auto now = MonotonicTime::now_coarse();
+    Vector<HelperAndMemoryUse> helpers;
+    Vector<HelperAndMemoryUse> helpers_to_measure;
     for (auto const& info : m_statistics.processes) {
         // NB: Child ID zero is the browser itself.
         auto child_id = m_child_ids_by_pid.get(info->pid);
@@ -351,23 +355,144 @@ void ProcessManager::check_web_content_memory_use()
         auto usage = Core::Platform::process_resource_usage(*info);
         if (!usage.has_value())
             continue;
-        if (usage->attributed_memory_bytes > m_web_content_memory_limit) {
-            helpers_over_limit.append({ *child_id, usage->attributed_memory_bytes });
+        // NB: Where this counts memory that the helper has freed, it can only be too high. Leaving that memory out is
+        //     slow, so only a helper that this puts near the limit is measured.
+        auto needs_measurement = Core::Platform::attributed_memory_counts_freed_memory && usage->attributed_memory_bytes > memory_limit_warning_threshold();
+        auto& list = needs_measurement ? helpers_to_measure : helpers;
+        list.append({ *child_id, info->pid, usage->attributed_memory_bytes });
+    }
+    act_on_web_content_memory_use(helpers);
+
+    if (helpers_to_measure.is_empty())
+        return;
+    Vector<pid_t> pids;
+    for (auto const& helper : helpers_to_measure)
+        pids.append(helper.pid);
+    // NB: Without a measurement, the helpers wait for the next check.
+    measure_memory_in_use(m_memory_limit_measurement, move(pids), [helpers = move(helpers_to_measure)](ProcessManager& manager, Vector<Optional<u64>> const& in_use) mutable {
+        for (size_t i = 0; i < helpers.size(); ++i) {
+            // NB: A helper that cannot be measured keeps the number that can be too high, so that the limit still
+            //     holds for it.
+            if (in_use[i].has_value())
+                helpers[i].memory_usage_in_bytes = *in_use[i];
+            else if (static bool was_reported = false; !exchange(was_reported, true))
+                dbgln("Cannot tell the memory that process {} uses from what it has freed", helpers[i].pid);
+        }
+        manager.act_on_web_content_memory_use(helpers);
+    });
+}
+
+bool ProcessManager::measure_memory_in_use(MemoryUseMeasurement& measurement, Vector<pid_t> pids, MemoryUseCallback on_done)
+{
+    if (measurement.is_pending)
+        return false;
+    // NB: A thread of its own, so that a runaway helper is never ended late because other work keeps a pool busy.
+    auto thread = Threading::Thread::construct("Memory use"sv, [pids = move(pids), measurement = NonnullRefPtr { measurement }, on_done = move(on_done), event_loop = Core::EventLoop::current_weak()] mutable -> intptr_t {
+        Vector<Optional<u64>> in_use;
+        for (auto pid : pids)
+            in_use.append(Core::Platform::attributed_memory_in_use_bytes(pid));
+        event_loop->deferred_invoke([in_use = move(in_use), measurement = move(measurement), on_done = move(on_done)] mutable {
+            measurement->is_pending = false;
+            if (measurement->manager)
+                on_done(*measurement->manager, in_use);
+        });
+        return 0;
+    });
+    if (thread->try_start().is_error())
+        return false;
+    thread->detach();
+    measurement.is_pending = true;
+    return true;
+}
+
+Optional<u64> ProcessManager::memory_to_display(pid_t pid, u64 attributed_memory_bytes)
+{
+    if (!Core::Platform::attributed_memory_counts_freed_memory)
+        return attributed_memory_bytes;
+
+    // NB: A measurement walks every page of every process, so the displays share one that is a little old.
+    static constexpr auto measurement_interval = AK::Duration::from_seconds(2);
+    // After this long without a display, what the processes used then says nothing about now.
+    static constexpr auto measurement_lifetime = AK::Duration::from_seconds(6);
+    auto now = MonotonicTime::now();
+    // NB: A measurement that takes long is not a reason to show nothing meanwhile.
+    if (m_displayed_memory_measured_at.has_value() && now - *m_displayed_memory_measured_at > measurement_lifetime && !m_displayed_memory_measurement->is_pending)
+        m_displayed_memory_in_use.clear();
+
+    auto in_use = m_displayed_memory_in_use.get(pid);
+    auto is_measurement_due = !m_displayed_memory_measured_at.has_value() || now - *m_displayed_memory_measured_at > measurement_interval;
+    if (is_measurement_due && !m_displayed_memory_measurement->is_pending) {
+        Vector<pid_t> pids;
+        Vector<Optional<u64>> child_ids;
+        for (auto const& info : m_statistics.processes) {
+            pids.append(info->pid);
+            child_ids.append(m_child_ids_by_pid.get(info->pid));
+        }
+        // NB: Without a thread, the attributed memory is all there is to show.
+        auto did_start = measure_memory_in_use(m_displayed_memory_measurement, pids, [pids, child_ids = move(child_ids)](ProcessManager& manager, Vector<Optional<u64>> const& in_use) {
+            manager.m_displayed_memory_in_use.clear();
+            for (size_t i = 0; i < pids.size(); ++i) {
+                // NB: A process that went away meanwhile must not leave a number for the next one with its PID.
+                if (child_ids[i].has_value() && manager.m_child_ids_by_pid.get(pids[i]) == child_ids[i])
+                    manager.m_displayed_memory_in_use.set(pids[i], in_use[i]);
+            }
+            manager.m_displayed_memory_measured_at = MonotonicTime::now();
+        });
+        if (!did_start)
+            return in_use.has_value() ? in_use->value_or(attributed_memory_bytes) : attributed_memory_bytes;
+    }
+    // NB: A new process waits for the next measurement.
+    if (!in_use.has_value())
+        return {};
+    // NB: A process that cannot be measured shows its attributed memory, which is all there is to know about it.
+    return in_use->value_or(attributed_memory_bytes);
+}
+
+u64 ProcessManager::memory_limit_warning_threshold() const
+{
+    // A helper this near the limit is asked to release memory, so that a page that only holds much garbage or many
+    // caches does not have to be ended. The limit itself is not relaxed for it: a runaway helper does not shrink,
+    // and waiting for it would only let it grow further.
+    return m_web_content_memory_limit / 4 * 3;
+}
+
+void ProcessManager::act_on_web_content_memory_use(Vector<HelperAndMemoryUse> const& helpers)
+{
+    verify_event_loop();
+    // NB: A measurement can finish after the limit was turned off.
+    if (m_web_content_memory_limit == 0)
+        return;
+
+    // NB: Releasing memory is costly for a helper, and one that stays near the limit most likely has nothing left to
+    //     release. It is asked again, but each time after twice the wait, until it has been well below the limit for
+    //     a while.
+    static constexpr auto first_warning_interval = AK::Duration::from_seconds(10);
+    static constexpr auto longest_warning_interval = AK::Duration::from_seconds(640);
+
+    Vector<HelperAndMemoryUse> helpers_near_limit;
+    Vector<HelperAndMemoryUse> helpers_over_limit;
+    auto now = MonotonicTime::now_coarse();
+    for (auto const& helper : helpers) {
+        // NB: A measurement can finish after the helper went away.
+        if (!find_child(helper.child_id).has_value() || m_children_ended_for_memory_use.contains(helper.child_id))
+            continue;
+        if (helper.memory_usage_in_bytes > m_web_content_memory_limit) {
+            helpers_over_limit.append(helper);
             continue;
         }
-        auto warning = m_memory_limit_warnings.get(*child_id);
-        if (usage->attributed_memory_bytes <= warning_threshold) {
+        auto warning = m_memory_limit_warnings.get(helper.child_id);
+        if (helper.memory_usage_in_bytes <= memory_limit_warning_threshold()) {
             // NB: A helper that only dipped below the threshold keeps its wait, so that one that goes back and forth
             //     across the threshold is not asked each time it crosses.
             if (warning.has_value() && now >= warning->next_time + warning->interval)
-                m_memory_limit_warnings.remove(*child_id);
+                m_memory_limit_warnings.remove(helper.child_id);
             continue;
         }
         if (warning.has_value() && now < warning->next_time)
             continue;
         auto interval = warning.has_value() ? min(warning->interval + warning->interval, longest_warning_interval) : first_warning_interval;
-        m_memory_limit_warnings.set(*child_id, { now + interval, interval });
-        helpers_near_limit.append({ *child_id, usage->attributed_memory_bytes });
+        m_memory_limit_warnings.set(helper.child_id, { now + interval, interval });
+        helpers_near_limit.append(helper);
     }
 
     for (auto const& helper : helpers_near_limit) {
@@ -402,12 +527,19 @@ void ProcessManager::verify_event_loop() const
         VERIFY(&Core::EventLoop::current() == m_creation_event_loop);
 }
 
-Optional<Core::Platform::ProcessResourceUsage> ProcessManager::resource_usage(pid_t pid) const
+Optional<Core::Platform::ProcessResourceUsage> ProcessManager::resource_usage(pid_t pid)
 {
     verify_event_loop();
     for (auto const& process : m_statistics.processes) {
-        if (process->pid == pid)
-            return Core::Platform::process_resource_usage(*process);
+        if (process->pid != pid)
+            continue;
+        auto usage = Core::Platform::process_resource_usage(*process);
+        if (!usage.has_value())
+            return {};
+        // NB: A process that is not measured yet has no memory to show. With its attributed memory, a peak would keep
+        //     what the process had freed before its first measurement.
+        usage->attributed_memory_bytes = memory_to_display(pid, usage->attributed_memory_bytes).value_or(0);
+        return usage;
     }
     return {};
 }

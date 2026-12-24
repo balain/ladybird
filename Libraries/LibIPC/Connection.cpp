@@ -10,7 +10,10 @@
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Vector.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/Connection.h>
+#include <LibIPC/Encoder.h>
 #include <LibIPC/Message.h>
 #include <LibIPC/Stub.h>
 
@@ -93,7 +96,13 @@ ConnectionBase::ConnectionBase(IPC::Stub& local_stub, NonnullOwnPtr<Transport> t
     });
 }
 
-ConnectionBase::~ConnectionBase() = default;
+ConnectionBase::~ConnectionBase()
+{
+    fail_unanswered_requests();
+    cancel_unanswered_requests_of_peer();
+    if (m_reply_poster)
+        m_reply_poster->detach_from_transport();
+}
 
 bool ConnectionBase::is_open() const
 {
@@ -118,21 +127,126 @@ ErrorOr<void> ConnectionBase::post_message(MessageBuffer& buffer)
     return {};
 }
 
-ErrorOr<void> ConnectionBase::post_sync_request(Message const& request)
+void ConnectionBase::send_request(MessageBuffer& request, i32 response_message_id, ReplyCallback<NonnullOwnPtr<Message>> on_reply)
 {
-    auto buffer = TRY(request.encode());
-    return post_sync_request(buffer);
+    VERIFY(m_owner_thread_id.is_current_thread());
+    auto request_id = ++m_last_request_id;
+    request.set_request_id(request_id);
+    auto endpoint_magic = MessageHeader::read(request.data())->endpoint_magic;
+    if (auto result = post_message(request); result.is_error()) {
+        Core::deferred_invoke([on_reply = move(on_reply)] { on_reply.deliver(ReplyError::PeerDisconnected); });
+        return;
+    }
+
+    auto cancellable_request = on_reply.terms().cancellable_request;
+    RefPtr<Core::Timer> time_limit;
+    if (on_reply.terms().time_limit.has_value()) {
+        time_limit = Core::Timer::create_single_shot(*on_reply.terms().time_limit, [this, request_id] { time_out_request(request_id); });
+        time_limit->start();
+    }
+    m_unanswered_requests.set(request_id, { endpoint_magic, response_message_id, on_reply.release_callback(), move(time_limit) });
+    if (cancellable_request) {
+        cancellable_request->did_send([weak_this = make_weak_ptr<ConnectionBase>(), request_id] {
+            if (weak_this)
+                (void)weak_this->cancel_request(request_id);
+        });
+    }
 }
 
-ErrorOr<void> ConnectionBase::post_sync_request(MessageBuffer& request)
+Function<void(ReplyOr<NonnullOwnPtr<Message>>)> ConnectionBase::cancel_request(u64 request_id)
 {
+    VERIFY(m_owner_thread_id.is_current_thread());
+    auto request = m_unanswered_requests.find(request_id);
+    if (request == m_unanswered_requests.end())
+        return {};
+
+    MessageBuffer cancellation;
+    Encoder encoder { cancellation };
+    MUST(encoder.encode(MessageHeader { request->value.endpoint_magic, CANCELLED_REQUEST_MESSAGE_ID, request_id }));
+    (void)post_message(cancellation);
+    // NB: The request stays here, as the peer still answers it or lets go of it.
+    if (auto time_limit = request->value.time_limit)
+        time_limit->stop();
+    return move(request->value.on_reply);
+}
+
+void ConnectionBase::time_out_request(u64 request_id)
+{
+    // NB: The callback can end the connection, and with it the timer that calls this.
+    Core::deferred_invoke([on_reply = cancel_request(request_id)] { on_reply(ReplyError::TimedOut); });
+}
+
+void ConnectionBase::handle_response(NonnullOwnPtr<Message> response)
+{
+    auto request = m_unanswered_requests.find(response->request_id());
+    auto is_abandoned = response->message_id() == ABANDONED_REQUEST_MESSAGE_ID;
+    if (request == m_unanswered_requests.end() || (!is_abandoned && response->message_id() != request->value.response_message_id)) {
+        dbgln("IPC::ConnectionBase ({:p}) got a {} that answers no request, disconnecting.", this, response->message_name());
+        shutdown();
+        return;
+    }
+    auto on_reply = move(request->value.on_reply);
+    m_unanswered_requests.remove(request);
+    if (!on_reply)
+        return;
+    if (is_abandoned)
+        on_reply(ReplyError::Abandoned);
+    else
+        on_reply(move(response));
+}
+
+void ConnectionBase::fail_unanswered_requests()
+{
+    auto requests = move(m_unanswered_requests);
+    requests.remove_all_matching([](auto const&, auto const& request) { return !request.on_reply; });
+    if (requests.is_empty() || !Core::EventLoop::is_running())
+        return;
+    Core::deferred_invoke([requests = move(requests)] {
+        for (auto const& [_, request] : requests)
+            request.on_reply(ReplyError::PeerDisconnected);
+    });
+}
+
+void ConnectionBase::handle_cancellation(u64 request_id)
+{
+    if (!m_reply_poster)
+        return;
+    if (auto on_cancelled = m_reply_poster->take_cancellation_callback(request_id))
+        on_cancelled();
+}
+
+void ConnectionBase::cancel_unanswered_requests_of_peer()
+{
+    if (m_reply_poster && Core::EventLoop::is_running())
+        Core::deferred_invoke([poster = NonnullRefPtr { *m_reply_poster }] { poster->run_cancellation_callbacks(); });
+}
+
+ThreadSafeMessagePoster& ConnectionBase::reply_poster()
+{
+    if (!m_reply_poster)
+        m_reply_poster = ThreadSafeMessagePoster::create(*m_transport);
+    return *m_reply_poster;
+}
+
+ErrorOr<u64> ConnectionBase::post_sync_request(Message const& request, i32 response_message_id)
+{
+    auto buffer = TRY(request.encode());
+    return post_sync_request(buffer, response_message_id);
+}
+
+ErrorOr<u64> ConnectionBase::post_sync_request(MessageBuffer& request, i32 response_message_id)
+{
+    auto request_id = ++m_last_request_id;
+    request.set_request_id(request_id);
     auto result = post_message(request);
     // NB: No response can come if the peer has closed the connection, which is the peer going away just as when a wait
     // for the response finds it gone. So, the connection learns of that, rather than hand the failure to a caller that
     // may have no way to carry on.
     if (result.is_error() && !is_open())
         did_find_transport_closed_during_sync_request();
-    return result;
+    TRY(move(result));
+    m_unanswered_requests.set(request_id, { .response_message_id = response_message_id });
+    return request_id;
 }
 
 void ConnectionBase::did_find_transport_closed_during_sync_request()
@@ -149,9 +263,10 @@ void ConnectionBase::did_find_transport_closed_during_sync_request()
 
 bool ConnectionBase::send_raw_sync_request(MessageBuffer& request, u32 response_endpoint_magic, i32 response_message_id, Function<void(FfiRawMessage)> const& hand_over_response)
 {
-    if (post_sync_request(request).is_error())
+    auto request_id = post_sync_request(request, response_message_id);
+    if (request_id.is_error())
         return false;
-    auto response = wait_for_specific_endpoint_message_impl(response_endpoint_magic, response_message_id, MayCancel::Yes);
+    auto response = wait_for_response_impl(response_endpoint_magic, request_id.value(), MayCancel::Yes);
     if (!response)
         return false;
     auto outcome = static_cast<RawMessage&>(*response).hand_to_rust(hand_over_response);
@@ -213,6 +328,8 @@ void ConnectionBase::shutdown()
         for (auto& message : batch)
             message.clear();
     }
+    fail_unanswered_requests();
+    cancel_unanswered_requests_of_peer();
 
     die();
 }
@@ -291,7 +408,7 @@ void ConnectionBase::handle_messages()
         auto& message = messages[index];
         if (!message)
             continue;
-        if (message->endpoint_magic() != m_local_endpoint_magic) {
+        if (message->endpoint_magic() != m_local_endpoint_magic && message->request_id() == 0) {
             message.clear();
             continue;
         }
@@ -304,7 +421,15 @@ void ConnectionBase::handle_messages()
             return;
         }
 
-        if (m_is_message_ready && !m_is_message_ready(*message)) {
+        if (message->message_id() == CANCELLED_REQUEST_MESSAGE_ID) {
+            auto request_id = message->request_id();
+            message.clear();
+            handle_cancellation(request_id);
+            continue;
+        }
+
+        auto is_response = message->endpoint_magic() != m_local_endpoint_magic;
+        if (!is_response && m_is_message_ready && !m_is_message_ready(*message)) {
             m_dispatch_paused = true;
             messages.remove(0, index);
             messages.remove_all_matching([](auto const& queued) { return !queued; });
@@ -315,6 +440,14 @@ void ConnectionBase::handle_messages()
 
         if (!connection_is_open)
             dbgln("Handling message while connection closed: {}", message->message_name());
+        if (is_response) {
+            handle_response(message.release_nonnull());
+            continue;
+        }
+
+        auto request_id = message->request_id();
+        if (request_id != 0)
+            message->set_reply_poster(reply_poster());
         auto handler_result = m_local_stub.handle(message.release_nonnull());
         if (handler_result.is_error()) {
             dbgln("IPC::ConnectionBase::handle_messages: {}", handler_result.error());
@@ -325,6 +458,7 @@ void ConnectionBase::handle_messages()
             continue;
 
         if (auto response = handler_result.release_value()) {
+            response->set_request_id(request_id);
             if (auto post_result = post_message(*response); post_result.is_error())
                 dbgln("IPC::ConnectionBase::handle_messages: {}", post_result.error());
         }
@@ -385,11 +519,33 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
     return PeerEOF::No;
 }
 
+OwnPtr<IPC::Message> ConnectionBase::wait_for_response_impl(u32 endpoint_magic, u64 request_id, MayCancel may_cancel, Optional<MonotonicTime> deadline)
+{
+    auto response = wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.request_id() == request_id; }, may_cancel, deadline);
+    if (!response)
+        return {};
+    auto request = m_unanswered_requests.take(request_id);
+    if (response->message_id() == ABANDONED_REQUEST_MESSAGE_ID)
+        return {};
+    // NB: The peer can be gone by now, and the request with it.
+    if (request.has_value() && response->message_id() != request->response_message_id) {
+        dbgln("IPC::ConnectionBase ({:p}) got a {} for another request, disconnecting.", this, response->message_name());
+        shutdown();
+        return {};
+    }
+    return response;
+}
+
 OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel, Optional<MonotonicTime> deadline)
 {
-    VERIFY(m_owner_thread_id.is_current_thread());
     if (m_dispatch_paused && endpoint_magic == m_local_endpoint_magic)
         return {};
+    return wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.message_id() == message_id; }, may_cancel, deadline);
+}
+
+OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Message const&)> const& matches, MayCancel may_cancel, Optional<MonotonicTime> deadline)
+{
+    VERIFY(m_owner_thread_id.is_current_thread());
     TemporaryChange waiting_for_sync_response { m_is_waiting_for_sync_response, true };
     bool peer_disconnected_during_wait = false;
 
@@ -407,24 +563,19 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32
         // A handler can wait while older messages still await dispatch in its batch, which they're taken out of here.
         for (auto batch : m_dispatching_message_batches) {
             for (auto& message : batch) {
-                if (message && message->endpoint_magic() == endpoint_magic && message->message_id() == message_id)
+                if (message && matches(*message))
                     return message.release_nonnull();
             }
         }
         for (size_t i = 0; i < m_unprocessed_messages.size(); ++i) {
-            auto& message = m_unprocessed_messages[i];
-            if (message->endpoint_magic() != endpoint_magic)
-                continue;
-            if (message->message_id() == message_id)
+            if (matches(*m_unprocessed_messages[i]))
                 return m_unprocessed_messages.take(i);
         }
         return {};
     };
 
     for (;;) {
-        // NB: Responses have no ID, so one that a cancelled wait left behind would pass for the response to the next
-        //     request of that type. A canceller stays cancelled, so nothing takes that response after this point. It
-        //     is not dispatched either, as it is not for this endpoint.
+        // NB: A response that a cancelled wait leaves behind is not dispatched, as it is not for this endpoint.
         if (canceller && canceller->is_cancelled())
             return {};
 
@@ -463,7 +614,7 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32
             return message;
     }
 
-    dbgln("Failed to receive message_id: {}", message_id);
+    dbgln("Failed to receive a message that this thread waited for");
 
     if (!m_unprocessed_messages.is_empty()) {
         dbgln("Transport shutdown with unprocessed messages left: {}", m_unprocessed_messages.size());

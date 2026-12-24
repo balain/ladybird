@@ -42,11 +42,9 @@ use base::Mode;
 use base::OutOfStack;
 use base::Parser;
 use base::RegexCheckError;
-use base::SOURCE_PADDING;
 use columns::Ast;
 use columns::AstColumns;
 use columns::FunctionIndexBuilder;
-use columns::function_flag;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU64;
@@ -59,6 +57,7 @@ use kept::FunctionIndex;
 use kept::KeptNames;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use unit::Unit;
 
@@ -202,7 +201,7 @@ impl ScriptData {
             + self.positions.source.memory_size()
             + self.index.memory_size()
             + self.names.memory_size()
-            + self.positions.lines.memory_size()
+            + self.positions.lines_memory_size()
             + self.global_names_used_in_with.capacity() * size_of::<u32>()
             + self.captured_names_of_program.capacity() * size_of::<CapturedName>()
             + self.retained_code_size.load(Ordering::Relaxed)
@@ -272,10 +271,7 @@ impl ScriptData {
         }
     }
 
-    /// Bytes after a function are real source, so that it can be read in place. What the lexer sees of a function that
-    /// comes too close to the end of the source for that gets copied, with the padding that the end of the source has
-    /// to have.
-    fn reparse_code_units<'z, U: Unit + Default>(
+    fn reparse_code_units<'z, U: Unit>(
         &self,
         zone: &'z Zone,
         context: &mut ReparseContext,
@@ -291,7 +287,6 @@ impl ScriptData {
         let length = (self.index.end[row_index] - self.index.start[row_index]) as usize;
         let whole_function_nodes = length / 3 + 16;
         let estimated_nodes = whole_function_nodes.min(1 << 16);
-        let needs_padding = self.index.flags[row_index] & function_flag::REACHES_SOURCE_END != 0;
         let name_count = context.names.len();
         let mut parser = Parser::for_reparsing(
             zone,
@@ -300,7 +295,7 @@ impl ScriptData {
             &mut context.name_states,
             context.stamp,
             self.index.view(),
-            u32_from_usize(source.len()),
+            source,
             estimated_nodes,
             validate_regex,
         );
@@ -308,19 +303,6 @@ impl ScriptData {
         parser.tracks_scopes = false;
         parser.marks = true;
         parser.inline_argument_limit = inline_argument_limit;
-        // SAFETY: The source outlives the parse, and the first parse found out that the lexer stays clear of its end
-        //         unless the tail is what it reads.
-        unsafe {
-            if needs_padding {
-                let first_read = self.index.params_start[row_index] as usize;
-                let mut tail = ZoneVec::with_capacity_in(source.len() - first_read + SOURCE_PADDING, zone);
-                tail.extend_from_slice(&source[first_read..]);
-                tail.resize(tail.capacity(), U::default());
-                parser.set_reparse_source(tail.as_ptr(), u32_from_usize(first_read), u32_from_usize(source.len()));
-            } else {
-                parser.set_reparse_source(source.as_ptr(), 0, u32_from_usize(source.len()));
-            }
-        }
         parser.stack_limit = stack_limit;
         let node = parser.reparse_function(row.0);
         let error = parser.err.take();
@@ -383,12 +365,35 @@ pub struct ParseError {
 /// rest of [`ScriptData`] is of no use to anything.
 pub struct SourcePositions {
     pub(crate) source: Arc<SourceText>,
-    pub(crate) lines: LineTable,
+    initial_line_number: u32,
+    /// Worked out when something first asks for a position, which most sources never see.
+    lines: OnceLock<LineTable>,
+}
+
+impl SourcePositions {
+    /// The line and column of `offset`.
+    pub(crate) fn position(&self, offset: u32) -> Position {
+        self.lines
+            .get_or_init(|| {
+                let source = self.source.get();
+                with_work_zone(|zone| match source.as_units() {
+                    ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => {
+                        LineTable::new(zone, units, self.initial_line_number)
+                    }
+                    ak::Utf16StringUnits::Utf16(units) => LineTable::new(zone, units, self.initial_line_number),
+                })
+            })
+            .position(offset)
+    }
+
+    fn lines_memory_size(&self) -> usize {
+        self.lines.get().map_or(0, LineTable::memory_size)
+    }
 }
 
 /// Maps source offsets to lines and columns. Lines count from the line number of the first line, and columns count
 /// code points.
-pub(crate) struct LineTable {
+struct LineTable {
     line_starts: Vec<u32>,
     /// The offsets of the second halves of surrogate pairs.
     low_surrogates: Vec<u32>,
@@ -471,7 +476,7 @@ impl LineTable {
         offset - line_start + 1 - u32_from_usize(low_surrogates)
     }
 
-    pub(crate) fn position(&self, offset: u32) -> Position {
+    fn position(&self, offset: u32) -> Position {
         let at_end = offset == self.source_length && self.source_length != 0;
         let (line, column) = if at_end && self.ends_with_lone_line_terminator {
             // NB: The end of the source is on the line of a line terminator that ends it.
@@ -591,9 +596,9 @@ fn parse_errors<U: Unit>(
     }]
 }
 
-/// Parses `units`, the code units of `source`, from a copy of them in `zone` that is followed by the padding the lexer
-/// needs. A parse for a compile runs `job` on the tree of the source and the rows of its top level, in the zone.
-fn parse_code_units<'z, U: Unit + Default, R>(
+/// Parses `units`, the code units of `source`. A parse for a compile runs `job` on the tree of the source and
+/// the rows of its top level, in the zone.
+fn parse_code_units<'z, U: Unit, R>(
     zone: &'z Zone,
     source: &ak::Utf16String,
     units: &[U],
@@ -601,26 +606,19 @@ fn parse_code_units<'z, U: Unit + Default, R>(
     purpose: ParsePurpose,
     job: impl FnOnce(&SyntaxTree<'z>, TopLevelRows<'z>) -> R,
 ) -> Result<Option<R>, Vec<ParseError>> {
-    let mut padded = ZoneVec::with_capacity_in(units.len() + SOURCE_PADDING, zone);
-    padded.extend_from_slice(units);
-    padded.resize(units.len() + SOURCE_PADDING, U::default());
-    let padded = padded.into_slice();
-    // SAFETY: The source is followed by the padding.
-    let mut parser = unsafe {
-        Parser::new(
-            zone,
-            &padded[..units.len()],
-            options.program_type == ProgramType::Module,
-            if options.keep_whole_tree {
-                Mode::Full
-            } else {
-                Mode::Lazy
-            },
-            &KeptNames::initial(zone).tables(),
-            validate_regex,
-            vm_stack_limit_of_this_thread(),
-        )
-    };
+    let mut parser = Parser::new(
+        zone,
+        units,
+        options.program_type == ProgramType::Module,
+        if options.keep_whole_tree {
+            Mode::Full
+        } else {
+            Mode::Lazy
+        },
+        &KeptNames::initial(zone).tables(),
+        validate_regex,
+        vm_stack_limit_of_this_thread(),
+    );
     parser.strict |= options.starts_in_strict_mode;
     parser.initiated_by_eval = options.initiated_by_eval;
     parser.add_context(options.program_context().context);
@@ -643,7 +641,6 @@ fn parse_code_units<'z, U: Unit + Default, R>(
     if purpose == ParsePurpose::CheckSyntax {
         return Ok(None);
     }
-    let lines = LineTable::new(zone, units, options.initial_line_number);
     let index = core::mem::replace(&mut parser.index, FunctionIndexBuilder::with_capacity(zone, 0)).finish();
     let top_level_rows = parser
         .parse_top_level_rows(
@@ -654,8 +651,7 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         .map(|(rows, node)| (rows.into_columns(), node));
     let default_export_name = Name(parser.interner.intern_bytes(b"*default*"));
     let default_constructor_parameter_name = Name(parser.interner.intern_bytes(b"args"));
-    let interner = &parser.interner;
-    let names = NameTable::from_parser_names((0..interner.len()).map(|name| interner.text(u32_from_usize(name))));
+    let names = NameTable::from_interner_tables(&parser.interner.tables());
     let mut global_names_used_in_with = parser.global_names_used_in_with.take();
     global_names_used_in_with.sort_unstable();
     global_names_used_in_with.dedup();
@@ -669,7 +665,8 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         names,
         positions: Arc::new(SourcePositions {
             source: SourceText::of(source),
-            lines,
+            initial_line_number: options.initial_line_number,
+            lines: OnceLock::new(),
         }),
         program_type: options.program_type,
         program_context: options.program_context(),

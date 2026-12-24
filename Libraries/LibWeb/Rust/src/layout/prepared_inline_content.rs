@@ -15,15 +15,18 @@ pub(crate) struct PreparedInlineContent {
     pub(super) validity: FcRunCacheValidity,
     pub(super) items: Box<[PreparedItem]>,
     pub(super) box_events: Box<[InlineBoxEvent]>,
-    pub(super) fonts: Box<[FontHandle]>,
+    pub(super) fonts: smallvec::SmallVec<[FontHandle; 1]>,
     /// The language the text is shaped in, other than in the text nodes of [`Self::other_languages`].
     pub(super) language: ShapingLanguage,
     pub(super) other_languages: Option<Box<HashMap<Node, ShapingLanguage>>>,
     pub(super) tab_stops: Box<[PreparedTabStop]>,
-    /// Prepared item indices paired with UTF-16 offsets in their text nodes, ordered by item and then offset.
-    pub(super) soft_wraps: Box<[(u32, u32)]>,
+    /// Prepared item indices paired with runs of consecutive soft wraps in their text nodes,
+    /// ordered by item and then UTF-16 offset.
+    pub(super) soft_wraps: Box<[(u32, std::ops::Range<u32>)]>,
     pub(super) has_soft_hyphen: bool,
     pub(super) bidi: Option<Box<PreparedBidi>>,
+    /// The spaces that text-autospace inserts before text items, ordered by item.
+    pub(super) autospace_gaps: Box<[AutospaceGap]>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -139,6 +142,17 @@ impl PreparedItem {
         self.node
     }
 
+    pub(super) fn font_index(&self) -> u16 {
+        self.font_index
+    }
+
+    pub(super) fn at_offset(&self, offset_in_node: u32) -> Self {
+        Self {
+            offset_in_node,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn offset_in_node(&self) -> usize {
         self.offset_in_node as usize
     }
@@ -223,6 +237,10 @@ impl InlineBoxEvent {
         self.position & !Self::LEAVES_BEFORE_ITEM
     }
 
+    pub(super) fn item_index(&self) -> usize {
+        (self.position() >> 1) as usize
+    }
+
     /// Whether the box ended before the item at this position began, instead of with that item.
     pub(super) fn leaves_before_item(&self) -> bool {
         self.position & Self::LEAVES_BEFORE_ITEM != 0
@@ -244,57 +262,68 @@ pub(super) struct PreparedTabStop {
 
 const _: () = assert!(size_of::<PreparedTabStop>() == 24);
 
+/// The space that text-autospace inserts before a text item, after the text item `previous_item_index` ends.
+// https://drafts.csswg.org/css-text-4/#text-autospace-property
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AutospaceGap {
+    pub(super) item_index: u32,
+    pub(super) previous_item_index: u32,
+    pub(super) inline_size: CssPixels,
+}
+
 #[derive(Default)]
 pub(crate) struct InlineContentPreparationBuffers {
     pub(super) items: Vec<PreparedItem>,
     pub(super) box_events: Vec<InlineBoxEvent>,
-    pub(super) fonts: Vec<FontHandle>,
-    /// Each text node's language, once per run of items from that node.
-    pub(super) languages: Vec<(Node, ShapingLanguage)>,
+    pub(super) fonts: smallvec::SmallVec<[FontHandle; 1]>,
+    /// The first text node's language and the nodes that use another one.
+    language: Option<ShapingLanguage>,
+    other_languages: Option<Box<HashMap<Node, ShapingLanguage>>>,
     pub(super) tab_stops: Vec<PreparedTabStop>,
-    pub(super) soft_wraps: Vec<(u32, u32)>,
+    pub(super) soft_wraps: Vec<(u32, std::ops::Range<u32>)>,
     pub(super) has_soft_hyphen: bool,
     pub(super) box_stack: Vec<Node>,
+    pub(super) autospace_gaps: Vec<AutospaceGap>,
+    /// Whether text-autospace applies to any text node prepared so far.
+    pub(super) has_autospace: bool,
 }
 
 impl InlineContentPreparationBuffers {
-    /// Where `font` is among the fonts of the content, adding it the first time.
-    pub(super) fn index_of_font(&mut self, font: &FontHandle) -> u16 {
-        let index = match self.fonts.iter().rposition(|kept| kept == font) {
-            Some(index) => index,
-            None => {
-                self.fonts.push(font.clone());
-                self.fonts.len() - 1
-            }
-        };
-        u16::try_from(index).expect("inline content is set in fewer than 65536 fonts")
+    pub(super) fn note_soft_wraps(&mut self, range: std::ops::Range<u32>) {
+        if range.is_empty() {
+            return;
+        }
+        let item = u32::try_from(self.items.len()).expect("item indices fit in 32 bits");
+        if let Some((last, offsets)) = self.soft_wraps.last_mut()
+            && *last == item
+            && offsets.end == range.start
+        {
+            offsets.end = range.end;
+        } else {
+            self.soft_wraps.push((item, range));
+        }
     }
 
     pub(super) fn note_language(&mut self, text_node: Node, language: ShapingLanguage) {
-        if self.languages.last().is_none_or(|&(node, _)| node != text_node) {
-            self.languages.push((text_node, language));
+        if *self.language.get_or_insert(language) != language {
+            self.other_languages.get_or_insert_default().insert(text_node, language);
         }
     }
 
     pub(super) fn take_prepared_inline_content(&mut self, validity: FcRunCacheValidity) -> PreparedInlineContent {
         self.box_stack.clear();
-        let language = self
-            .languages
-            .first()
-            .map_or_else(ShapingLanguage::default, |&(_, language)| language);
-        let other_languages: HashMap<_, _> = self.languages.drain(..).filter(|&(_, kept)| kept != language).collect();
-        let other_languages = (!other_languages.is_empty()).then(|| Box::new(other_languages));
         PreparedInlineContent {
             validity,
             items: self.items.drain(..).collect(),
             box_events: self.box_events.drain(..).collect(),
-            fonts: self.fonts.drain(..).collect(),
-            language,
-            other_languages,
+            fonts: std::mem::take(&mut self.fonts),
+            language: self.language.take().unwrap_or_default(),
+            other_languages: self.other_languages.take(),
             tab_stops: self.tab_stops.drain(..).collect(),
             soft_wraps: self.soft_wraps.drain(..).collect(),
             has_soft_hyphen: std::mem::take(&mut self.has_soft_hyphen),
             bidi: None,
+            autospace_gaps: self.autospace_gaps.drain(..).collect(),
         }
     }
 }
@@ -323,26 +352,66 @@ impl PreparedInlineContent {
         self.tab_stops.get(index)
     }
 
+    /// The space that text-autospace inserts before the text item `item`, which goes before its first line fragment
+    /// unless that starts a line.
+    pub(super) fn autospace_gap_before_item(&self, item: usize) -> Option<&AutospaceGap> {
+        if self.autospace_gaps.is_empty() {
+            return None;
+        }
+        let item = u32::try_from(item).ok()?;
+        let index = self
+            .autospace_gaps
+            .binary_search_by_key(&item, |gap| gap.item_index)
+            .ok()?;
+        self.autospace_gaps.get(index)
+    }
+
+    /// Whether the space that text-autospace inserts before a text item goes on the left of its text.
+    // https://drafts.csswg.org/css-text-4/#text-autospace-property
+    // "Spacing introduced by 'text-autospace' is inserted after bidi reordering."
+    // NB: The space goes between the item and the text before it, wherever the bidi reordering puts them. Of the two
+    //     bidi levels, the lower one is the run that holds them both, so its direction decides which side that is.
+    pub(super) fn autospace_gap_is_on_left(&self, gap: &AutospaceGap) -> bool {
+        let level_at = |item_index: u32, at_end: bool| {
+            let bidi = self.bidi.as_ref()?;
+            let position = (*bidi.positions.get(item_index as usize)?)?;
+            let paragraph = bidi.paragraphs.get(position.paragraph)?;
+            let item = &self.items[item_index as usize];
+            let offset = position.offset
+                + if at_end {
+                    item.length_in_node().saturating_sub(1)
+                } else {
+                    0
+                };
+            Some(paragraph.level_at(offset))
+        };
+        match (level_at(gap.item_index, false), level_at(gap.previous_item_index, true)) {
+            (Some(level), Some(previous_level)) => {
+                bidi::direction_of_level(level.min(previous_level)) != direction::RTL
+            }
+            _ => self.items[gap.item_index as usize].text_type() != line_box_fragment::GLYPH_TEXT_TYPE_RTL,
+        }
+    }
+
     pub(super) fn soft_wrap_offsets(
         &self,
         item_index: usize,
         range: std::ops::Range<usize>,
     ) -> impl Iterator<Item = usize> + '_ {
-        let start = range.start;
+        let first_offset = range.start.saturating_add(1);
         let end = range.end;
         let wraps = if self.items[item_index].has(PreparedItem::SOFT_WRAPS) {
-            let first = self
-                .soft_wraps
-                .partition_point(|(index, offset)| (*index as usize, *offset as usize) <= (item_index, start));
+            let first = self.soft_wraps.partition_point(|(index, offsets)| {
+                (*index as usize, offsets.end as usize) <= (item_index, first_offset)
+            });
             &self.soft_wraps[first..]
         } else {
             &[]
         };
         wraps
             .iter()
-            .take_while(move |(index, _)| *index as usize == item_index)
-            .map(|(_, offset)| *offset as usize)
-            .filter(move |offset| *offset > start && *offset < end)
+            .take_while(move |(index, offsets)| *index as usize == item_index && (offsets.start as usize) < end)
+            .flat_map(move |(_, offsets)| (offsets.start as usize).max(first_offset)..(offsets.end as usize).min(end))
     }
 
     /// The first break in this item and the width of the prefix if we break there. Shaping
@@ -482,6 +551,7 @@ impl PreparedInlineContent {
             .or_else(|| first_difference("font", &self.fonts, &fresh.fonts))
             .or_else(|| first_difference("tab stop", &self.tab_stops, &fresh.tab_stops))
             .or_else(|| first_difference("soft wrap", &self.soft_wraps, &fresh.soft_wraps))
+            .or_else(|| first_difference("autospace gap", &self.autospace_gaps, &fresh.autospace_gaps))
             .or_else(|| {
                 (self.has_soft_hyphen != fresh.has_soft_hyphen).then(|| "different soft hyphen presence".to_owned())
             })
@@ -506,9 +576,10 @@ impl PreparedInlineContentMemos {
                 shallow
                     + size_of_val(&*content.items)
                     + size_of_val(&*content.box_events)
-                    + size_of_val(&*content.fonts)
+                    + crate::heap_size::small_vec_bytes(&content.fonts)
                     + size_of_val(&*content.tab_stops)
                     + size_of_val(&*content.soft_wraps)
+                    + size_of_val(&*content.autospace_gaps)
                     + content.bidi.as_deref().map_or(0, |bidi| {
                         size_of::<PreparedBidi>()
                             + size_of_val(&*bidi.positions)
@@ -557,5 +628,71 @@ impl PreparedInlineContentMemos {
 
     pub(crate) fn forget(&mut self, slot: u32) {
         self.by_slot.reset_row_where(slot as usize, Option::is_some);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaping_languages_belong_to_one_preparation() {
+        let first = Node::new(1, 1);
+        let other = Node::new(2, 1);
+        let english = ShapingLanguage::from_tag(&"en".encode_utf16().collect::<Vec<_>>());
+        let turkish = ShapingLanguage::from_tag(&"tr".encode_utf16().collect::<Vec<_>>());
+        let validity = FcRunCacheValidity {
+            slot_generation: 1,
+            fragment_cache_epoch: 0,
+        };
+        let mut buffers = InlineContentPreparationBuffers::default();
+        buffers.note_language(first, english);
+        buffers.note_language(other, turkish);
+        let mixed = buffers.take_prepared_inline_content(validity);
+        assert_eq!(mixed.language, english);
+        assert_eq!(mixed.other_languages.as_deref().unwrap().get(&other), Some(&turkish));
+
+        buffers.note_language(first, turkish);
+        buffers.note_language(other, turkish);
+        let single = buffers.take_prepared_inline_content(validity);
+        assert_eq!(single.language, turkish);
+        assert!(single.other_languages.is_none());
+    }
+
+    #[test]
+    fn soft_wraps_exclude_both_ends_of_the_remaining_text() {
+        let mut buffers = InlineContentPreparationBuffers::default();
+        let wraps_by_item = [&[2, 3, 4, 8, 10, 11][..], &[12, 13]];
+        for (item, wraps) in wraps_by_item.into_iter().enumerate() {
+            for &offset in wraps {
+                buffers.note_soft_wraps(offset..offset + 1);
+            }
+            buffers.items.push(PreparedItem::text(
+                Node::new(item as u32 + 1, 1),
+                0..15,
+                SharedShape::from_glyphs(Default::default(), 0., 0, 0., 0.),
+                0,
+                0,
+                PreparedItem::SOFT_WRAPS,
+            ));
+        }
+        let content = buffers.take_prepared_inline_content(FcRunCacheValidity {
+            slot_generation: 1,
+            fragment_cache_epoch: 0,
+        });
+        assert_eq!(content.soft_wraps.len(), 4);
+        for (item, expected) in wraps_by_item.into_iter().enumerate() {
+            for start in 0..=15 {
+                for end in start..=15 {
+                    assert!(
+                        content.soft_wrap_offsets(item, start..end).eq(expected
+                            .iter()
+                            .copied()
+                            .filter(|&offset| (offset as usize) > start && (offset as usize) < end)
+                            .map(|offset| offset as usize))
+                    );
+                }
+            }
+        }
     }
 }

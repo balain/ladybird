@@ -16,7 +16,6 @@
 //! altogether.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,14 +30,9 @@ pub const BLOCKS_PER_CHUNK: usize = CHUNK_SIZE / BLOCK_SIZE;
 const _: () = assert!(CHUNK_SIZE.is_multiple_of(BLOCK_SIZE));
 const _: () = assert!(BLOCKS_PER_CHUNK == 128);
 
-/// How long a block whose pages were discarded can sit unused before its pages go back for real. This is longer than
-/// most heaps take between collections, so that blocks they reuse keep skipping the page faults. And as the collections
-/// of every heap drive the decommit worker, it keeps a busy heap from making the blocks of a slower one look cold.
-static COLD_BLOCK_AGE_IN_MILLISECONDS: AtomicU64 = AtomicU64::new(5000);
-
-fn cold_block_age() -> Duration {
-    Duration::from_millis(COLD_BLOCK_AGE_IN_MILLISECONDS.load(Ordering::Relaxed))
-}
+/// Keep recently freed blocks immediately reusable for a burst of allocations. All the pools that free
+/// blocks in this interval share one trip through the worker, even if no more collections follow.
+const REUSE_WINDOW: Duration = Duration::from_millis(150);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // NB: Nothing panics while holding these locks without aborting the process, so a poisoned lock never happens.
@@ -101,17 +95,25 @@ impl Region {
         chunk
     }
 
-    /// Takes `count` blocks in a row that were never used.
-    fn take_unused_run(&self, count: usize) -> usize {
+    /// Takes `count` blocks in a row that were never used. To grow an existing run, only take the
+    /// blocks immediately following it.
+    fn take_unused_run(&self, count: usize, at: Option<usize>) -> Option<usize> {
         assert!(count > 0);
         let run;
         let mut took_chunk = false;
         {
             let mut chunks = lock(&self.chunks);
-            if count == 1
+            if let Some(start) = at {
+                // NB: Even if there is no more space at this address, the caller might still find a
+                //     free run big enough for a replacement elsewhere in the pool.
+                let end = self.base + self.last_chunk_offset + CHUNK_SIZE;
+                if start != chunks.next_unused_block || count > (end - start) / BLOCK_SIZE {
+                    return None;
+                }
+            } else if count == 1
                 && let Some(block) = chunks.leftover_blocks.pop()
             {
-                return block;
+                return Some(block);
             }
             if chunks.next_unused_block + count * BLOCK_SIZE <= chunks.unused_blocks_end {
                 run = chunks.next_unused_block;
@@ -141,6 +143,7 @@ impl Region {
                 chunks.unused_blocks_end = end;
                 took_chunk = true;
             }
+            assert!(at.is_none_or(|address| address == run));
             chunks.next_unused_block = run + count * BLOCK_SIZE;
         }
         // NB: Preparing a chunk only pays off where its pages can be faulted in ahead of time. And only a worker that
@@ -152,7 +155,7 @@ impl Region {
         {
             worker.request_prepared_chunk();
         }
-        run
+        Some(run)
     }
 
     /// Commits the next chunk and faults its pages in, so that the first touches of its blocks take no page faults on
@@ -183,6 +186,8 @@ impl Region {
 /// The blocks of one type of cell in all heaps.
 pub struct BlockPool {
     state: Mutex<PoolState>,
+    // An explicit return must also see the runs the worker has taken out of the pool to discard.
+    reclamation: Mutex<()>,
 }
 
 /// Blocks in a row of the region, which a large cell takes all of. Most runs are single blocks.
@@ -202,8 +207,8 @@ impl Run {
     }
 }
 
-/// The free runs of a pool. A pool of single blocks keeps them in a stack, so it takes and gives back blocks in
-/// constant time. A pool of large cells keeps its runs by address, to join each with the runs right before and after
+/// The free runs of a pool. A pool of single blocks normally keeps them in a stack, so it takes and gives back blocks
+/// in constant time. A pool of large cells keeps its runs by address, to join each with the runs right before and after
 /// it, so that runs freed one after another can be taken as one longer run, and by length, to take the shortest run
 /// that is long enough, both in logarithmic time however many runs it has.
 #[derive(Default)]
@@ -225,14 +230,23 @@ impl FreeRuns {
         self.single_blocks.len() + self.by_start.values().sum::<usize>()
     }
 
-    /// Takes a run of `count` blocks, splitting the shortest run that is long enough, and keeps the rest of it.
-    fn take(&mut self, count: usize) -> Option<usize> {
-        if count == 1
-            && let Some(block) = self.single_blocks.pop()
-        {
-            return Some(block);
-        }
-        let &(blocks, start) = self.by_length.range((count, 0)..).next()?;
+    /// Splits off `count` blocks from a run starting at the requested address, or the shortest run that
+    /// fits if any address will do.
+    fn take(&mut self, count: usize, at: Option<usize>) -> Option<usize> {
+        let (blocks, start) = if let Some(start) = at {
+            let &blocks = self.by_start.get(&start)?;
+            if blocks < count {
+                return None;
+            }
+            (blocks, start)
+        } else {
+            if count == 1
+                && let Some(block) = self.single_blocks.pop()
+            {
+                return Some(block);
+            }
+            *self.by_length.range((count, 0)..).next()?
+        };
         self.remove(Run { start, blocks });
         if blocks > count {
             self.insert(Run {
@@ -280,6 +294,27 @@ impl FreeRuns {
         self.by_length.remove(&(run.blocks, run.start));
     }
 
+    /// Takes the block just outside a run being reclaimed, if it is free in this list.
+    fn take_neighbor(&mut self, address: usize) -> bool {
+        let Some((&start, &blocks)) = self.by_start.range(..=address).next_back() else {
+            return false;
+        };
+        let run = Run { start, blocks };
+        if address >= run.end() {
+            return false;
+        }
+        // The run being reclaimed is outside these lists, so its neighbor can only be at one end.
+        assert!(address == start || address + BLOCK_SIZE == run.end());
+        self.remove(run);
+        if blocks > 1 {
+            self.insert(Run {
+                start: if address == start { start + BLOCK_SIZE } else { start },
+                blocks: blocks - 1,
+            });
+        }
+        true
+    }
+
     /// Takes every run out.
     fn take_all(&mut self) -> Vec<Run> {
         let mut runs: Vec<Run> = core::mem::take(&mut self.single_blocks)
@@ -300,9 +335,6 @@ impl FreeRuns {
 struct PoolState {
     /// Blocks whose pages were discarded, which the system may have taken back.
     blocks: FreeRuns,
-    /// Blocks whose pages went back for real, as their heap went away or they stayed unused for long. They are the last
-    /// ones to reuse, as their pages have to be faulted in again.
-    returned_blocks: FreeRuns,
     /// Blocks that were freed but not discarded yet. They are the first ones to reuse, with no system call at all.
     freshly_freed: FreeRuns,
     /// Whether the pool is one of large cells, which hands out runs of several blocks, and joins its free runs when
@@ -310,6 +342,36 @@ struct PoolState {
     joins_runs: bool,
     /// Whether the pool is on the decommit worker's list.
     in_decommit_registry: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reclamation {
+    Background,
+    Immediate,
+}
+
+impl PoolState {
+    fn take_for_reclamation(&mut self, mode: Reclamation, page_size: usize) -> Vec<Run> {
+        let mut runs = self.freshly_freed.take_all();
+        if mode == Reclamation::Background {
+            self.in_decommit_registry = false;
+        }
+        if page_size > BLOCK_SIZE {
+            // A previous batch may have freed only part of a page. Take its blocks out of circulation
+            // too, up to the page boundary, so the system can reclaim the page once it is all free.
+            let mut take = |address| self.blocks.take_neighbor(address);
+            for run in &mut runs {
+                while !run.start.is_multiple_of(page_size) && take(run.start - BLOCK_SIZE) {
+                    run.start -= BLOCK_SIZE;
+                    run.blocks += 1;
+                }
+                while !run.end().is_multiple_of(page_size) && take(run.end()) {
+                    run.blocks += 1;
+                }
+            }
+        }
+        runs
+    }
 }
 
 impl BlockPool {
@@ -321,46 +383,67 @@ impl BlockPool {
     /// large cells does this before it takes any blocks, so that every run the pool ever has is joined.
     pub(crate) fn join_runs(&self) {
         let mut state = lock(&self.state);
-        debug_assert!(
-            state.joins_runs
-                || (state.freshly_freed.is_empty() && state.blocks.is_empty() && state.returned_blocks.is_empty())
-        );
+        debug_assert!(state.joins_runs || (state.freshly_freed.is_empty() && state.blocks.is_empty()));
         state.joins_runs = true;
     }
 
     /// Takes `count` blocks in a row, which only ever go back to this pool, as a run of as many blocks.
     pub(crate) fn allocate_run(&self, count: usize) -> usize {
+        let start = self.take_run(count, None).expect("a run at any address");
+        sanitizer::register_root_region(start, count * BLOCK_SIZE);
+        start
+    }
+
+    /// Tries to extend an existing run without moving it or touching its contents.
+    pub(crate) fn try_grow_run(&self, start: usize, blocks: usize, new_blocks: usize) -> bool {
+        assert!(new_blocks > blocks);
+        if self
+            .take_run(new_blocks - blocks, Some(start + blocks * BLOCK_SIZE))
+            .is_none()
+        {
+            return false;
+        }
+        sanitizer::unregister_root_region(start, blocks * BLOCK_SIZE);
+        sanitizer::register_root_region(start, new_blocks * BLOCK_SIZE);
+        true
+    }
+
+    fn take_run(&self, count: usize, at: Option<usize>) -> Option<usize> {
         let (run, needs_reuse) = {
             let mut state = lock(&self.state);
             debug_assert!(
                 count == 1 || state.joins_runs,
                 "only pools of large cells hand out runs"
             );
-            if let Some(run) = state.freshly_freed.take(count) {
+            if let Some(run) = state.freshly_freed.take(count, at) {
                 (Some(run), false)
-            } else if let Some(run) = state.blocks.take(count) {
-                (Some(run), true)
-            } else if let Some(run) = state.returned_blocks.take(count) {
+            } else if let Some(run) = state.blocks.take(count, at) {
                 (Some(run), true)
             } else {
                 (None, false)
             }
         };
-        let run = run.unwrap_or_else(|| region().take_unused_run(count));
+        let run = run.or_else(|| region().take_unused_run(count, at))?;
         let size = count * BLOCK_SIZE;
         if needs_reuse {
-            // SAFETY: The blocks were discarded or returned to the system after they were freed.
+            // SAFETY: The blocks were discarded after they were freed.
             unsafe { os::reuse(block_pointer(run), size) };
         }
         sanitizer::unpoison(run, size);
-        sanitizer::register_root_region(run, size);
-        run
+        Some(run)
     }
 
-    fn deallocate_run(self: &Arc<Self>, start: usize, blocks: usize, defer_decommit: bool) {
-        let run = Run { start, blocks };
-        sanitizer::poison(start, run.size());
-        sanitizer::unregister_root_region(start, run.size());
+    fn shrink_run(self: &Arc<Self>, start: usize, blocks: usize, keep: usize, defer_decommit: bool) {
+        assert!(keep < blocks);
+        sanitizer::unregister_root_region(start, blocks * BLOCK_SIZE);
+        if keep != 0 {
+            sanitizer::register_root_region(start, keep * BLOCK_SIZE);
+        }
+        let run = Run {
+            start: start + keep * BLOCK_SIZE,
+            blocks: blocks - keep,
+        };
+        sanitizer::poison(run.start, run.size());
         let needs_registering = {
             let mut state = lock(&self.state);
             let join = state.joins_runs;
@@ -373,25 +456,57 @@ impl BlockPool {
     }
 
     pub(crate) fn return_freed_blocks_to_system(&self) {
-        let runs = {
-            let mut state = lock(&self.state);
-            let mut runs = state.freshly_freed.take_all();
-            // NB: Discarded pages stay in the process until the system runs short of memory.
-            if cfg!(any(target_os = "linux", target_os = "android")) {
-                runs.extend(state.blocks.take_all());
-            }
-            runs
-        };
-        for &run in &runs {
-            // SAFETY: The blocks are free, so nothing needs their contents.
-            unsafe { os::return_to_system(block_pointer(run.start), run.size()) };
+        self.reclaim(Reclamation::Immediate);
+    }
+
+    /// The worker and an explicit return take turns, but other threads can still allocate and free blocks
+    /// while the system calls are in progress.
+    fn reclaim(&self, mode: Reclamation) {
+        let _reclamation = lock(&self.reclamation);
+        let page_size = os::discard_granularity();
+        let mut runs = lock(&self.state).take_for_reclamation(mode, page_size);
+        if runs.is_empty() {
+            return;
         }
+
+        // NB: Single blocks can be adjacent even though the pool does not join them. A single call for
+        //     the whole range also makes pages reclaimable on systems where a page holds several blocks.
+        let mut calls = 0;
+        for_each_contiguous_range(&mut runs, |run| {
+            // SAFETY: All the blocks of the range are free, so nothing needs their contents.
+            unsafe { os::discard(block_pointer(run.start), run.size()) };
+            calls += 1;
+            if calls == 64 {
+                std::thread::yield_now();
+                calls = 0;
+            }
+        });
+
         let mut state = lock(&self.state);
-        let join = state.joins_runs;
+        // When blocks share a page, even a pool of single blocks needs to find free neighbors by address.
+        let join = state.joins_runs || page_size > BLOCK_SIZE;
         for run in runs {
-            state.returned_blocks.add(run, join);
+            state.blocks.add(run, join);
         }
     }
+}
+
+/// Visits adjacent runs together while keeping the original runs for the pool to reuse.
+fn for_each_contiguous_range(runs: &mut [Run], mut visit: impl FnMut(Run)) {
+    runs.sort_unstable_by_key(|run| run.start);
+    let Some((&first, rest)) = runs.split_first() else {
+        return;
+    };
+    let mut range = first;
+    for &run in rest {
+        if range.end() == run.start {
+            range.blocks += run.blocks;
+        } else {
+            visit(range);
+            range = run;
+        }
+    }
+    visit(range);
 }
 
 /// The thread that gives the pages of freed blocks back to the system, and prepares the next chunk.
@@ -402,9 +517,8 @@ struct DecommitWorker {
 
 struct WorkerState {
     pending: Vec<Arc<BlockPool>>,
-    kicked: bool,
+    decommit_at: Option<Instant>,
     chunk_requested: bool,
-    last_return_of_cold_blocks: Instant,
 }
 
 static DECOMMIT_WORKER: OnceLock<&'static DecommitWorker> = OnceLock::new();
@@ -415,9 +529,8 @@ impl DecommitWorker {
             let worker: &'static DecommitWorker = Box::leak(Box::new(DecommitWorker {
                 state: Mutex::new(WorkerState {
                     pending: Vec::new(),
-                    kicked: false,
+                    decommit_at: None,
                     chunk_requested: false,
-                    last_return_of_cold_blocks: Instant::now(),
                 }),
                 condition: Condvar::new(),
             }));
@@ -434,16 +547,16 @@ impl DecommitWorker {
     }
 
     fn register_pending(&self, pool: Arc<BlockPool>) {
-        lock(&self.state).pending.push(pool);
+        let mut state = lock(&self.state);
+        state.pending.push(pool);
+        if state.decommit_at.is_none() {
+            state.decommit_at = Some(Instant::now() + REUSE_WINDOW);
+            self.condition.notify_one();
+        }
     }
 
     fn deregister(&self, pool: &Arc<BlockPool>) {
         lock(&self.state).pending.retain(|pending| !Arc::ptr_eq(pending, pool));
-    }
-
-    fn kick(&self) {
-        lock(&self.state).kicked = true;
-        self.condition.notify_one();
     }
 
     fn request_prepared_chunk(&self) {
@@ -453,113 +566,40 @@ impl DecommitWorker {
 
     fn run(&self) {
         loop {
-            let mut snapshot = Vec::new();
-            let chunk_requested;
-            {
-                let mut state = lock(&self.state);
-                while !state.kicked && !state.chunk_requested {
-                    // NB: Collections may never come again, and what is on the list must not wait for one. Each block
-                    //     only takes a few rounds of this, after which the list is empty and this thread sleeps for
-                    //     good.
-                    if state.pending.is_empty() {
-                        state = self
-                            .condition
-                            .wait(state)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    } else {
-                        let (next_state, timeout) = self
-                            .condition
-                            .wait_timeout(state, cold_block_age())
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state = next_state;
-                        if timeout.timed_out() {
-                            state.kicked = true;
-                        }
-                    }
-                }
-                chunk_requested = core::mem::replace(&mut state.chunk_requested, false);
-                if core::mem::replace(&mut state.kicked, false) {
-                    snapshot = core::mem::take(&mut state.pending);
-                }
-            }
-
+            let (snapshot, chunk_requested) = self.wait_for_work();
             if chunk_requested {
                 region().prepare_chunk();
             }
-            if snapshot.is_empty() {
-                continue;
-            }
-
-            // NB: Give the thread that kicked this, typically at the end of a sweep, some room before this takes CPU
-            //     time and system calls, and avoid decommitting blocks that active workloads are about to reuse.
-            std::thread::sleep(Duration::from_millis(500));
-
-            let return_cold_blocks = {
-                let mut state = lock(&self.state);
-                let now = Instant::now();
-                if now.duration_since(state.last_return_of_cold_blocks) >= cold_block_age() {
-                    state.last_return_of_cold_blocks = now;
-                    true
-                } else {
-                    false
-                }
-            };
             for pool in snapshot {
-                self.process_one(pool, return_cold_blocks);
+                pool.reclaim(Reclamation::Background);
             }
         }
     }
 
-    fn process_one(&self, pool: Arc<BlockPool>, return_cold_blocks: bool) {
-        let (to_process, cold_blocks) = {
-            let mut state = lock(&pool.state);
-            state.in_decommit_registry = false;
-            let to_process = state.freshly_freed.take_all();
-            // NB: Blocks whose pages were discarded stay in the process until the system runs short of memory, and
-            //     only their own type can reuse them. What that type did not reuse since the last time will likely
-            //     stay unused.
-            let cold_blocks = if cfg!(any(target_os = "linux", target_os = "android")) && return_cold_blocks {
-                state.blocks.take_all()
+    /// Waits for the next batch without delaying requests to prepare a chunk for allocation.
+    fn wait_for_work(&self) -> (Vec<Arc<BlockPool>>, bool) {
+        let mut state = lock(&self.state);
+        loop {
+            if state.decommit_at.is_some_and(|deadline| deadline <= Instant::now()) {
+                state.decommit_at = None;
+                return (
+                    core::mem::take(&mut state.pending),
+                    core::mem::take(&mut state.chunk_requested),
+                );
+            }
+            if core::mem::take(&mut state.chunk_requested) {
+                return (Vec::new(), true);
+            }
+            state = if let Some(deadline) = state.decommit_at {
+                self.condition
+                    .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0
             } else {
-                Vec::new()
+                self.condition
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
             };
-            (to_process, cold_blocks)
-        };
-
-        // NB: The system calls happen outside the pool's lock, so that its heaps can go on allocating and freeing, and
-        //     this yields now and then to leave the kernel's memory management to others as well.
-        const BATCH: usize = 64;
-        for (index, &run) in to_process.iter().enumerate() {
-            // SAFETY: The blocks are free, so nothing needs their contents.
-            unsafe { os::discard(block_pointer(run.start), run.size()) };
-            if (index + 1) % BATCH == 0 {
-                std::thread::yield_now();
-            }
-        }
-        for (index, &run) in cold_blocks.iter().enumerate() {
-            // SAFETY: As above.
-            unsafe { os::return_to_system(block_pointer(run.start), run.size()) };
-            if (index + 1) % BATCH == 0 {
-                std::thread::yield_now();
-            }
-        }
-
-        let needs_registering = {
-            let mut state = lock(&pool.state);
-            let join = state.joins_runs;
-            for run in to_process {
-                state.blocks.add(run, join);
-            }
-            for run in cold_blocks {
-                state.returned_blocks.add(run, join);
-            }
-            // NB: So a pool is only on the list while it has blocks to look at, however many pools there are.
-            cfg!(any(target_os = "linux", target_os = "android"))
-                && !state.blocks.is_empty()
-                && !core::mem::replace(&mut state.in_decommit_registry, true)
-        };
-        if needs_registering {
-            self.register_pending(pool);
         }
     }
 }
@@ -599,6 +639,7 @@ pub extern "C" fn rust_gc_heap_region_committed_end() -> usize {
 pub extern "C" fn rust_gc_block_pool_create() -> *const BlockPool {
     Arc::into_raw(Arc::new(BlockPool {
         state: Mutex::new(PoolState::default()),
+        reclamation: Mutex::new(()),
     }))
 }
 
@@ -625,18 +666,25 @@ pub unsafe extern "C" fn rust_gc_block_pool_destroy(pool: *const BlockPool) {
 pub(crate) unsafe fn deallocate_block_of(pool: *const BlockPool, block: usize, defer_decommit: bool) {
     // SAFETY: The caller passes a live pool, whose reference count the Arc it came from keeps up.
     let pool = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(pool) });
-    pool.deallocate_run(block, 1, defer_decommit);
+    pool.shrink_run(block, 1, 0, defer_decommit);
 }
 
-/// Puts a run of `blocks` blocks back into the pool it came from.
+/// Puts all but the first `keep` blocks of a run back into the pool it came from.
 ///
 /// # Safety
 ///
-/// `pool` must be a live pool from rust_gc_block_pool_create(), and the run one that it handed out that nothing uses.
-pub(crate) unsafe fn deallocate_run_of(pool: *const BlockPool, start: usize, blocks: usize, defer_decommit: bool) {
+/// `pool` must be a live pool from rust_gc_block_pool_create(), and the run one that it handed out.
+/// Nothing may still use the blocks being returned.
+pub(crate) unsafe fn shrink_run_of(
+    pool: *const BlockPool,
+    start: usize,
+    blocks: usize,
+    keep: usize,
+    defer_decommit: bool,
+) {
     // SAFETY: The caller passes a live pool, whose reference count the Arc it came from keeps up.
     let pool = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(pool) });
-    pool.deallocate_run(start, blocks, defer_decommit);
+    pool.shrink_run(start, blocks, keep, defer_decommit);
 }
 
 /// # Safety
@@ -657,7 +705,7 @@ pub unsafe extern "C" fn rust_gc_block_pool_allocate_block(pool: *const BlockPoo
 }
 
 /// Puts a block that `pool` handed out back into it. Unless `defer_decommit` is false, the decommit worker discards its
-/// pages after its next kick, if the block is not used again before.
+/// pages after a short window for reuse.
 ///
 /// # Safety
 ///
@@ -685,23 +733,11 @@ pub unsafe extern "C" fn rust_gc_block_pool_block_count(pool: *const BlockPool) 
     abort_on_panic(|| {
         // SAFETY: Forwarded from the caller.
         let state = lock(&unsafe { pool_from(pool) }.state);
-        state.blocks.block_count() + state.returned_blocks.block_count()
+        state.blocks.block_count()
     })
 }
 
-/// How many blocks of the pool had their pages go back to the system for real.
-///
-/// # Safety
-///
-/// `pool` must be a live pool from rust_gc_block_pool_create().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_gc_block_pool_returned_block_count(pool: *const BlockPool) -> usize {
-    // SAFETY: Forwarded from the caller.
-    abort_on_panic(|| lock(&unsafe { pool_from(pool) }.state).returned_blocks.block_count())
-}
-
-/// Gives the pages of the pool's free blocks back to the system right away, rather than leaving them for the system to
-/// take when it runs short of memory. For a heap that went away, whose blocks may never be used again.
+/// Discards the pages of the pool's freed blocks right away, without the wait that leaves them for reuse.
 ///
 /// # Safety
 ///
@@ -712,14 +748,75 @@ pub unsafe extern "C" fn rust_gc_block_pool_return_freed_blocks_to_system(pool: 
     abort_on_panic(|| unsafe { pool_from(pool) }.return_freed_blocks_to_system());
 }
 
-/// Wakes the decommit worker, starting it if it is not running yet, so that it discards the blocks freed since.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_gc_wake_decommit_worker() {
-    abort_on_panic(|| DecommitWorker::the().kick());
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Sets how long a block can sit unused before its pages go back to the system, and returns the age it replaces.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_gc_set_cold_block_age_in_milliseconds(milliseconds: u64) -> u64 {
-    COLD_BLOCK_AGE_IN_MILLISECONDS.swap(milliseconds, Ordering::Relaxed)
+    #[test]
+    fn reclaims_a_page_whose_blocks_were_freed_in_different_batches() {
+        let page_size = 4 * BLOCK_SIZE;
+        let run = |start: usize, blocks| Run {
+            start: start * BLOCK_SIZE,
+            blocks,
+        };
+        let mut state = PoolState {
+            joins_runs: true,
+            ..PoolState::default()
+        };
+        // Only the two middle blocks of the second page are newly free.
+        state.blocks.add(run(0, 5), true);
+        state.blocks.add(run(7, 5), true);
+        state.freshly_freed.add(run(5, 2), true);
+        let runs = state.take_for_reclamation(Reclamation::Background, page_size);
+        assert_eq!(runs, [run(4, 4)]);
+        assert_eq!(state.blocks.take_all(), [run(0, 4), run(8, 4)]);
+
+        // A live block between free ones still prevents that page from being discarded.
+        state.blocks.add(run(4, 1), true);
+        state.freshly_freed.add(run(5, 1), true);
+        state.blocks.add(run(7, 1), true);
+        assert_eq!(
+            state.take_for_reclamation(Reclamation::Background, page_size),
+            [run(4, 2)]
+        );
+        assert_eq!(state.blocks.take_all(), [run(7, 1)]);
+    }
+
+    #[test]
+    fn discards_adjacent_blocks_together_but_leaves_the_runs_separate() {
+        let run = |start: usize, blocks| Run {
+            start: start * BLOCK_SIZE,
+            blocks,
+        };
+        let mut runs = [run(7, 1), run(2, 1), run(4, 2), run(1, 1), run(6, 1)];
+        let mut ranges = Vec::new();
+        for_each_contiguous_range(&mut runs, |range| ranges.push(range));
+        assert_eq!(ranges, [run(1, 2), run(4, 4)]);
+        assert_eq!(runs, [run(1, 1), run(2, 1), run(4, 2), run(6, 1), run(7, 1)]);
+    }
+
+    #[test]
+    fn extending_a_run_only_takes_adjacent_free_blocks() {
+        let mut runs = FreeRuns::default();
+        runs.add(
+            Run {
+                start: BLOCK_SIZE,
+                blocks: 2,
+            },
+            true,
+        );
+        runs.add(
+            Run {
+                start: 5 * BLOCK_SIZE,
+                blocks: 4,
+            },
+            true,
+        );
+        assert_eq!(runs.take(3, Some(BLOCK_SIZE)), None);
+        assert_eq!(runs.take(2, Some(4 * BLOCK_SIZE)), None);
+        assert_eq!(runs.take(2, Some(5 * BLOCK_SIZE)), Some(5 * BLOCK_SIZE));
+        assert_eq!(runs.take(2, None), Some(BLOCK_SIZE));
+        assert_eq!(runs.take(2, None), Some(7 * BLOCK_SIZE));
+        assert!(runs.is_empty());
+    }
 }

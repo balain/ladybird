@@ -24,7 +24,7 @@ Every record has these fields:
 | --- | --- |
 | `type` | `sample` or `event` |
 | `time_ns` | Integer nanoseconds from `CLOCK_MONOTONIC`, shared across processes on a host |
-| `process` | `ladybird`, `ladybird-driver`, `ladybird-render`, `ladybird-net`, `ladybird-gpu`, `ladybird-image`, `ladybird-audio`, `ladybird-camera`, `ladybird-media`, or `ladybird-video` |
+| `process` | `ladybird`, `ladybird-driver`, `ladybird-render`, `ladybird-net`, `ladybird-gpu`, `ladybird-image`, `ladybird-audio`, `ladybird-camera`, `ladybird-screen`, `ladybird-media`, or `ladybird-video` |
 | `pid` | Integer operating system process ID |
 
 For example:
@@ -47,23 +47,22 @@ Unsupported values are omitted, rather than reported as zero.
 
 | Key | Source |
 | --- | --- |
-| `mimalloc.current_rss_bytes` | `mi_process_info()` current RSS estimate. On Linux mimalloc 2.2 uses its committed-byte count as the estimate, not actual process RSS. |
-| `mimalloc.peak_rss_bytes` | `mi_process_info()` peak process RSS. On Linux this is `getrusage(RUSAGE_SELF).ru_maxrss`, converted to bytes. |
-| `mimalloc.current_commit_bytes` | `mi_process_info()` current commit result |
-| `mimalloc.peak_commit_bytes` | `mi_process_info()` peak commit result |
 | `malloc.arena_bytes` | glibc `mallinfo2().arena`, memory obtained for system malloc arenas |
 | `malloc.allocated_bytes` | glibc `mallinfo2().uordblks`, allocated arena bytes |
 | `malloc.free_bytes` | glibc `mallinfo2().fordblks`, free arena bytes |
 | `malloc.mmap_bytes` | glibc `mallinfo2().hblkhd`, memory obtained for system malloc mmap allocations |
 | `gc.allocated_bytes_total` | Heap's existing cumulative allocation counter, including external allocation notifications and storage cells |
 | `gc.allocated_bytes_since_gc` | Heap's existing allocation threshold counter, adjusted by external frees |
-| `gc.heap_blocks` | Number of currently owned GC heap blocks |
-| `gc.heap_block_bytes` | `gc.heap_blocks` times the heap block size, including block headers and unused cell slots |
+| `gc.heap_blocks` | Number of owned blocks, counting a run for a large cell once |
+| `gc.heap_block_bytes` | Total size of all owned blocks, including the entire runs of large cells, headers and unused slots |
 | `gc.cell_allocators` | Number of registered type-isolating cell allocators in this heap |
 | `gc.threshold_bytes` | Current GC allocation threshold |
+| `gc.old_generation_budget` | Growth in bytes allowed before the next allocation-triggered collection must be full |
+| `gc.old_generation_growth` | Sum of positive changes in live cell and external bytes since the last full collection |
 | `gc.live_cell_bytes` | Cell slots surviving the most recently completed sweep |
 | `gc.live_external_bytes` | External memory reported by those surviving cells |
 | `gc.collections` | Number of collections started since logging was enabled |
+| `gc.minor_collections` | Number of minor collections started since logging was enabled, included in `gc.collections` |
 | `gc.completed_collections` | Number of collections whose sweeps have finished |
 | `gc.total_duration_ns` | Sum of active GC durations for completed collections |
 | `gc.last_duration_ns` | Active duration of the last completed collection |
@@ -89,11 +88,10 @@ unused type-isolated chunks, weak blocks, and blocks retained for reuse or await
 decommit. They are not a measurement of resident memory or committed memory. No heap walk is
 performed for a sample.
 
-AK uses mimalloc on supported platforms except address and thread sanitizer builds, where its sample
-keys are omitted. System malloc values are present on glibc 2.33 or newer and cover allocations
-served by glibc, not allocations served by mimalloc or the GC block allocator. The Skia key is
-omitted with CPU painting. Skia cache usage does not include every GPU allocation, driver
-allocation, or backing store.
+The `malloc.*` values are present on glibc 2.33 or newer. They cover only allocations
+served by glibc. LibAllocator and the GC block allocator manage their own mappings.
+The Skia key is omitted with CPU painting. Skia cache usage does not include every GPU
+allocation, driver allocation, or backing store.
 
 WebContent structural samples read existing container sizes in O(1) per registered document. They
 enumerate the document registry without sorting it, walking trees, creating wrappers, or forcing a
@@ -117,7 +115,7 @@ form `namespace:local`, preserving their exact values in floating-point JSON con
 | `load` | `ladybird-render` | Same fields as `DOMContentLoaded` |
 | `frame` | `ladybird-gpu` | `page_id` (integer), `changed` (boolean), `damage_x`, `damage_y`, `damage_width`, `damage_height` (integer device pixels) |
 | `rendering_pending` | `ladybird-render` | `page_id` (integer), `navigable_id` (cross-process ID string), `pending` (boolean), `reasons` (object of integer counts) |
-| `gc` | `ladybird-render` | `collection`, `duration_ns`, `pause_duration_ns`, `sweep_duration_ns`, `bytes_before`, `bytes_after`, `live_cell_bytes`, `live_external_bytes` (integers) |
+| `gc` | `ladybird-render` | `minor` (boolean), `collection`, `duration_ns`, `pause_duration_ns`, `sweep_duration_ns`, `bytes_before`, `bytes_after`, `live_cell_bytes`, `live_external_bytes` (integers) |
 
 Navigation starts are recorded when the browser admits a navigation. Lifecycle markers are recorded
 immediately before DOM event dispatch, excluding event handlers. Match them by `navigable_id`.
@@ -125,7 +123,9 @@ A navigation can move to a new WebContent process and page ID. Same-document nav
 start without new lifecycle events. Canceled navigations may never produce lifecycle events.
 Detached documents and decoded SVG image documents do not produce lifecycle markers.
 
-GC events are written after sweeping finishes. Durations measure active collection work, excluding
+GC events are written after sweeping finishes. A [minor collection](GarbageCollection.md) retains
+all old cells, which count towards the reported live sizes even if they have become unreachable
+since the last full collection. Durations measure active collection work, excluding
 idle time between incremental sweep slices. `pause_duration_ns` includes marking, finalization and
 synchronous sweep or incremental-sweep setup.
 `sweep_duration_ns` sums incremental block sweeps; `duration_ns` is their sum. `bytes_before` and

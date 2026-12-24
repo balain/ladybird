@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libjs_abi::Builtin;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -19,7 +20,7 @@ use crate::runtime::data_view::{
 };
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::native_function::raw_native;
+use crate::runtime::native_function::{RawNativeFunctionPointer, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -42,6 +43,28 @@ fn this_data_view(vm: &Vm) -> ThrowCompletionOr<Gc<DataView>> {
     typed_this_value::<DataView>(vm, "DataView")
 }
 
+/// Why an access of a DataView throws once its index and its value are converted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ViewAccessError {
+    /// The view is out of bounds of its buffer, or its buffer is detached: a TypeError.
+    OutOfBounds,
+    /// The element at the index does not fit in the view: a RangeError.
+    IndexOutOfRange { index: usize, view_size: usize },
+}
+
+fn throw_view_access_error<T>(vm: &Vm, error: ViewAccessError) -> ThrowCompletionOr<T> {
+    match error {
+        ViewAccessError::OutOfBounds => {
+            vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"DataView"])
+        }
+        ViewAccessError::IndexOutOfRange { index, view_size } => vm.throw_completion(
+            ErrorKind::RangeError,
+            ErrorType::DataViewOutOfRangeByteOffset,
+            &[&index, &view_size],
+        ),
+    }
+}
+
 // 25.3.1.5 GetViewValue ( view, requestIndex, isLittleEndian, type ), https://tc39.es/ecma262/#sec-getviewvalue
 fn get_view_value(
     vm: &Vm,
@@ -59,6 +82,19 @@ fn get_view_value(
     // 4. Set isLittleEndian to ToBoolean(isLittleEndian).
     let little_endian = is_little_endian.to_boolean();
 
+    get_view_value_at(vm, view, get_index, little_endian, element_type)
+        .or_else(|error| throw_view_access_error(vm, error))
+}
+
+/// The steps of GetViewValue after its conversions, for the DataView view, the index getIndex and isLittleEndian,
+/// which JIT code also takes.
+pub(crate) fn get_view_value_at(
+    vm: &Vm,
+    view: Gc<DataView>,
+    get_index: usize,
+    little_endian: bool,
+    element_type: ElementType,
+) -> Result<Value, ViewAccessError> {
     // 5. Let viewOffset be view.[[ByteOffset]].
     let view_offset = view.byte_offset();
 
@@ -68,7 +104,7 @@ fn get_view_value(
     // 7. NOTE: Bounds checking is not a synchronizing operation when view's backing buffer is a growable SharedArrayBuffer.
     // 8. If IsViewOutOfBounds(viewRecord) is true, throw a TypeError exception.
     if is_view_out_of_bounds(&view_record) {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"DataView"]);
+        return Err(ViewAccessError::OutOfBounds);
     }
 
     // 9. Let viewSize be GetViewByteLength(viewRecord).
@@ -80,21 +116,17 @@ fn get_view_value(
     // 11. If getIndex + elementSize > viewSize, throw a RangeError exception.
     let end_index = get_index.checked_add(element_size);
 
-    if end_index.is_none_or(|end_index| end_index > view_size as usize) {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::DataViewOutOfRangeByteOffset,
-            &[&get_index, &view_size],
-        );
+    let out_of_range = ViewAccessError::IndexOutOfRange {
+        index: get_index,
+        view_size,
+    };
+    if end_index.is_none_or(|end_index| end_index > view_size) {
+        return Err(out_of_range);
     }
 
     // 12. Let bufferIndex be getIndex + viewOffset.
-    let Some(buffer_index) = get_index.checked_add(view_offset as usize) else {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::DataViewOutOfRangeByteOffset,
-            &[&get_index, &view_size],
-        );
+    let Some(buffer_index) = get_index.checked_add(view_offset) else {
+        return Err(out_of_range);
     };
 
     // 13. Return GetValueFromBuffer(view.[[ViewedArrayBuffer]], bufferIndex, type, false, unordered, isLittleEndian).
@@ -130,6 +162,23 @@ fn set_view_value(
     // 6. Set isLittleEndian to ToBoolean(isLittleEndian).
     let little_endian = is_little_endian.to_boolean();
 
+    match set_view_value_at(vm, view, get_index, little_endian, element_type, number_value) {
+        // 16. Return undefined.
+        Ok(()) => Ok(Value::UNDEFINED),
+        Err(error) => throw_view_access_error(vm, error),
+    }
+}
+
+/// The steps of SetViewValue after its conversions up to its return, for the DataView view, the index getIndex,
+/// isLittleEndian and numberValue, which JIT code also takes.
+pub(crate) fn set_view_value_at(
+    vm: &Vm,
+    view: Gc<DataView>,
+    get_index: usize,
+    little_endian: bool,
+    element_type: ElementType,
+    number_value: Value,
+) -> Result<(), ViewAccessError> {
     // 7. Let viewOffset be view.[[ByteOffset]].
     let view_offset = view.byte_offset();
 
@@ -139,7 +188,7 @@ fn set_view_value(
     // 9. NOTE: Bounds checking is not a synchronizing operation when view's backing buffer is a growable SharedArrayBuffer.
     // 10. If IsViewOutOfBounds(viewRecord) is true, throw a TypeError exception.
     if is_view_out_of_bounds(&view_record) {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"DataView"]);
+        return Err(ViewAccessError::OutOfBounds);
     }
 
     // 11. Let viewSize be GetViewByteLength(viewRecord).
@@ -151,21 +200,17 @@ fn set_view_value(
     // 13. If getIndex + elementSize > viewSize, throw a RangeError exception.
     let end_index = get_index.checked_add(element_size);
 
-    if end_index.is_none_or(|end_index| end_index > view_size as usize) {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::DataViewOutOfRangeByteOffset,
-            &[&get_index, &view_size],
-        );
+    let out_of_range = ViewAccessError::IndexOutOfRange {
+        index: get_index,
+        view_size,
+    };
+    if end_index.is_none_or(|end_index| end_index > view_size) {
+        return Err(out_of_range);
     }
 
     // 14. Let bufferIndex be getIndex + viewOffset.
-    let Some(buffer_index) = get_index.checked_add(view_offset as usize) else {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::DataViewOutOfRangeByteOffset,
-            &[&get_index, &view_size],
-        );
+    let Some(buffer_index) = get_index.checked_add(view_offset) else {
+        return Err(out_of_range);
     };
 
     // 15. Perform SetValueInBuffer(view.[[ViewedArrayBuffer]], bufferIndex, type, numberValue, false, unordered, isLittleEndian).
@@ -178,9 +223,50 @@ fn set_view_value(
         Order::Unordered,
         little_endian,
     );
+    Ok(())
+}
 
-    // 16. Return undefined.
-    Ok(Value::UNDEFINED)
+/// The native getter of %DataView.prototype.buffer%, which JIT code calls through a runtime helper.
+pub(crate) static BUFFER_GETTER: RawNativeFunctionPointer = raw_native!(DataViewPrototype::buffer_getter);
+/// The native getter of %DataView.prototype.byteLength%, which JIT code calls through a runtime helper.
+pub(crate) static BYTE_LENGTH_GETTER: RawNativeFunctionPointer = raw_native!(DataViewPrototype::byte_length_getter);
+/// The native getter of %DataView.prototype.byteOffset%, which JIT code calls through a runtime helper.
+pub(crate) static BYTE_OFFSET_GETTER: RawNativeFunctionPointer = raw_native!(DataViewPrototype::byte_offset_getter);
+
+/// The steps of get DataView.prototype.byteLength after its check of the this value, for the DataView obj, which JIT
+/// code also takes.
+pub(crate) fn data_view_byte_length_value(data_view: Gc<DataView>) -> Value {
+    // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
+    let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
+
+    // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+    if is_view_out_of_bounds(&view_record) {
+        return Value::from_i32(0);
+    }
+
+    // 6. Let size be GetViewByteLength(viewRecord).
+    let size = get_view_byte_length(&view_record);
+
+    // 7. Return 𝔽(size).
+    Value::from_f64(size as f64)
+}
+
+/// The steps of get DataView.prototype.byteOffset after its check of the this value, for the DataView obj, which JIT
+/// code also takes.
+pub(crate) fn data_view_byte_offset_value(data_view: Gc<DataView>) -> Value {
+    // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
+    let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
+
+    // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
+    if is_view_out_of_bounds(&view_record) {
+        return Value::from_i32(0);
+    }
+
+    // 6. Let offset be obj.[[ByteOffset]].
+    let offset = data_view.byte_offset();
+
+    // 7. Return 𝔽(offset).
+    Value::from_f64(offset as f64)
 }
 
 impl DataViewPrototype {
@@ -199,40 +285,150 @@ impl DataViewPrototype {
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let define_function = |property_key: &PropertyKey, function, length| {
-            object.define_native_function(vm, realm, property_key, function, length, attr, None);
+        let define_function = |property_key: &PropertyKey, function, length, builtin| {
+            object.define_native_function(vm, realm, property_key, function, length, attr, Some(builtin));
         };
 
-        define_function(&names.getBigInt64, raw_native!(DataViewPrototype::get_big_int_64), 1);
-        define_function(&names.getBigUint64, raw_native!(DataViewPrototype::get_big_uint_64), 1);
-        define_function(&names.getFloat16, raw_native!(DataViewPrototype::get_float_16), 1);
-        define_function(&names.getFloat32, raw_native!(DataViewPrototype::get_float_32), 1);
-        define_function(&names.getFloat64, raw_native!(DataViewPrototype::get_float_64), 1);
-        define_function(&names.getInt8, raw_native!(DataViewPrototype::get_int_8), 1);
-        define_function(&names.getInt16, raw_native!(DataViewPrototype::get_int_16), 1);
-        define_function(&names.getInt32, raw_native!(DataViewPrototype::get_int_32), 1);
-        define_function(&names.getUint8, raw_native!(DataViewPrototype::get_uint_8), 1);
-        define_function(&names.getUint16, raw_native!(DataViewPrototype::get_uint_16), 1);
-        define_function(&names.getUint32, raw_native!(DataViewPrototype::get_uint_32), 1);
-        define_function(&names.setBigInt64, raw_native!(DataViewPrototype::set_big_int_64), 2);
-        define_function(&names.setBigUint64, raw_native!(DataViewPrototype::set_big_uint_64), 2);
-        define_function(&names.setFloat16, raw_native!(DataViewPrototype::set_float_16), 2);
-        define_function(&names.setFloat32, raw_native!(DataViewPrototype::set_float_32), 2);
-        define_function(&names.setFloat64, raw_native!(DataViewPrototype::set_float_64), 2);
-        define_function(&names.setInt8, raw_native!(DataViewPrototype::set_int_8), 2);
-        define_function(&names.setInt16, raw_native!(DataViewPrototype::set_int_16), 2);
-        define_function(&names.setInt32, raw_native!(DataViewPrototype::set_int_32), 2);
-        define_function(&names.setUint8, raw_native!(DataViewPrototype::set_uint_8), 2);
-        define_function(&names.setUint16, raw_native!(DataViewPrototype::set_uint_16), 2);
-        define_function(&names.setUint32, raw_native!(DataViewPrototype::set_uint_32), 2);
+        define_function(
+            &names.getBigInt64,
+            raw_native!(DataViewPrototype::get_big_int_64),
+            1,
+            Builtin::DataViewPrototypeGetBigInt64,
+        );
+        define_function(
+            &names.getBigUint64,
+            raw_native!(DataViewPrototype::get_big_uint_64),
+            1,
+            Builtin::DataViewPrototypeGetBigUint64,
+        );
+        define_function(
+            &names.getFloat16,
+            raw_native!(DataViewPrototype::get_float_16),
+            1,
+            Builtin::DataViewPrototypeGetFloat16,
+        );
+        define_function(
+            &names.getFloat32,
+            raw_native!(DataViewPrototype::get_float_32),
+            1,
+            Builtin::DataViewPrototypeGetFloat32,
+        );
+        define_function(
+            &names.getFloat64,
+            raw_native!(DataViewPrototype::get_float_64),
+            1,
+            Builtin::DataViewPrototypeGetFloat64,
+        );
+        define_function(
+            &names.getInt8,
+            raw_native!(DataViewPrototype::get_int_8),
+            1,
+            Builtin::DataViewPrototypeGetInt8,
+        );
+        define_function(
+            &names.getInt16,
+            raw_native!(DataViewPrototype::get_int_16),
+            1,
+            Builtin::DataViewPrototypeGetInt16,
+        );
+        define_function(
+            &names.getInt32,
+            raw_native!(DataViewPrototype::get_int_32),
+            1,
+            Builtin::DataViewPrototypeGetInt32,
+        );
+        define_function(
+            &names.getUint8,
+            raw_native!(DataViewPrototype::get_uint_8),
+            1,
+            Builtin::DataViewPrototypeGetUint8,
+        );
+        define_function(
+            &names.getUint16,
+            raw_native!(DataViewPrototype::get_uint_16),
+            1,
+            Builtin::DataViewPrototypeGetUint16,
+        );
+        define_function(
+            &names.getUint32,
+            raw_native!(DataViewPrototype::get_uint_32),
+            1,
+            Builtin::DataViewPrototypeGetUint32,
+        );
+        define_function(
+            &names.setBigInt64,
+            raw_native!(DataViewPrototype::set_big_int_64),
+            2,
+            Builtin::DataViewPrototypeSetBigInt64,
+        );
+        define_function(
+            &names.setBigUint64,
+            raw_native!(DataViewPrototype::set_big_uint_64),
+            2,
+            Builtin::DataViewPrototypeSetBigUint64,
+        );
+        define_function(
+            &names.setFloat16,
+            raw_native!(DataViewPrototype::set_float_16),
+            2,
+            Builtin::DataViewPrototypeSetFloat16,
+        );
+        define_function(
+            &names.setFloat32,
+            raw_native!(DataViewPrototype::set_float_32),
+            2,
+            Builtin::DataViewPrototypeSetFloat32,
+        );
+        define_function(
+            &names.setFloat64,
+            raw_native!(DataViewPrototype::set_float_64),
+            2,
+            Builtin::DataViewPrototypeSetFloat64,
+        );
+        define_function(
+            &names.setInt8,
+            raw_native!(DataViewPrototype::set_int_8),
+            2,
+            Builtin::DataViewPrototypeSetInt8,
+        );
+        define_function(
+            &names.setInt16,
+            raw_native!(DataViewPrototype::set_int_16),
+            2,
+            Builtin::DataViewPrototypeSetInt16,
+        );
+        define_function(
+            &names.setInt32,
+            raw_native!(DataViewPrototype::set_int_32),
+            2,
+            Builtin::DataViewPrototypeSetInt32,
+        );
+        define_function(
+            &names.setUint8,
+            raw_native!(DataViewPrototype::set_uint_8),
+            2,
+            Builtin::DataViewPrototypeSetUint8,
+        );
+        define_function(
+            &names.setUint16,
+            raw_native!(DataViewPrototype::set_uint_16),
+            2,
+            Builtin::DataViewPrototypeSetUint16,
+        );
+        define_function(
+            &names.setUint32,
+            raw_native!(DataViewPrototype::set_uint_32),
+            2,
+            Builtin::DataViewPrototypeSetUint32,
+        );
 
         let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
         let define_accessor = |property_key: &PropertyKey, getter| {
             object.define_native_accessor(vm, realm, property_key, getter, None, configurable);
         };
-        define_accessor(&names.buffer, raw_native!(DataViewPrototype::buffer_getter));
-        define_accessor(&names.byteLength, raw_native!(DataViewPrototype::byte_length_getter));
-        define_accessor(&names.byteOffset, raw_native!(DataViewPrototype::byte_offset_getter));
+        define_accessor(&names.buffer, BUFFER_GETTER);
+        define_accessor(&names.byteLength, BYTE_LENGTH_GETTER);
+        define_accessor(&names.byteOffset, BYTE_OFFSET_GETTER);
 
         // 25.3.4.27 DataView.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-dataview.prototype-@@tostringtag
         object.define_direct_property(
@@ -261,20 +457,7 @@ impl DataViewPrototype {
         // 2. Perform ? RequireInternalSlot(obj, [[DataView]]).
         // 3. Assert: obj has a [[ViewedArrayBuffer]] internal slot.
         let data_view = this_data_view(vm)?;
-
-        // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
-        let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
-
-        // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
-        if is_view_out_of_bounds(&view_record) {
-            return Ok(Value::from_i32(0));
-        }
-
-        // 6. Let size be GetViewByteLength(viewRecord).
-        let size = get_view_byte_length(&view_record);
-
-        // 7. Return 𝔽(size).
-        Ok(Value::from_f64(size as f64))
+        Ok(data_view_byte_length_value(data_view))
     }
 
     // 25.3.4.3 get DataView.prototype.byteOffset, https://tc39.es/ecma262/#sec-get-dataview.prototype.byteoffset
@@ -283,20 +466,7 @@ impl DataViewPrototype {
         // 2. Perform ? RequireInternalSlot(obj, [[DataView]]).
         // 3. Assert: obj has a [[ViewedArrayBuffer]] internal slot.
         let data_view = this_data_view(vm)?;
-
-        // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(obj, SEQ-CST).
-        let view_record = make_data_view_with_buffer_witness_record(data_view, Order::SeqCst);
-
-        // 5. If IsViewOutOfBounds(viewRecord) is true, return +0𝔽.
-        if is_view_out_of_bounds(&view_record) {
-            return Ok(Value::from_i32(0));
-        }
-
-        // 6. Let offset be obj.[[ByteOffset]].
-        let offset = data_view.byte_offset();
-
-        // 7. Return 𝔽(offset).
-        Ok(Value::from_f64(offset as f64))
+        Ok(data_view_byte_offset_value(data_view))
     }
 
     // 25.3.4.5 DataView.prototype.getBigInt64 ( byteOffset [ , littleEndian ] ), https://tc39.es/ecma262/#sec-dataview.prototype.getbigint64

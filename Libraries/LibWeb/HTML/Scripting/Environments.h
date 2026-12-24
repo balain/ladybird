@@ -34,8 +34,6 @@ class PrincipalHostDefined;
 
 namespace Web::HTML {
 
-class WindowOrWorkerGlobalScopeMixin;
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#environment
 struct WEB_API Environment : public GC::Cell {
     GC_CELL(Environment, GC::Cell);
@@ -141,6 +139,7 @@ public:
     Fetch::Infrastructure::KeepaliveQuotaAccountant& keepalive_quota_accountant() { return m_keepalive_quota_accountant; }
 
     SerializedEnvironmentSettingsObject serialize();
+    HostedEnvironmentSettings settings_for_the_hub();
 
     [[nodiscard]] bool discarded() const { return m_discarded; }
     void set_discarded(bool b) { m_discarded = b; }
@@ -221,15 +220,9 @@ EnvironmentSettingsObject& current_settings_object();
 WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(WorkerGlobalScope const&);
-WEB_API EnvironmentSettingsObject& relevant_settings_object(WindowOrWorkerGlobalScopeMixin const&);
+WEB_API EnvironmentSettingsObject& relevant_settings_object_of_global_scope(DOM::EventTarget const&);
 
 WEB_API Window& relevant_window(DOM::Node const&);
-// NB: The global object of the settings object, which must be a Window or a WorkerGlobalScope.
-WEB_API WindowOrWorkerGlobalScopeMixin& global_window_or_worker_global_scope(EnvironmentSettingsObject&);
-// NB: The global object of the settings object, if it is a Window or a WorkerGlobalScope.
-WEB_API WindowOrWorkerGlobalScopeMixin* global_window_or_worker_global_scope_if_any(EnvironmentSettingsObject&);
-WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Node const&);
-WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::EventTarget const&);
 
 EnvironmentSettingsObject& entry_settings_object();
 [[nodiscard]] WEB_API bool is_secure_context(Environment const&);

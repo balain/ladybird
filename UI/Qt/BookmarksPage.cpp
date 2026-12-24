@@ -11,6 +11,7 @@
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksPage.h>
+#include <UI/Qt/CardDialog.h>
 #include <UI/Qt/StringUtils.h>
 
 #include <QFileDialog>
@@ -18,6 +19,18 @@
 #include <QStandardPaths>
 
 namespace Ladybird {
+
+static Vector<String> item_ids(JsonObject const& object)
+{
+    Vector<String> ids;
+    if (auto array = object.get_array("ids"sv); array.has_value()) {
+        array->for_each([&](JsonValue const& id) {
+            if (id.is_string())
+                ids.append(id.as_string());
+        });
+    }
+    return ids;
+}
 
 BookmarksPage::BookmarksPage(u64 web_ui_id)
     : WebUIPage(web_ui_id)
@@ -29,8 +42,10 @@ void BookmarksPage::received_message(String const& name, JsonValue const& data)
 {
     if (name == "loadBookmarks"sv)
         load_bookmarks();
-    else if (name == "moveItem"sv)
-        move_item(data);
+    else if (name == "moveItems"sv)
+        move_items(data);
+    else if (name == "deleteItems"sv)
+        delete_items(data);
     else if (name == "newFolder"sv)
         new_folder(data);
     else if (name == "showContextMenu"sv)
@@ -56,19 +71,24 @@ void BookmarksPage::load_bookmarks()
     send_message("loadBookmarks"_string, move(items));
 }
 
-void BookmarksPage::move_item(JsonValue const& data)
+void BookmarksPage::move_items(JsonValue const& data)
 {
     if (!data.is_object())
         return;
     auto const& object = data.as_object();
 
-    auto id = object.get_string("id"sv);
     auto index = object.get_integer<size_t>("index"sv);
-    if (!id.has_value() || !index.has_value())
+    if (!index.has_value())
         return;
 
     auto target_folder_id = object.get_string("targetFolderId"sv);
-    Application::bookmark_store().move_item(*id, target_folder_id, *index);
+    Application::bookmark_store().move_items(item_ids(object), target_folder_id, *index);
+}
+
+void BookmarksPage::delete_items(JsonValue const& data)
+{
+    if (data.is_object())
+        Application::bookmark_store().remove_items(item_ids(data.as_object()));
 }
 
 void BookmarksPage::new_folder(JsonValue const& data)
@@ -93,6 +113,11 @@ void BookmarksPage::import_bookmarks(JsonValue const& data)
     Application::bookmark_store().import_items(data.as_array());
 }
 
+static void show_export_error(Error const& error)
+{
+    show_notice_dialog(Application::the().active_window_if_any(), "Bookmarks", "Unable to export bookmarks", qstring_from_ak_string(MUST(String::formatted("{}", error))));
+}
+
 void BookmarksPage::export_bookmarks(JsonValue const& data)
 {
     if (!data.is_string())
@@ -110,12 +135,12 @@ void BookmarksPage::export_bookmarks(JsonValue const& data)
         auto destination = ak_byte_string_from_qstring(dialog->selectedFiles().first());
         auto file = Core::File::open(destination, Core::File::OpenMode::Write);
         if (file.is_error()) {
-            Application::the().display_error_dialog(MUST(String::formatted("Unable to export bookmarks: {}", file.error())));
+            show_export_error(file.error());
             return;
         }
 
         if (auto result = file.value()->write_until_depleted(bookmarks.bytes()); result.is_error())
-            Application::the().display_error_dialog(MUST(String::formatted("Unable to export bookmarks: {}", result.error())));
+            show_export_error(result.error());
     });
     dialog->open();
 }
@@ -131,7 +156,16 @@ void BookmarksPage::show_context_menu(JsonValue const& data)
     if (!client_x.has_value() || !client_y.has_value())
         return;
 
-    if (auto id = object.get_string("id"sv); id.has_value()) {
+    if (auto ids = item_ids(object); !ids.is_empty()) {
+        // The page has these items selected, and asks the user about them with dialogs of its own.
+        auto ask_page = [weak_this = make_weak_ptr()](String message) {
+            return [weak_this, message = move(message)] {
+                if (weak_this)
+                    weak_this->send_message(message, {});
+            };
+        };
+        Application::the().show_bookmark_context_menu_for_items({ *client_x, *client_y }, ids, ask_page("moveSelectedItems"_string), ask_page("deleteSelectedItems"_string));
+    } else if (auto id = object.get_string("id"sv); id.has_value()) {
         auto item = Application::bookmark_store().find_item_by_id(*id);
         auto target_folder_id = object.get_string("targetFolderId"sv);
         auto parent_folder_id = object.get_string("parentFolderId"sv);

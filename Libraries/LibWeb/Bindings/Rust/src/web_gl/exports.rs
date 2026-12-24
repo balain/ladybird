@@ -4,14 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The C ABI that Libraries/LibWeb/WebGL/WebGLRenderingContextBase.cpp declares, and calls with the cell of a
-//! context of either kind.
-
-use core::ffi::c_void;
+//! The creation of WebGL contexts, and the C ABI that loses and restores the contexts of a thread.
 
 use libjs_rust::api::Vm;
 
-use super::canvas::Canvas;
 use super::context_loss::{
     fire_webgl_context_event, lose_contexts_of_this_thread, register_context, restore_contexts_of_this_thread,
 };
@@ -22,19 +18,20 @@ use super::state::{
     drawing_buffer_dimension,
 };
 use super::web_gl_rendering_context_base::WebGLContextAttributes;
-use crate::bindings::interface::{InterfaceCell, allocate};
+use crate::bindings::interface::allocate;
+use crate::canvas_2d::canvas::Canvas;
 
 pub(super) fn create_remote_context(
     canvas: Canvas,
     webgl2: bool,
     context_attributes: &WebGLContextAttributes,
 ) -> Option<(RemoteContext, Vec<Vec<u8>>)> {
-    let (width, height) = canvas.bitmap_size();
+    let size = canvas.bitmap_size();
     let creation = ContextCreation {
         webgl2,
         size: libgfx_rust::IntSize {
-            width: drawing_buffer_dimension(width),
-            height: drawing_buffer_dimension(height),
+            width: drawing_buffer_dimension(size.width),
+            height: drawing_buffer_dimension(size.height),
         },
         alpha: context_attributes.alpha,
         premultiplied_alpha: context_attributes.premultiplied_alpha,
@@ -45,13 +42,6 @@ pub(super) fn create_remote_context(
     let connection = canvas.compositor_connection()?;
     // SAFETY: The canvas handed over a reference to the connection.
     unsafe { RemoteContext::create(connection, &creation) }
-}
-
-fn with_context<R>(context: &InterfaceCell, function: impl FnOnce(&ContextState) -> R) -> R {
-    if let Some(context) = context.object_if::<RenderingContext<WebGL1>>() {
-        return function(&context);
-    }
-    function(&context.object::<RenderingContext<WebGL2>>())
 }
 
 /// Creates the WebGL context of the version for the canvas, or fires a "webglcontextcreationerror" event at the canvas
@@ -94,57 +84,6 @@ pub(crate) fn create_context(
     context.state().set_context_ref(context);
     register_context(vm, context);
     Some(context)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_is_lost(context: &InterfaceCell) -> bool {
-    with_context(context, ContextState::is_context_lost)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_canvas_id(context: &InterfaceCell, out_canvas_id: &mut u64) -> bool {
-    let Some(canvas_id) = with_context(context, |context| context.proxy.canvas_id()) else {
-        return false;
-    };
-    *out_canvas_id = canvas_id;
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_set_size(context: &InterfaceCell, width: i32, height: i32) {
-    with_context(context, |context| {
-        context
-            .proxy
-            .set_drawing_buffer_size(drawing_buffer_dimension(width), drawing_buffer_dimension(height));
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_present_for_compositing(context: &InterfaceCell) {
-    with_context(context, |context| {
-        let preserve_drawing_buffer = context.context_creation_parameters.preserve_drawing_buffer;
-        context.proxy.present_canvas_for_compositing(preserve_drawing_buffer);
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_clear_drawing_buffer(context: &InterfaceCell) {
-    with_context(context, |context| context.proxy.clear_drawing_buffer());
-}
-
-/// A Gfx::DecodedImageFrame allocated with new that the caller takes over, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_read_back_drawing_buffer(
-    context: &InterfaceCell,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> *mut c_void {
-    let frame = with_context(context, |context| {
-        context.proxy.read_back_drawing_buffer(x, y, width, height)
-    });
-    frame.map_or(core::ptr::null_mut(), |frame| frame.hand_over_copy())
 }
 
 #[unsafe(no_mangle)]

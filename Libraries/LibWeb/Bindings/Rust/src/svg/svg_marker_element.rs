@@ -35,8 +35,12 @@ static ORIENT_KEYWORDS: [Keyword; 2] = [Keyword::new("auto", 1), Keyword::new("a
 
 /// Sets the orient attribute of the marker element to the value.
 fn set_orient(element: &DomNode, value: Utf16String) {
-    // SAFETY: The node is a live element, and the bindings run on the main thread.
-    unsafe { element_set_attribute_value(element.cell(), &ak::fly_string!("orient"), value) };
+    element_set_attribute_value(
+        element.on_main_thread(),
+        element.cell(),
+        &ak::fly_string!("orient"),
+        value,
+    );
 }
 
 /// https://svgwg.org/svg2-draft/painting.html#__svg__SVGMarkerElement__setOrientToAuto
@@ -64,7 +68,7 @@ pub(crate) fn ref_x(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<
         this,
         "refX",
         Directionality::Horizontal,
-        LengthValue::number(0.0),
+        LengthValue::Number(0.0),
     ))
 }
 
@@ -74,7 +78,7 @@ pub(crate) fn ref_y(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<
         this,
         "refY",
         Directionality::Vertical,
-        LengthValue::number(0.0),
+        LengthValue::Number(0.0),
     ))
 }
 
@@ -94,7 +98,7 @@ pub(crate) fn marker_width(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdl
         this,
         "markerWidth",
         Directionality::Horizontal,
-        LengthValue::number(3.0),
+        LengthValue::Number(3.0),
     ))
 }
 
@@ -104,7 +108,7 @@ pub(crate) fn marker_height(this: &DomNode, _: &BrandedCallContext<'_>) -> WebId
         this,
         "markerHeight",
         Directionality::Vertical,
-        LengthValue::number(3.0),
+        LengthValue::Number(3.0),
     ))
 }
 

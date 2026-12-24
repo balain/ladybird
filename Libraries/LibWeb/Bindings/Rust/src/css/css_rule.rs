@@ -6,9 +6,8 @@
 
 //! CSSRule, https://drafts.csswg.org/cssom/#the-cssrule-interface
 
-use core::ffi::c_void;
 use core::ops::Deref;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::Utf16String;
@@ -49,36 +48,11 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Interface, Ref, Wrappable, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::world::BrandedCallContext;
 
-unsafe extern "C" {
-    fn web_css_rule_create_declarations(rule: *mut c_void) -> *mut c_void;
-    fn web_css_declaration_owner(declaration: *mut c_void) -> *mut c_void;
-    fn web_css_selector_list_text(selectors: *const c_void, sheet: *mut c_void) -> usize;
-}
-
 /// The wrapper of the object of an interface implemented in C++ in the world of the call.
 pub(crate) fn wrap_cpp_cell(cx: &BrandedCallContext<'_>, cell: &CppCell) -> CppInterface {
     let cell = NonNull::new(cell.as_ptr()).expect("a cell is not null");
     // SAFETY: The cell is that of a live object of an interface implemented in C++, whose wrapper is a wrapper of it.
     unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, cell)) }
-}
-
-/// The text of the selector list that the pointer points to, which names the namespaces of the sheet.
-pub(crate) fn selector_list_text(selectors: *const c_void, sheet: Option<&CppCell>) -> Utf16String {
-    let sheet = sheet.map_or(null_mut(), CppCell::as_ptr);
-    // SAFETY: The caller passes a live list, and the sheet is the live cell of a CSSStyleSheet, or null.
-    let text = unsafe { web_css_selector_list_text(selectors, sheet) };
-    // SAFETY: LibWeb hands over the string.
-    unsafe { Utf16String::from_raw_owned(text) }
-}
-
-/// The native rules of the sheet, whose cell is that of a CSSStyleSheet.
-pub(crate) fn native_rules_of_sheet(sheet: &CppCell) -> Rc<NativeRuleList> {
-    css_style_sheet(sheet).native_rules()
-}
-
-pub(crate) fn css_style_sheet(sheet: &CppCell) -> Ref<CSSStyleSheet> {
-    // SAFETY: The cell is that of a live CSSStyleSheet.
-    unsafe { cell_from_abi(sheet.as_ptr()) }
 }
 
 /// Proof that the bindings run on the main thread, for the paths that hold no context of a call.
@@ -114,8 +88,8 @@ pub(crate) struct CSSRule {
     object: GcRefCell<Option<AnyCSSRule>>,
     /// https://drafts.csswg.org/cssom/#concept-css-rule-parent-css-rule
     parent_rule: GcRefCell<Option<AnyCSSRule>>,
-    /// https://drafts.csswg.org/cssom/#concept-css-rule-parent-css-style-sheet, the cell of a CSSStyleSheet.
-    parent_style_sheet: GcRefCell<Option<CppCell>>,
+    /// https://drafts.csswg.org/cssom/#concept-css-rule-parent-css-style-sheet
+    parent_style_sheet: GcRefCell<Option<Ref<CSSStyleSheet>>>,
     /// The cell of the CSSStyleDeclaration of the declarations of the rule, once it is asked for.
     declarations: GcRefCell<Option<CppCell>>,
 }
@@ -151,54 +125,38 @@ impl CSSRule {
         *self.parent_rule.borrow()
     }
 
-    pub(crate) fn parent_sheet(&self) -> Option<CppCell> {
-        self.parent_style_sheet.borrow().clone()
+    pub(crate) fn parent_sheet(&self) -> Option<Ref<CSSStyleSheet>> {
+        *self.parent_style_sheet.borrow()
+    }
+
+    /// The rules of the sheet the rule is in, whose namespaces its selectors name.
+    pub(crate) fn rules_of_parent_sheet(&self) -> Option<Rc<NativeRuleList>> {
+        self.parent_sheet().map(|sheet| sheet.native_rules())
     }
 
     pub(crate) fn store_parent_rule(&self, vm: &Vm, parent_rule: Option<AnyCSSRule>) {
         *self.parent_rule.borrow_mut(vm) = parent_rule;
     }
 
-    pub(crate) fn store_parent_style_sheet(&self, vm: &Vm, parent_style_sheet: Option<CppCell>) {
+    pub(crate) fn store_parent_style_sheet(&self, vm: &Vm, parent_style_sheet: Option<Ref<CSSStyleSheet>>) {
         *self.parent_style_sheet.borrow_mut(vm) = parent_style_sheet;
     }
 
-    /// The CSSStyleDeclaration of the declarations of the rule, which the first call creates.
-    pub(crate) fn declarations(&self, vm: &Vm) -> CppCell {
+    /// The CSSStyleDeclaration of the declarations or the descriptors of the rule, which the first call creates.
+    pub(crate) fn declarations_object<T: Interface>(&self, vm: &Vm, create: fn(&Vm, AnyCSSRule) -> Ref<T>) -> Ref<T> {
         if let Some(declarations) = self.declarations.borrow().as_ref() {
-            return declarations.clone();
-        }
-        // SAFETY: The cell is that of this object, which is live.
-        let declarations = unsafe { web_css_rule_create_declarations(self.object().cell()) };
-        // SAFETY: LibWeb returns a live cell.
-        let declarations = unsafe { CppCell::from_raw(declarations) };
-        *self.declarations.borrow_mut(vm) = Some(declarations.clone());
-        declarations
-    }
-
-    /// The object of the descriptors of the rule, which the first call creates.
-    pub(crate) fn descriptors_object<T: Interface>(&self, vm: &Vm, create: fn(&Vm, AnyCSSRule) -> Ref<T>) -> Ref<T> {
-        if let Some(descriptors) = self.declarations.borrow().as_ref() {
             // SAFETY: The cell is that of the object that an earlier call created.
-            return unsafe { cell_from_abi(descriptors.as_ptr()) };
+            return unsafe { cell_from_abi(declarations.as_ptr()) };
         }
-        let descriptors = create(vm, self.object());
+        let declarations = create(vm, self.object());
         // SAFETY: The cell is live.
-        *self.declarations.borrow_mut(vm) = Some(unsafe { CppCell::from_raw(cell_into_abi(descriptors)) });
-        descriptors
+        *self.declarations.borrow_mut(vm) = Some(unsafe { CppCell::from_raw(cell_into_abi(declarations)) });
+        declarations
     }
 
     /// The text of the declarations of the rule, which is what the CSSStyleDeclaration of the rule serializes to.
     pub(crate) fn serialized_declarations(&self) -> Utf16String {
         self.native_rule().serialized_declarations()
-    }
-
-    /// The object of an interface implemented in Rust that owns the CSSStyleDeclaration of the rule, which the `style`
-    /// attribute of the rule returns.
-    pub(crate) fn declarations_object<T: Interface>(&self, cx: &BrandedCallContext<'_>) -> Ref<T> {
-        let declarations = self.declarations(cx.vm());
-        // SAFETY: The cell is that of a live CSSStyleDeclaration, whose owner is an object of the interface of the rule.
-        unsafe { cell_from_abi(web_css_declaration_owner(declarations.as_ptr())) }
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-csstext
@@ -220,9 +178,7 @@ impl CSSRule {
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet
     pub(crate) fn parent_style_sheet(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<CSSStyleSheet>>> {
-        let sheet = self.parent_style_sheet.borrow();
-        // SAFETY: The cell is that of a live CSSStyleSheet.
-        Ok(sheet.as_ref().map(|sheet| unsafe { cell_from_abi(sheet.as_ptr()) }))
+        Ok(self.parent_sheet())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-type
@@ -319,11 +275,11 @@ impl ToJs for AnyCSSRule {
 }
 
 impl AnyCSSRule {
-    /// The object for a rule of a sheet, which `document` loads what it imports for.
-    pub(crate) fn create(vm: &Vm, rule: Rc<NativeRule>, document: Option<&CppCell>) -> Self {
+    /// The object for a rule of a sheet that imports nothing, as the import of an @import rule makes its object.
+    pub(crate) fn create(vm: &Vm, rule: Rc<NativeRule>) -> Self {
         let object = match rule.cssom_type() {
             NativeRuleType::Style => Self::CSSStyleRule(CSSStyleRule::create(vm, rule)),
-            NativeRuleType::Import => Self::CSSImportRule(CSSImportRule::create(vm, rule, document)),
+            NativeRuleType::Import => unreachable!("the sheet has an import for each of its @import rules"),
             NativeRuleType::Media => Self::CSSMediaRule(CSSMediaRule::create(vm, rule)),
             NativeRuleType::FontFace => Self::CSSFontFaceRule(CSSFontFaceRule::create(vm, rule)),
             NativeRuleType::Page => Self::CSSPageRule(CSSPageRule::create(vm, rule)),
@@ -352,16 +308,8 @@ impl AnyCSSRule {
             NativeRuleType::StartingStyle => Self::CSSStartingStyleRule(CSSStartingStyleRule::create(vm, rule)),
             NativeRuleType::PositionTry => Self::CSSPositionTryRule(CSSPositionTryRule::create(vm, rule)),
         };
-        if let Self::CSSImportRule(import) = object {
-            return CSSImportRule::finish(import, vm);
-        }
         object.set_object(vm, object);
         object
-    }
-
-    /// The cell of the object, which C++ names through the handles of the rules.
-    pub(crate) fn cell(self) -> *mut c_void {
-        for_each_rule!(self, object => cell_into_abi(object))
     }
 
     /// The object as a rule with child rules that it manages itself, if it is one.
@@ -406,11 +354,8 @@ impl AnyCSSRule {
         self.set_parent_style_sheet(vm, parent_rule.and_then(|parent_rule| parent_rule.parent_sheet()));
     }
 
-    pub(crate) fn set_parent_style_sheet(self, vm: &Vm, sheet: Option<CppCell>) {
-        self.store_parent_style_sheet(vm, sheet.clone());
-        if let Self::CSSImportRule(object) = self {
-            object.parent_style_sheet_changed(sheet.as_ref());
-        }
+    pub(crate) fn set_parent_style_sheet(self, vm: &Vm, sheet: Option<Ref<CSSStyleSheet>>) {
+        self.store_parent_style_sheet(vm, sheet);
         if let Some(rules) = self.existing_child_rules() {
             rules.set_parent_style_sheet(vm, sheet);
         }

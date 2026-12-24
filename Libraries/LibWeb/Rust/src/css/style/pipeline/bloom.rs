@@ -248,21 +248,43 @@ impl AncestorPath {
         }
         let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
         let mut ancestor = parent;
+        let mut held = self.ancestors.iter().rev();
+        let mut common = 0;
         while let Some(node) = ancestor {
+            // The breadth-first walk often moves between branches of the same depth.
+            // Stop as soon as both paths reach the same ancestor.
+            if held.next().is_some_and(|(previous, _)| *previous == node) {
+                common = held.len() + 1;
+                break;
+            }
             chain.push(node);
             ancestor = tree.parent(node);
         }
-        chain.reverse();
-        let common = self
-            .ancestors
-            .iter()
-            .zip(&chain)
-            .take_while(|((held, _), wanted)| held == *wanted)
-            .count();
-        self.let_go_of_ancestors_after(common);
-        for &node in &chain[common..] {
-            self.hold_ancestor(node, keys_of(node));
+        // At different depths the paths meet only when compared from the root.
+        while let Some(&node) = chain.last()
+            && self
+                .ancestors
+                .get(common)
+                .is_some_and(|(previous, _)| *previous == node)
+        {
+            common += 1;
+            chain.pop();
         }
+        // The next branch can have the same ancestor keys on different nodes.
+        // Keep those keys in the filter, but let the path name the actual ancestors.
+        for &node in chain.iter().rev() {
+            let keys = keys_of(node);
+            if let Some((held, previous)) = self.ancestors.get_mut(common)
+                && *previous == keys
+            {
+                *held = node;
+            } else {
+                self.let_go_of_ancestors_after(common);
+                self.hold_ancestor(node, keys);
+            }
+            common += 1;
+        }
+        self.let_go_of_ancestors_after(common);
     }
 
     /// Take the keys of every ancestor held past the first `count` out of the filter.

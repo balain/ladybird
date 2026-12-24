@@ -2,18 +2,18 @@
 typedef (CanvasRenderingContext2D or ImageBitmapRenderingContext or WebGLRenderingContext or WebGL2RenderingContext) RenderingContext;
 
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlcanvaselement
-[Exposed=Window, RustBindings]
+[Exposed=Window]
 interface HTMLCanvasElement : HTMLElement {
     [HTMLConstructor] constructor();
 
     [CEReactions] attribute unsigned long width;
     [CEReactions] attribute unsigned long height;
 
-    [ImplementedIn=Rust] RenderingContext? getContext(DOMString contextId, optional any options = null);
+    RenderingContext? getContext(DOMString contextId, optional any options = null);
 
-    [ImplementedIn=Rust] USVString toDataURL(optional DOMString type = "image/png", optional any quality);
-    [ImplementedIn=Rust] undefined toBlob(BlobCallback _callback, optional DOMString type = "image/png", optional any quality);
-    [ImplementedIn=Rust] OffscreenCanvas transferControlToOffscreen();
+    USVString toDataURL(optional DOMString type = "image/png", optional any quality);
+    undefined toBlob(BlobCallback _callback, optional DOMString type = "image/png", optional any quality);
+    OffscreenCanvas transferControlToOffscreen();
 
     // https://w3c.github.io/mediacapture-fromelement/#html-canvas-element-media-capture-extensions
     MediaStream captureStream(optional double frameRequestRate);

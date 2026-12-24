@@ -11,8 +11,6 @@
 
 use core::ffi::{CStr, c_int, c_uint};
 
-use subtle::ConstantTimeEq;
-
 use key::Key;
 use openssl::{Cipher, CipherContext, Pkey, end_parameter, octet_string_parameter, uint_parameter, utf8_parameter};
 
@@ -44,7 +42,7 @@ pub use ml::{
     mldsa_read_public_key, mldsa_sign, mldsa_verify, mlkem_decapsulate, mlkem_encapsulate, mlkem_generate_key_pair,
     mlkem_private_key_from_seed, mlkem_public_bytes, mlkem_read_public_key,
 };
-pub use openssl::verify_detached_xpi_signature;
+pub use openssl::{XpiDigest, verify_detached_xpi_signature, verify_xpi_ecdsa_signature};
 pub use rsa::{
     RsaSignaturePadding, rsa_export_der, rsa_export_jwk_integer, rsa_export_public_exponent, rsa_generate_key_pair,
     rsa_key_from_components, rsa_key_is_valid, rsa_oaep_cipher, rsa_read_key_metadata, rsa_sign,
@@ -318,7 +316,7 @@ fn cshake(
 }
 
 pub fn timing_safe_compare(left: &[u8], right: &[u8]) -> bool {
-    left.ct_eq(right).into()
+    openssl::constant_time_equal(left, right)
 }
 
 pub fn kmac_validate_parameters(output_length: u32, customization: Option<&[u8]>) -> bool {

@@ -17,12 +17,13 @@ use super::host_timing::{FfiAnimationKind, FfiAnimationTimingState, FfiComposito
 use super::keyframes::{KeyframeSet, KeyframeValue};
 use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
 use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValueType};
+use crate::css::absolutize::{Absolutized, ElementFacts, absolutize_with_element_facts};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{keyword, overflow, positioning, transform_box, vector_effect};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelSize};
 use crate::css::property_metadata::property_id;
 use crate::css::selector::{PseudoElementType, pseudo_element_from_ffi};
-use crate::css::style_value::StyleValueData;
+use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
 use crate::css::transform_functions::multiply_transform_functions;
 use crate::dom::attributes::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::dom::box_description::dom_node_of_row;
@@ -35,7 +36,7 @@ use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::units_equal_ascii;
 use crate::fast_hash::{FastMap, FastSet};
-use crate::html::title::body_element;
+use crate::html::body::body_element;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::layout::row_reads::RowSnapshot;
@@ -205,6 +206,82 @@ pub struct FfiCompositorWakeupOutcome {
     pub next_wakeup_delay: f64,
     pub reached_wakeup: bool,
     pub reached_compositor_active_start: bool,
+}
+
+/// What a keyframe value of `target` computes to for the compositor, which offloads an animation only where the value is
+/// what a sample on the main thread would compute: a value written as a token stream is substituted against the
+/// custom-property store the target holds now and the one it inherits from. Returns a retained style value, or null where
+/// the value does not compute.
+///
+/// # Safety
+///
+/// The call must be made on the document's thread. The target must name a live element that holds a style, each store must
+/// be null or live, and `declared_value` must be a live style value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animations_resolve_compositor_keyframe_value(
+    host: &DocumentHost,
+    read: &BegunRead,
+    target: &FfiCompositorTarget,
+    custom_property_store: *const c_void,
+    inheritance_custom_property_store: *const c_void,
+    document_base_url: *const u8,
+    document_base_url_length: usize,
+    property_id: u16,
+    declared_value: *const c_void,
+) -> *const c_void {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, declared_value, document_base_url) = unsafe {
+        (
+            main_thread(host),
+            &*declared_value.cast::<StyleValueData>(),
+            ak::slice_from_raw_parts(document_base_url, document_base_url_length),
+        )
+    };
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { NodeRef::from_cell(target.element.cast().as_ref(), &main_thread) };
+    let pseudo_kind = target.has_pseudo_element.then_some(target.pseudo_element);
+    let mut facts = ElementFacts::new(main_thread, host, read, element, pseudo_kind);
+
+    // SAFETY: The value is live, and the handle takes the reference.
+    let mut value = unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(declared_value)) };
+    if matches!(value.data(), StyleValueData::Unresolved(_)) {
+        // Whether a `style()` query reads the sibling position is noted when the main thread samples the same value.
+        let style_query_references = std::cell::RefCell::new(None);
+        value = facts.with_engine(|engine, node| {
+            engine.substitute_keyframe_value(
+                node.expect("an element that holds a style has a style node"),
+                pseudo_kind,
+                custom_property_store,
+                inheritance_custom_property_store,
+                property_id,
+                &[],
+                &value,
+                &style_query_references,
+                // NB: The main thread drew the keys when it sampled the same value.
+                None,
+            )
+        });
+    }
+    if matches!(
+        value.data(),
+        StyleValueData::GuaranteedInvalid | StyleValueData::Unresolved(_) | StyleValueData::PendingSubstitution { .. }
+    ) {
+        return std::ptr::null();
+    }
+    // Absolutizing against the target's used color-scheme collapses light-dark() as computing the value would, so
+    // the color the builder resolves needs no length context.
+    let (length, color_scheme) = facts.length_resolution_context_and_color_scheme();
+    let absolutized = absolutize_with_element_facts(
+        value.data(),
+        &length,
+        Some(color_scheme),
+        document_base_url,
+        Some(&facts),
+    );
+    match absolutized {
+        Some(Absolutized::Changed(value)) => value.into_raw().cast(),
+        Some(Absolutized::Unchanged) | None => value.into_raw().cast(),
+    }
 }
 
 unsafe extern "C" {
@@ -885,7 +962,7 @@ impl Pass<'_> {
         // NB: Asking whether the transform animations of a box keep its axes in place can call into the host, so the
         //     boxes up to the observation root are read first.
         let ancestors = {
-            let mut main_thread = self.main_thread.borrow_mut();
+            let main_thread = self.main_thread.borrow_mut();
             let document = animated_target.document();
             let snapshot = self.document_host.fresh_rows(self.read);
             self.document_host.read_rows(self.read, false, |rows| {
@@ -899,7 +976,7 @@ impl Pass<'_> {
                     });
                     ancestors.push((slot, transform_can_map_axes));
                     if transform_can_map_axes
-                        || dom_node_of_row(&mut main_thread, document, &snapshot, slot) == Some(observation_root)
+                        || dom_node_of_row(&main_thread, document, &snapshot, slot) == Some(observation_root)
                     {
                         break;
                     }
@@ -951,7 +1028,7 @@ impl Pass<'_> {
         {
             return false;
         }
-        let mut main_thread = self.main_thread.borrow_mut();
+        let main_thread = self.main_thread.borrow_mut();
         // SAFETY: The target of an effect is a live element.
         let element = unsafe { NodeRef::from_cell(target.element.cast().as_ref(), &main_thread) };
         let document = element.document();
@@ -1020,7 +1097,7 @@ impl Pass<'_> {
                     continue;
                 };
                 if node_facts::kind_is_svg_box(kind) {
-                    let dom_node = dom_node_of_row(&mut main_thread, document, &snapshot, slot);
+                    let dom_node = dom_node_of_row(&main_thread, document, &snapshot, slot);
                     if !query.can_include_svg_descendants
                         || !dom_node.is_some_and(|node| {
                             is_svg_element(node) && !svg_element_can_be_painted_elsewhere(&main_thread, node)
@@ -1060,7 +1137,7 @@ impl Pass<'_> {
                         || style_queries::is_sticky_position(style)
                         || style_queries::handle_value(&style.effects().filter.filter_list).is_some()
                 }) || self
-                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&mut main_thread, document, &snapshot, slot));
+                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&main_thread, document, &snapshot, slot));
                 if can_move_or_expand_paint {
                     // NB: A transform or filter outside a clip can bring its paint into view. A later, outer clip
                     //     can still prove that the entire transformed or filtered subtree remains offscreen.
@@ -1122,7 +1199,7 @@ fn svg_box_uses_its_bounding_box(
     let Some(style) = rows.node_style_if_live(slot) else {
         return true;
     };
-    let mut resource_in_user_space = |kind| {
+    let resource_in_user_space = |kind| {
         let mut child = rows.node_first_child_if_live(slot);
         while let Some(resource) = child {
             if rows.node_kind_if_live(resource) == Some(kind) {

@@ -11,7 +11,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{call_function_object, ordinary_create_from_constructor_of};
+use crate::runtime::abstract_operations::{
+    SYMBOL_SPECIES_GETTER, call_function_object, ordinary_create_from_constructor_of,
+};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
@@ -20,7 +22,7 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_native_function_class};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -69,7 +71,7 @@ impl SetConstructor {
             vm,
             realm,
             &PropertyKey::from(vm.well_known_symbols().species),
-            raw_native!(SetConstructor::symbol_species_getter),
+            SYMBOL_SPECIES_GETTER,
             None,
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -88,21 +90,25 @@ impl SetConstructor {
         vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&"Set"])
     }
 
-    // 24.2.1.1 Set ( [ iterable ] ), https://tc39.es/ecma262/#sec-set-iterable
-    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let iterable = vm.argument(0);
-
+    /// Steps 2 and 3 of `new Set(iterable)` with NewTarget, in the realm of the constructor.
+    pub(crate) fn create_set(vm: &Vm, realm: Gc<Realm>, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Set>> {
         // 2. Let set be ? OrdinaryCreateFromConstructor(NewTarget, "%Set.prototype%", « [[SetData]] »).
-        let set = ordinary_create_from_constructor_of(
+        // 3. Set set.[[SetData]] to a new empty List.
+        ordinary_create_from_constructor_of(
             vm,
             realm,
             new_target,
             Intrinsics::set_prototype,
             |defer_gc, prototype| Set::new(defer_gc, vm, realm, prototype),
-        )?;
+        )
+    }
 
-        // 3. Set set.[[SetData]] to a new empty List.
+    // 24.2.1.1 Set ( [ iterable ] ), https://tc39.es/ecma262/#sec-set-iterable
+    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        let realm = vm.current_realm().expect("a constructor runs in a realm");
+        let iterable = vm.argument(0);
+
+        let set = Self::create_set(vm, realm, new_target)?;
 
         // 4. If iterable is either undefined or null, return set.
         if iterable.is_nullish() {
@@ -143,12 +149,5 @@ impl SetConstructor {
 
         // b. If next is false, return set.
         Ok(set.upcast())
-    }
-
-    // 24.2.2.2 get Set [ @@species ], https://tc39.es/ecma262/#sec-get-set-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions can throw")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
     }
 }

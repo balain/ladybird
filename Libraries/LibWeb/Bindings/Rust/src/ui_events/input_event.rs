@@ -15,15 +15,19 @@ use libjs_rust::api::{MarkedVec, Trace, Vm};
 
 use super::ui_event::{UIEvent, UIEventData, UIEventInit};
 use crate::bindings::WebIdlResult;
+use crate::dom::event::AnyEvent;
+use libweb_rust::dom::bindings::EventRef;
 use libweb_rust::dom::bindings::{InputType, OnMainThreadByContract, PlatformInputEvent, UserInputEventType};
 use libweb_rust::dom::direct_getters::Field;
 use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::editing::composition;
 
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::static_range::StaticRange;
 use crate::html::data_transfer::DataTransfer;
 
@@ -50,13 +54,7 @@ pub(crate) struct InputEvent {
     target_ranges: Vec<Ref<StaticRange>>,
 }
 
-impl Inherits<UIEvent> for InputEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, ui_event) == 0;
-
-    fn parent(&self) -> &UIEvent {
-        &self.ui_event
-    }
-}
+inherits_event!(InputEvent, UIEvent, ui_event);
 
 impl Wrappable for InputEvent {}
 
@@ -168,45 +166,32 @@ pub(crate) unsafe extern "C" fn web_ui_events_create_input_event(
 }
 
 /// Creates the trusted input event of a user edit of `target`, a form control, whose inputType attribute is the
-/// interned string whose raw word is `input_type`, and whose data attribute is the string whose raw word is `data`,
-/// where `has_data`, and null otherwise, which the dispatch in libweb_rust calls through its event hooks.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_create_input_event(
+/// interned string `input_type`, and whose data attribute is `data`, for the dispatch in libweb_rust.
+pub(crate) fn create_input_event(
     target: &NodeCell,
-    input_type: usize,
-    has_data: bool,
-    data: usize,
-) -> NonNull<c_void> {
-    let (ui_event, user_input) =
-        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::Input, InputType::InsertText, false);
-    let data = has_data.then(|| {
-        // SAFETY: libweb_rust keeps the data alive for the call.
-        unsafe { Utf16String::from_raw_borrowed(data) }
-    });
-    // SAFETY: libweb_rust keeps the interned string alive for the call.
-    let input_type = unsafe { Utf16FlyString::from_raw_borrowed(input_type) };
-    InputEvent::create(
+    input_type: Utf16FlyString,
+    data: Option<&Utf16String>,
+) -> EventRef {
+    let (ui_event, _) =
+        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::Input, InputType::InsertText);
+    let event = InputEvent::create(
         Vm::of_this_thread(),
         ui_event,
-        data,
+        data.cloned(),
         // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
-        user_input.is_input_method_composing,
+        // SAFETY: libweb_rust dispatches events on the main thread.
+        composition::is_composing_in_document_of(unsafe { OnMainThreadByContract::new() }, target),
         input_type,
         None,
         core::iter::empty(),
-    )
-    .as_non_null()
-    .cast()
+    );
+    AnyEvent::from(event).event_ref()
 }
 
 /// Creates the trusted beforeinput event of user input `platform_event` that is to be fired at `target`, and sets the
 /// raw word of the interned name of its input type in it, which the dispatch in libweb_rust calls through its event
 /// hooks.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_create_beforeinput_event(
-    target: &NodeCell,
-    platform_event: &mut PlatformInputEvent,
-) -> NonNull<c_void> {
+pub(crate) fn create_beforeinput_event(target: &NodeCell, platform_event: &mut PlatformInputEvent) -> EventRef {
     let target_range = &platform_event.target_range;
     let target_range = match (
         Option::<NodeRef>::from(target_range.start_container),
@@ -221,12 +206,8 @@ pub(crate) extern "C" fn web_dom_create_beforeinput_event(
         )),
         _ => None,
     };
-    let (ui_event, user_input) = UIEvent::new_for_user_input::<InputEvent>(
-        target,
-        UserInputEventType::BeforeInput,
-        platform_event.input_type,
-        false,
-    );
+    let (ui_event, user_input) =
+        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::BeforeInput, platform_event.input_type);
     platform_event.input_type_name = user_input.input_type_name;
     let data = platform_event.has_data.then(|| {
         // SAFETY: libweb_rust keeps the data alive for the call.
@@ -234,15 +215,25 @@ pub(crate) extern "C" fn web_dom_create_beforeinput_event(
     });
     // SAFETY: The name of an input type lives as long as the process.
     let input_type = unsafe { Utf16FlyString::from_raw_borrowed(user_input.input_type_name) };
-    InputEvent::create(
+    let event = InputEvent::create(
         Vm::of_this_thread(),
         ui_event,
         data,
-        false,
+        // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
+        // true while a composition session is in progress, which is what the matching input event will report too.
+        platform_event.is_composition
+            // SAFETY: libweb_rust dispatches events on the main thread.
+            && composition::is_composing_in_document_of(unsafe { OnMainThreadByContract::new() }, target),
         input_type,
         None,
         target_range.into_iter(),
-    )
-    .as_non_null()
-    .cast()
+    );
+    let event = AnyEvent::from(event);
+    if platform_event.is_composition {
+        // https://w3c.github.io/input-events/#event-order-during-composition
+        // The beforeinput and input events:
+        // - Are not cancellable
+        event.core().set_cancelable(false);
+    }
+    event.event_ref()
 }

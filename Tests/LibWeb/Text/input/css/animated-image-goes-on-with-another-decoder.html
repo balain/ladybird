@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script src="animated-image-url.js"></script>
+<img id="image">
+<script>
+    promiseTest(async () => {
+        // NB: The compositor has up to eight frames of an image, so one with more needs a decoder all the time.
+        const framesHeld = 8;
+        const url = animatedImageURL(40);
+        image.src = url;
+        await waitForImageAnimationState(url, state => state.shownFrameIndex > 2);
+
+        internals.disconnectImageDecoder();
+
+        await waitForShownImageFrames(url, framesHeld + 3);
+        println("PASS: the image shows frames that another decoder gave");
+    });
+</script>

@@ -44,6 +44,7 @@
 #include <LibWebView/FetchController.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/Utilities.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebDriverBiDi.h>
 
 namespace WebView {
@@ -75,6 +76,46 @@ private:
     WeakPtr<BrowsingSession> m_session;
 };
 
+class SessionAuthenticationEntries final : public Web::Fetch::Engine::AuthenticationEntries {
+public:
+    explicit SessionAuthenticationEntries(BrowsingSession& session)
+        : m_session(session)
+    {
+    }
+
+    virtual void look_up(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer) override
+    {
+        Optional<u64> entry_id;
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            entry_id = session->authentication_store.entry_for_realm(*site, url, realm);
+        on_answer(entry_id);
+    }
+
+    // Navigating prompts for a navigation request, and no other fetch of this process has a user to prompt.
+    virtual Function<void()> prompt(Web::Fetch::Infrastructure::FetchParams const&, URL::URL const&, ByteString const&, Function<void(Optional<u64> entry_id)> on_complete) override
+    {
+        on_complete({});
+        return [] { };
+    }
+
+    virtual void store_url_credentials(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm) override
+    {
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            session->authentication_store.set_credentials(*site, url, realm, AuthenticationStore::credentials_of(url));
+    }
+
+private:
+    static Optional<Utf16String> top_level_site(Web::Fetch::Infrastructure::FetchParams const& fetch_params)
+    {
+        auto network_isolation_key = Web::Fetch::Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        return network_isolation_key.map([](auto const& key) { return key.top_level_site; });
+    }
+
+    WeakPtr<BrowsingSession> m_session;
+};
+
 }
 
 Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
@@ -83,6 +124,7 @@ Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = make_ref_counted<SessionKnownHSTSHostProvider>(session),
+            .authentication_entries = make_ref_counted<SessionAuthenticationEntries>(session),
             .preflight_cache = make_ref_counted<Web::Fetch::Infrastructure::PreflightCache>(),
         };
         auto engine = make<Web::Fetch::Fetching::FetchEngine>(ui_process_network_activity_observers(), make<Web::Fetch::Engine::FetchEngineRecords::Agent>());
@@ -94,6 +136,19 @@ Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
 NonnullRefPtr<NetworkLoader> NetworkLoader::create(ClientProvider client_provider, ContentBlocking content_blocking, MayReadLocalFile may_read_local_file)
 {
     return adopt_ref(*new NetworkLoader(move(client_provider), content_blocking, may_read_local_file));
+}
+
+NonnullRefPtr<NetworkLoader> NetworkLoader::create(BrowsingSession& session, ViewImplementation const* view, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client)
+{
+    auto content_blocking = Application::the().content_blocking_enabled() ? ContentBlocking::Enabled : ContentBlocking::Disabled;
+    auto performance_owner = view ? view->owner_view_id().value_or(view->view_id()) : Optional<u64> {};
+    auto network_loader = create(client_provider_for(session, performance_owner, move(frame), move(previous_client)), content_blocking, may_read_local_file);
+    if (Application::web_content_options().proxy_autoconfig_url.has_value())
+        network_loader->set_uses_proxy_autoconfig();
+    if (view && view->disk_cache_enabled_for_navigations_for_testing())
+        network_loader->set_disk_cache_enabled_for_testing();
+    network_loader->set_sites_without_content_blocking(Application::the().sites_without_content_blocking());
+    return network_loader;
 }
 
 NonnullRefPtr<Web::LoaderConfigSnapshot const> NetworkLoader::loader_config() const
@@ -122,7 +177,7 @@ NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession
         if (previous_client && sites.has_value() && previous_client->sites() == sites && previous_client->client().is_open()) {
             auto id = previous_client->client_id();
             auto instance = RequestServerManager::the().instance_for_client(id);
-            if (instance && &instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
+            if (instance && instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
                 return NonnullRefPtr { *previous_client };
         }
         return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
@@ -216,7 +271,7 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
             m_silent_auth_cookie_status = HTTP::Cookie::SameSiteStatus::CrossSite;
         request.set_same_site_context({ .status = *m_silent_auth_cookie_status, .is_top_level_navigation = false, .is_safe_method = request.same_site_context().is_safe_method });
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication());
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -340,7 +395,7 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
         return;
     }
     auto const& frame = m_extension_access.frame;
-    ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = request.web_request_document_url(), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = frame.inherited_url.has_value() ? frame.inherited_url : request.web_request_document_url(), .document_origin = frame.document_origin, .parent_document_url = frame.parent_document_url, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
     web_request.is_private = m_extension_access.is_private == IsPrivate::Yes;
     ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, move(load));
 }
@@ -373,7 +428,7 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
                 on_complete(false, {}, error, {});
                 return;
             }
-            auto headers = Web::response_headers_for_file(path, local_file.value().contents.size(), local_file.value().modified_time);
+            auto headers = Web::response_headers_for_file(path, local_file.value().contents.bytes(), local_file.value().modified_time);
             on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
             on_data_received(nullptr, Requests::ResponseData::from_bytes(local_file.value().contents));
             on_complete(true, {}, {}, {});
@@ -496,15 +551,12 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     //     2. Append record to request's client's fetch group's fetch records.
     // AD-HOC: A client another process hosts has its fetch group there.
 
-    // AD-HOC: The blob URL entry of request's URL is resolved when the fetch starts, from the session's store.
-    if (auto const& url = request->url(); url.scheme() == "blob"sv && session.blob_url_store) {
-        Optional<URL::BlobURLEntry::Token> token;
-        if (auto const& entry = url.blob_url_entry(); entry.has_value()) {
-            if (auto const* blob = entry->object.get_pointer<URL::BlobURLEntry::Blob>())
-                token = blob->token;
-        }
-        auto url_string = Utf16String::from_utf8(url.serialize(URL::ExcludeFragment::Yes));
-        fetch_params->set_blob_url_entry(session.blob_url_store->resolve(url_string, token, &controller->m_blob_content_script_precursor));
+    auto& url_list = request->url_list();
+    for (size_t i = 0; i < url_list.size(); ++i) {
+        if (i == 0)
+            fetch_params->set_blob_url_entry(rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i], &controller->m_blob_content_script_precursor));
+        else
+            (void)rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i]);
     }
 
     // 17. Run main fetch given fetchParams.

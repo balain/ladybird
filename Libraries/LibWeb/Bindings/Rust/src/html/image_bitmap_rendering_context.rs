@@ -42,6 +42,7 @@ pub(crate) struct ImageBitmapRenderingContext {
     origin_clean: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-alpha
     #[gc(untraced)]
+    #[expect(dead_code, reason = "FIXME: Paint the output bitmap as opaque if this is false.")]
     alpha: bool,
 }
 
@@ -92,9 +93,7 @@ impl ImageBitmapRenderingContext {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-imagebitmaprenderingcontext-canvas
     pub(crate) fn canvas(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<HTMLCanvasElementOrOffscreenCanvas> {
         // The canvas attribute must return the value it was initialized to when the object was created.
-        Ok(HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(
-            self.canvas.element_wrapper(cx.realm()),
-        ))
+        Ok(self.canvas.wrapper(cx.realm()))
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-imagebitmaprenderingcontext-transferfromimagebitmap
@@ -170,16 +169,16 @@ impl ImageBitmapRenderingContext {
         }
     }
 
-    /// Whether the bitmap mode is blank.
-    pub(crate) fn is_blank(&self) -> bool {
-        matches!(*self.bitmap_mode.borrow(), BitmapMode::Blank)
+    /// The frame of the output bitmap in valid mode, which is None for an output bitmap without bitmap data, or None in
+    /// blank mode.
+    pub(crate) fn valid_output_bitmap(&self) -> Option<Option<ImageFrameHandle>> {
+        match &*self.bitmap_mode.borrow() {
+            BitmapMode::Valid(frame) => Some(frame.clone()),
+            BitmapMode::Blank => None,
+        }
     }
 
     pub(crate) fn origin_clean(&self) -> bool {
         self.origin_clean.get()
-    }
-
-    pub(crate) fn alpha(&self) -> bool {
-        self.alpha
     }
 }

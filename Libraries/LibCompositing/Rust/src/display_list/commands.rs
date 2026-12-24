@@ -68,10 +68,12 @@ pub enum DisplayListCommandType {
     Canvas2DClearCanvas,
     Canvas2DPutImageFrame,
     Canvas2DPutPixels,
+    Canvas2DSolidFillPath,
+    Canvas2DSolidStrokePath,
 }
 ffi_enum_bytes!(DisplayListCommandType as u8);
 
-pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutPixels as usize + 1;
+pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DSolidStrokePath as usize + 1;
 
 impl DisplayListCommandType {
     pub fn from_u8(value: u8) -> Option<Self> {
@@ -583,7 +585,9 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::CompositorBlockingWheelEventRegion => visitor.visit::<CompositorBlockingWheelEventRegion>(),
         T::PaintScrollBar => visitor.visit::<PaintScrollBar>(),
         T::CompositorNestedContextWheelRegion => visitor.visit::<CompositorNestedContextWheelRegion>(),
+        T::Canvas2DSolidFillPath => visitor.visit::<Canvas2DSolidFillPath>(),
         T::Canvas2DFillPath => visitor.visit::<Canvas2DFillPath>(),
+        T::Canvas2DSolidStrokePath => visitor.visit::<Canvas2DSolidStrokePath>(),
         T::Canvas2DStrokePath => visitor.visit::<Canvas2DStrokePath>(),
         T::Canvas2DDrawGlyphRuns => visitor.visit::<Canvas2DDrawGlyphRuns>(),
         T::Canvas2DClearRect => visitor.visit::<Canvas2DClearRect>(),
@@ -634,6 +638,8 @@ pub struct DrawGlyphRun {
     pub glyph_bounding_rect: IntRect,
     pub translation: FloatPoint,
     pub scale: f32,
+    /// How much the glyphs and their positions are drawn narrower than they are shaped.
+    pub horizontal_scale: f32,
     pub color: Color,
     pub orientation: GlyphRunOrientation,
     pub font_smoothing: u8,
@@ -646,6 +652,7 @@ display_list_record_fields!(DrawGlyphRun {
     glyph_bounding_rect,
     translation,
     scale = 1.0,
+    horizontal_scale = 1.0,
     color,
     orientation,
     font_smoothing
@@ -929,7 +936,7 @@ impl DisplayListCommand for PaintLinearGradient {
 #[repr(C)]
 pub struct PaintOuterBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub device_content_rect: IntRect,
     pub content_corner_radii: CornerRadii,
     pub shadow_rect: IntRect,
@@ -947,7 +954,7 @@ display_list_record_fields!(PaintOuterBoxShadow {
 impl DisplayListCommand for PaintOuterBoxShadow {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintOuterBoxShadow;
     fn bounding_rect(&self) -> Option<IntRect> {
-        let blur_margin = i64::from(self.blur_radius) * 2;
+        let blur_margin = i64::from((self.blur_radius * 2.0).ceil() as i32);
         let rect = self.shadow_rect;
         Some(int_rect_of_edges_within_record_bounds_limit(
             i64::from(rect.x) - blur_margin,
@@ -962,7 +969,7 @@ impl DisplayListCommand for PaintOuterBoxShadow {
 #[repr(C)]
 pub struct PaintInnerBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub device_content_rect: IntRect,
     pub content_corner_radii: CornerRadii,
     pub outer_shadow_rect: IntRect,
@@ -994,7 +1001,7 @@ impl DisplayListCommand for PaintInnerBoxShadow {
 #[repr(C)]
 pub struct PaintPathBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub spread_distance: f32,
     pub offset: FloatPoint,
     pub shape_path_bounding_rect: FloatRect,
@@ -1029,7 +1036,7 @@ impl DisplayListCommand for PaintPathBoxShadow {
         } else {
             self.spread_distance.max(0.0)
         };
-        let margin = spread_reach.ceil() as i64 + i64::from(self.blur_radius) * 2;
+        let margin = spread_reach.ceil() as i64 + i64::from((self.blur_radius * 2.0).ceil() as i32);
         let left = i64::from(shape_rect.x) - margin + self.offset.x.floor() as i64;
         let top = i64::from(shape_rect.y) - margin + self.offset.y.floor() as i64;
         Some(int_rect_of_edges_within_record_bounds_limit(
@@ -1048,7 +1055,7 @@ pub struct TextShadowLayer {
     pub offset: FloatPoint,
     // Added to the glyph run's rect, which is the rotation pivot of vertical text.
     pub rounded_offset: IntPoint,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub color: Color,
 }
 display_list_record_fields!(TextShadowLayer {
@@ -1069,6 +1076,8 @@ pub struct PaintTextShadow {
     pub rect: IntRect,
     pub translation: FloatPoint,
     pub scale: f32,
+    /// How much the glyphs and their positions are drawn narrower than they are shaped.
+    pub horizontal_scale: f32,
     pub orientation: GlyphRunOrientation,
     pub font_smoothing: u8,
 }
@@ -1080,6 +1089,7 @@ display_list_record_fields!(PaintTextShadow {
     rect,
     translation,
     scale = 1.0,
+    horizontal_scale = 1.0,
     orientation,
     font_smoothing
 });
@@ -1707,6 +1717,23 @@ display_list_record_fields!(Canvas2DCompositing {
     shadow
 });
 
+/// A solid color composited source-over, without a filter or shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DSolidFillPath {
+    pub path_data: DisplayListDataSpan,
+    pub color: Color,
+    pub global_alpha: f32,
+    pub winding_rule: WindingRule,
+}
+display_list_record_fields!(Canvas2DSolidFillPath {
+    path_data,
+    color,
+    global_alpha = 1.0,
+    winding_rule
+});
+display_list_command_drawing_no_known_rect!(Canvas2DSolidFillPath);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Canvas2DFillPath {
@@ -1722,6 +1749,29 @@ display_list_record_fields!(Canvas2DFillPath {
     compositing
 });
 display_list_command_drawing_no_known_rect!(Canvas2DFillPath);
+
+/// An undashed stroke of a solid color composited source-over, without a filter or shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DSolidStrokePath {
+    pub path_data: DisplayListDataSpan,
+    pub color: Color,
+    pub global_alpha: f32,
+    pub thickness: f32,
+    pub cap_style: CapStyle,
+    pub join_style: JoinStyle,
+    pub miter_limit: f32,
+}
+display_list_record_fields!(Canvas2DSolidStrokePath {
+    path_data,
+    color,
+    global_alpha = 1.0,
+    thickness,
+    cap_style,
+    join_style,
+    miter_limit
+});
+display_list_command_drawing_no_known_rect!(Canvas2DSolidStrokePath);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -1911,8 +1961,13 @@ display_list_command_drawing_no_known_rect!(Canvas2DClearCanvas);
 pub struct Canvas2DPutImageFrame {
     pub frame_id: ImageFrameResourceId,
     pub position: IntPoint,
+    pub replaces_every_pixel_of_canvas: bool,
 }
-display_list_record_fields!(Canvas2DPutImageFrame { frame_id, position });
+display_list_record_fields!(Canvas2DPutImageFrame {
+    frame_id,
+    position,
+    replaces_every_pixel_of_canvas
+});
 display_list_command_drawing_no_known_rect!(Canvas2DPutImageFrame);
 
 /// The color space that the pixels of a context, and the colors of its commands, are in: the values of
@@ -1936,12 +1991,14 @@ pub struct Canvas2DPutPixels {
     pub position: IntPoint,
     pub size: IntSize,
     pub color_space: Canvas2DColorSpace,
+    pub replaces_every_pixel_of_canvas: bool,
 }
 display_list_record_fields!(Canvas2DPutPixels {
     pixels,
     position,
     size,
-    color_space
+    color_space,
+    replaces_every_pixel_of_canvas
 });
 display_list_command_drawing_no_known_rect!(Canvas2DPutPixels);
 

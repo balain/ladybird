@@ -1,5 +1,6 @@
 option(BUILD_SHARED_LIBS "Build shared libraries instead of static libraries" ON)
 
+option(ENABLE_ALLOCATION_TRACING "Record AK allocation lifetimes" OFF)
 option(ENABLE_COMPILETIME_FORMAT_CHECK "Enable compiletime format string checks" ON)
 option(ENABLE_UNDEFINED_SANITIZER "Enable undefined behavior sanitizer testing in gcc/clang" OFF)
 option(UNDEFINED_BEHAVIOR_IS_FATAL "Make undefined behavior sanitizer errors non-recoverable" OFF)
@@ -35,6 +36,7 @@ endif()
 
 option(ENABLE_GUI_TARGETS "Enable building GUI targets" ON)
 option(LADYBIRD_BUILD_QT "Build and bundle Qt with vcpkg on Linux" OFF)
+option(LADYBIRD_BUNDLED_QT "Qt is built for and shipped with Ladybird, as in the Flatpak, rather than the system's" OFF)
 option(ENABLE_INSTALL_HEADERS "Enable installing headers" ON)
 option(ENABLE_INSTALL_FREEDESKTOP_FILES "Enable installing .desktop and .service files" ${freedesktop_files_default})
 option(LADYBIRD_ENABLE_CPPTRACE "Enable use of cpptrace as the default library for stacktraces. If not available falls back to backtrace.h" ON)
@@ -72,6 +74,19 @@ set(LADYBIRD_PACKAGE_INSTALL_PREFIX "/opt/ladybird")
 option(ENABLE_ADDRESS_SANITIZER "Enable address sanitizer testing in gcc/clang" OFF)
 option(ENABLE_MEMORY_SANITIZER "Enable memory sanitizer testing in gcc/clang" OFF)
 option(ENABLE_THREAD_SANITIZER "Enable thread sanitizer testing in gcc/clang" OFF)
+
+# AK checks the running kernel's page size, including for cross-built
+# binaries and packages installed on a different Linux host.
+set(ladybird_allocator_supported OFF)
+if (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(ladybird_allocator_supported ON)
+endif()
+
+# Sanitizers need to observe allocations and frees through the system allocator.
+include(CMakeDependentOption)
+cmake_dependent_option(ENABLE_LADYBIRD_ALLOCATOR "Use LibAllocator for AK and Rust allocations" ON
+    "ladybird_allocator_supported;NOT ENABLE_ADDRESS_SANITIZER;NOT ENABLE_MEMORY_SANITIZER;NOT ENABLE_THREAD_SANITIZER" OFF)
+
 option(ENABLE_FUZZERS "Build fuzzing targets" OFF)
 option(ENABLE_FUZZERS_LIBFUZZER "Build fuzzers using Clang's libFuzzer" OFF)
 option(ENABLE_FUZZERS_OSSFUZZ "Build OSS-Fuzz compatible fuzzers" OFF)

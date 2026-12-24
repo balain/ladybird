@@ -6,6 +6,7 @@
 
 #include <LibGC/Heap.h>
 #include <LibURL/RustIntegration.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/NavigationSourceSnapshot.h>
@@ -60,26 +61,12 @@ GC::Ref<WindowProxy> RemoteWindow::window() const
     return *m_navigable->active_window_proxy();
 }
 
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-self
-GC::Ref<WindowProxy> RemoteWindow::self() const
-{
-    // The window, frames, and self getter steps are to return this's relevant realm.[[GlobalEnv]].[[GlobalThisValue]].
-    return window();
-}
-
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-frames
-GC::Ref<WindowProxy> RemoteWindow::frames() const
-{
-    // The window, frames, and self getter steps are to return this's relevant realm.[[GlobalEnv]].[[GlobalThisValue]].
-    return window();
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
 GC::Ref<Location> RemoteWindow::location()
 {
     // The Window object's location getter steps are to return this's Location object.
     if (!m_location)
-        m_location = GC::Heap::the().allocate<Location>(*this);
+        m_location = Location::create(*this);
     return *m_location;
 }
 
@@ -211,15 +198,22 @@ void RemoteWindow::focus()
     m_navigable->page().client().request_window_focus_of_remote_navigable(*current);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-blur
-void RemoteWindow::blur()
+static Optional<EnvironmentId> environment_of_another_shown_document_same_origin_with(EnvironmentSettingsObject const& settings)
 {
-    // The Window blur() method steps are to do nothing.
+    for (auto& navigable : all_local_navigables()) {
+        auto document = navigable.active_document();
+        if (!document || navigable.is_in_a_destroyed_subtree() || !document->origin().is_same_origin(settings.origin()))
+            continue;
+        auto const& document_settings = document->relevant_settings_object();
+        if (document_settings.id != settings.id)
+            return document_settings.id;
+    }
+    return {};
 }
 
-extern "C" void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
+extern "C" void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source);
 
-void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source)
+void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source)
 {
     Optional<CrossProcessId> source_navigable_id;
     // AD-HOC: The UI process takes the source only from a navigable this process hosts, so a source whose [[Window]] is
@@ -236,7 +230,7 @@ void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSet
         .serialize_with_transfer_result = move(*record),
         .target_origin = move(target_origin_value),
         .incumbent_settings_id = settings->id,
-        .source_origin = URL::RustIntegration::origin_from_ffi(*source_origin),
+        .same_origin_settings_id = environment_of_another_shown_document_same_origin_with(*settings),
         .source_navigable_id = source_navigable_id,
     };
     target->page().client().request_post_message_to_remote_navigable(*target, move(posted_message));
@@ -256,58 +250,6 @@ Vector<GC::Root<Navigable>> RemoteWindow::document_tree_child_navigables()
     // NB: The document's navigable containers are in the process hosting it, which replicates their content
     //     navigables to the navigable here.
     return navigable->document_tree_child_navigables();
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#document-tree-child-navigable-target-name-property-set
-GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> RemoteWindow::document_tree_child_navigable_target_name_property_set()
-{
-    // The document-tree child navigable target name property set of a Window object window is the return value of running these steps:
-
-    // 1. Let children be the document-tree child navigables of window's associated Document.
-    auto children = document_tree_child_navigables();
-
-    // 2. Let firstNamedChildren be an empty ordered set.
-    GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> first_named_children;
-
-    // 3. For each navigable of children:
-    for (auto const& navigable : children) {
-        // 1. Let name be navigable's target name.
-        // 2. If name is the empty string, then continue.
-        auto const& target_name = navigable->target_name();
-        if (target_name.is_empty())
-            continue;
-
-        auto name = Utf16FlyString::from_utf16(target_name.utf16_view());
-
-        // 3. If firstNamedChildren contains a navigable whose target name is name, then continue.
-        if (first_named_children.contains(name))
-            continue;
-
-        // 4. Append navigable to firstNamedChildren.
-        (void)first_named_children.set(name, *navigable);
-    }
-
-    // 4. Let names be an empty ordered set.
-    GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> names;
-
-    // 5. For each navigable of firstNamedChildren:
-    for (auto const& [name, navigable] : first_named_children) {
-        // 1. Let name be navigable's target name.
-        // 2. If navigable's active document's origin is same origin with window's relevant settings object's origin, then append name to names.
-        auto origin = navigable->active_document_origin();
-        if (origin.has_value() && origin->is_same_origin(this->origin())) {
-            names.set(name, navigable);
-            continue;
-        }
-
-        // NB: Browsers also expose cross-origin children whose target name matches their container's name content
-        //     attribute, as Window::document_tree_child_navigable_target_name_property_set() does.
-        if (auto container_name = navigable->container_name(); container_name.has_value() && *container_name == name)
-            names.set(name, navigable);
-    }
-
-    // 6. Return names.
-    return names;
 }
 
 }

@@ -38,7 +38,6 @@ use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::heap::Heap;
-use crate::gc::heap_function::HeapFunction;
 use crate::gc::root::{MarkedVec, Root, RootSet};
 use crate::gc::sweep::Sweep;
 use crate::gc::visitor::Visitor;
@@ -53,6 +52,7 @@ use crate::layout::function_object::{
     FunctionObject, NATIVE_FUNCTION_TABLE_CAPACITY, NATIVE_FUNCTION_TABLE_INDEX_MASK, NativeFunctionTableEntry,
     NativeFunctionType,
 };
+use crate::layout::member::{Member, NullableMember};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
@@ -86,6 +86,7 @@ use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFun
 use crate::runtime::object::NativeIntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
+use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::reference::Reference;
 use crate::runtime::regexp_prototype::RegexCache;
@@ -245,7 +246,7 @@ pub type HostPromiseRejectionTracker = fn(&Vm, Gc<Promise>, RejectionOperation);
 pub type HostCallJobCallback = fn(&Vm, Gc<JobCallback>, Value, &[Value]) -> ThrowCompletionOr<Value>;
 
 /// HostEnqueuePromiseJob ( job, realm ), which hosts may override.
-pub type HostEnqueuePromiseJob = fn(&Vm, Gc<HeapFunction>, Option<Gc<Realm>>);
+pub type HostEnqueuePromiseJob = fn(&Vm, PromiseJob, Option<Gc<Realm>>);
 
 /// HostMakeJobCallback ( callback ), which hosts may override.
 pub type HostMakeJobCallback = fn(&Vm, Gc<FunctionObject>) -> Gc<JobCallback>;
@@ -352,7 +353,7 @@ pub(crate) fn default_host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promis
     vm.promise_rejection_tracker(promise, operation);
 }
 
-pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     vm.enqueue_promise_job(job, realm);
 }
 
@@ -383,7 +384,7 @@ pub(crate) fn default_host_system_utc_epoch_nanoseconds(_: &Vm, _: &Object) -> S
 #[derive(Trace)]
 pub struct JobQueues {
     header: CellHeader,
-    promise_jobs: GcRefCell<VecDeque<Gc<HeapFunction>>>,
+    promise_jobs: GcRefCell<VecDeque<PromiseJob>>,
     finalization_registry_cleanup_jobs: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
     // Ephemerons must be visited during marking, not by the VM's root-gathering visitor.
     async_waits: GcRefCell<Vec<crate::runtime::async_wait::PendingWait>>,
@@ -610,6 +611,26 @@ fn key_concatenation_cache_index(lhs: u64, rhs: u64) -> usize {
     (((lhs >> 4) ^ (rhs >> 4).wrapping_mul(33)) as usize) & (KEY_CONCATENATION_CACHE_SIZE - 1)
 }
 
+/// The source, search string, replacement and result of a literal string replacement.
+/// All four references are weak. Discard them on every collection, before cells can
+/// move or their storage can be reused.
+#[derive(Default)]
+pub(crate) struct StringReplacementSlot {
+    pub(crate) key: Cell<[u32; 3]>,
+    pub(crate) result: NullableMember<PrimitiveString>,
+}
+
+const _: () = assert!(size_of::<StringReplacementSlot>() == 16);
+
+impl StringReplacementSlot {
+    pub(crate) fn compressed_key(strings: [Gc<PrimitiveString>; 3]) -> [u32; 3] {
+        strings.map(|string| Member::new(string).compressed())
+    }
+}
+
+// SAFETY: The VM clears all slots in remove_dead_strings_from_weak_caches().
+unsafe impl crate::gc::weak::SweptAfterCollection for StringReplacementSlot {}
+
 pub struct NumericStringCacheEntry {
     pub number: Cell<u64>,
     pub string: Cell<Option<Gc<PrimitiveString>>>,
@@ -627,6 +648,11 @@ pub struct CachedStrings {
     pub bigint: Gc<PrimitiveString>,
     pub function: Gc<PrimitiveString>,
     pub object_Object: Gc<PrimitiveString>,
+    pub object_Undefined: Gc<PrimitiveString>,
+    pub object_Null: Gc<PrimitiveString>,
+    pub object_String: Gc<PrimitiveString>,
+    pub object_Number: Gc<PrimitiveString>,
+    pub object_Boolean: Gc<PrimitiveString>,
 }
 
 macro_rules! define_well_known_symbols {
@@ -798,6 +824,7 @@ pub struct Vm {
     host_classes: RefCell<HostClassRegistry>,
     pub jit: JitState,
     pub code_flushing: CodeFlushing,
+    string_replacements: OnceCell<Box<[StringReplacementSlot]>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(Vm, head) == 0);
@@ -852,6 +879,8 @@ impl Vm {
                 execution_generation: Cell::new(0),
                 primitive_storage_cage_base: Cell::new(primitive_storage_cage_base),
                 heap_region_base: Cell::new(heap_region_base),
+                // SAFETY: LibGC sets up the card table before any heap and never moves it.
+                card_table: Cell::new(unsafe { libgc_api::capi::gc_card_table }),
                 native_function_table_data: Cell::new(native_function_table.as_ptr()),
                 debugger: Cell::new(core::ptr::null_mut()),
                 execution_context_stack_entries: Cell::new(Vec::<ExecutionContextStackEntry>::as_mut_ptr(
@@ -970,6 +999,7 @@ impl Vm {
             host_classes: RefCell::new(HostClassRegistry::default()),
             jit: JitState::new(JitOptions::from_environment()),
             code_flushing: CodeFlushing::new(CodeFlushingOptions::from_environment()),
+            string_replacements: OnceCell::new(),
         };
         // SAFETY: The caller provides storage for a Vm.
         unsafe { storage.write(vm) };
@@ -988,6 +1018,8 @@ impl Vm {
         let heap = unsafe { Heap::new(gather_roots, context, options.become_thread_default_heap) };
         // SAFETY: As above.
         unsafe { heap.register_sweep_callback(sweep, context) };
+        // SAFETY: As above.
+        unsafe { heap.register_before_timer_collection_callback(install_finished_compiles, context) };
         vm.head.stack_base.set(heap.stack_bounds().0);
         vm.head
             .native_stack_limit
@@ -1036,6 +1068,11 @@ impl Vm {
             bigint: create_interned("bigint"),
             function: create_interned("function"),
             object_Object: create_interned("[object Object]"),
+            object_Undefined: create_interned("[object Undefined]"),
+            object_Null: create_interned("[object Null]"),
+            object_String: create_interned("[object String]"),
+            object_Number: create_interned("[object Number]"),
+            object_Boolean: create_interned("[object Boolean]"),
         });
 
         let _ = self.well_known_symbols.set(WellKnownSymbols::create(self));
@@ -2018,6 +2055,12 @@ impl Vm {
             .borrow_mut()
             .fill_with(CharactersToAtomCacheEntry::default);
         self.json_parse_cache.remove_dead_strings(sweep);
+        if let Some(slots) = self.string_replacements.get() {
+            for slot in slots {
+                slot.key.set([0; 3]);
+                slot.result.set(None);
+            }
+        }
         for entry in self.key_concatenation_cache.iter() {
             entry.lhs.set(0);
             entry.rhs.set(0);
@@ -2052,6 +2095,7 @@ impl Vm {
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
         self.construct_shape_cache.remove_dead_entries(sweep);
+        self.json_stringify_cache.remove_dead_entries();
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
     }
@@ -2262,13 +2306,13 @@ impl Vm {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };
-            let _ = HeapFunction::call(job, self);
+            let _ = job.run(self);
         }
         self.running_promise_jobs.set(false);
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob
-    pub fn enqueue_promise_job(&self, job: Gc<HeapFunction>, _realm: Option<Gc<Realm>>) {
+    pub fn enqueue_promise_job(&self, job: PromiseJob, _realm: Option<Gc<Realm>>) {
         // An implementation of HostEnqueuePromiseJob must conform to the requirements in 9.5 as well as the following:
         // - FIXME: If realm is not null, each time job is invoked the implementation must perform implementation-defined steps such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
         // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
@@ -2494,6 +2538,29 @@ impl Vm {
         &self.json_parse_cache
     }
 
+    /// Reuse literal substitutions in long strings. The table is lazy and cleared at every collection.
+    pub(crate) fn string_replacement_slots(
+        &self,
+        string: Gc<PrimitiveString>,
+        search: Gc<PrimitiveString>,
+        replacement: Gc<PrimitiveString>,
+    ) -> &[StringReplacementSlot] {
+        const SLOT_COUNT: usize = 1024;
+        const WAYS: usize = 4;
+        let slots = self.string_replacements.get_or_init(|| {
+            let mut slots = Vec::with_capacity(SLOT_COUNT);
+            slots.resize_with(SLOT_COUNT, StringReplacementSlot::default);
+            slots.into_boxed_slice()
+        });
+        let hash = crate::runtime::primitive_string::u64_hash(
+            (string.as_ptr().addr() as u64)
+                ^ (search.as_ptr().addr() as u64).rotate_left(21)
+                ^ (replacement.as_ptr().addr() as u64).rotate_left(42),
+        );
+        let first = hash as usize % (SLOT_COUNT / WAYS) * WAYS;
+        &slots[first..first + WAYS]
+    }
+
     pub fn json_stringify_cache(&self) -> &JsonStringifyCache {
         &self.json_stringify_cache
     }
@@ -2556,7 +2623,7 @@ impl Vm {
     }
 
     /// push_execution_context_checking_stack_space() of a suspended context that resumes, such as that of a generator.
-    #[inline]
+    #[inline(always)]
     pub fn push_resumed_execution_context_checking_stack_space(
         &self,
         context: NonNull<ExecutionContext>,
@@ -2840,6 +2907,15 @@ unsafe extern "C" fn gather_roots(context: *mut c_void, visitor: *mut GCVisitor)
     vm.gather_roots(&mut visitor);
 }
 
+/// Installs the compiles that finished since JavaScript last ran, before a collection that a timer starts. A compile
+/// job keeps every cell its snapshot refers to alive, which can be the whole document of a frame that went away, and
+/// nothing else would finish the job of a page that went quiet. Installed code lets go of realms that died.
+unsafe extern "C" fn install_finished_compiles(context: *mut c_void) {
+    // SAFETY: The callback was registered with the VM as its context.
+    let vm = unsafe { &*context.cast::<Vm>() };
+    crate::jit::tier_up::install_finished_compiles(vm);
+}
+
 unsafe extern "C" fn sweep(context: *mut c_void) {
     // SAFETY: The sweep callback was registered with the VM as its context.
     let vm = unsafe { &*context.cast::<Vm>() };
@@ -2851,6 +2927,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     if vm.heap.get().is_some_and(Heap::is_returning_memory_to_system) {
         crate::source_text::park_all_source_texts();
         vm.regex_cache.clear();
+        vm.json_parse_cache.release_idle_memory();
         ak::release_idle_thread_memory();
     } else {
         crate::source_text::park_idle_source_texts();

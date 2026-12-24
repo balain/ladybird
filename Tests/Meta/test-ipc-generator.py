@@ -613,12 +613,22 @@ class TestIPCRustGenerator(unittest.TestCase):
         self.assertEqual(rust_type("Vector<Optional<i64>>"), "::std::vec::Vec<::std::option::Option<i64>>")
         self.assertEqual(rust_type("Array<u8, 16>"), "[u8; 16]")
         self.assertEqual(rust_type("Web::PageId"), "crate::ipc_types::Web_PageId")
+        self.assertEqual(rust_type("NonnullRefPtr<Test::Value>"), "crate::ipc_types::Test_Value")
         self.assertEqual(rust_type("Optional<AK::Duration>"), "::std::option::Option<::ak::time::Duration>")
         self.assertEqual(rust_type("MonotonicTime"), "::ak::time::MonotonicTime")
         self.assertEqual(rust_type("UnixDateTime"), "::ak::time::UnixDateTime")
         generated = self.generate("endpoint Test { update(Vector<Optional<i64>> values, u32 type) =| }")
         self.assertIn("pub values: ::std::vec::Vec<::std::option::Option<i64>>", generated)
         self.assertIn("pub r#type: u32", generated)
+
+    def test_channel_ends_name_the_endpoint_that_their_holder_receives(self) -> None:
+        contents = "endpoint Test { connect(Optional<IPC::ChannelEnd<AudioServerEndpoint>> end) =| }"
+        header, _ = generate_files(contents)
+        self.assertIn("#include <LibIPC/ChannelEnd.h>\n\nclass AudioServerEndpoint;\n", header)
+        magic = parse("endpoint AudioServer { }").endpoints[0].magic
+        self.assertEqual(rust_type("IPC::ChannelEnd<AudioServerEndpoint>"), f"::libipc_rust::ChannelEnd<{magic}>")
+        with self.assertRaises(RuntimeError):
+            rust_type("IPC::ChannelEnd<AudioServer>")
 
     def test_unmapped_types_are_rejected(self) -> None:
         for cpp_type in [

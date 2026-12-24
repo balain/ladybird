@@ -43,10 +43,8 @@ public:
     template<typename ClientType, typename... ClientArguments>
     static ErrorOr<ProcessAndClient<ClientType>> spawn(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, ClientArguments&&... client_arguments);
 
-    struct ProcessAndTransport;
-
-    // For a helper that serves another process: The caller hands the transport over instead of connecting to it.
-    static ErrorOr<ProcessAndTransport> spawn_with_transport(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output);
+    // For a helper that serves another process, which has the other end of the helper's startup channel.
+    static ErrorOr<Process> spawn_with_startup_channel(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, IPC::TransportHandle const& helper_end);
 
     // For a helper that is not connected to over IPC, such as one that reports through its output and exits.
     static ErrorOr<Core::Process> spawn_without_transport(ProcessType, Core::ProcessSpawnOptions const&);
@@ -92,6 +90,9 @@ public:
             return *m_process;
         return {};
     }
+#if defined(LADYBIRD_PGO_GENERATE)
+    Optional<Core::Process> take_core_process(Badge<ProcessManager>) { return exchange(m_process, {}); }
+#endif
     ErrorOr<void> terminate(Core::Process::TerminationMode) const;
     u64 child_id() const { return m_child_id; }
     void did_register(Badge<ProcessManager>, u64 child_id);
@@ -112,12 +113,11 @@ public:
     static ErrorOr<Core::SocketHandle> create_ipc_socket(ByteString const& socket_path);
 
 private:
-    struct ProcessAndIPCTransport {
+    struct ProcessAndOutputCapture {
         Core::Process process;
-        NonnullOwnPtr<IPC::Transport> transport;
         ProcessOutputCapture output_capture;
     };
-    static ErrorOr<ProcessAndIPCTransport> spawn_and_connect_to_process(ProcessType, Core::ProcessSpawnOptions const& options, bool capture_output);
+    static ErrorOr<ProcessAndOutputCapture> spawn_process(ProcessType, Core::ProcessSpawnOptions const& options, bool capture_output, IPC::TransportHandle const& helper_end);
 
     OwnPtr<CrashReport> m_crash_report;
     ByteString m_saved_crash_report_name;
@@ -150,15 +150,12 @@ struct Process::ProcessAndClient {
     NonnullRefPtr<ClientType> client;
 };
 
-struct Process::ProcessAndTransport {
-    Process process;
-    NonnullOwnPtr<IPC::Transport> transport;
-};
-
 template<typename ClientType, typename... ClientArguments>
 ErrorOr<Process::ProcessAndClient<ClientType>> Process::spawn(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, ClientArguments&&... client_arguments)
 {
-    auto [core_process, transport, output_capture] = TRY(spawn_and_connect_to_process(type, options, capture_output));
+    auto channel = TRY(IPC::TransportHandle::create_pair());
+    auto transport = TRY(channel.first.create_transport());
+    auto [core_process, output_capture] = TRY(spawn_process(type, options, capture_output, channel.second));
 
     // NB: Create the record first, so that a failure below ends the helper rather than leaving it running untracked.
     Process process { type, nullptr, move(core_process) };

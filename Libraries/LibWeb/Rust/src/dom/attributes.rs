@@ -18,6 +18,7 @@
 //! change steps for the attribute's name, has nothing to do in C++. What is left of the attribute change steps is done here: the collection and tree versions, and, for an element the style
 //! engine does not see, the steps for its id and its classes, which are core state.
 
+use crate::dom::entry_node::EntryNode;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -63,11 +64,13 @@ use super::qualified_name::LOCAL_NAME_IS_CLASS;
 use super::qualified_name::LOCAL_NAME_IS_ID;
 use super::qualified_name::LOCAL_NAME_IS_NAME;
 use super::qualified_name::LOCAL_NAME_IS_SLOT;
+use super::qualified_name::LOCAL_NAME_REFLECTS_ARIA_ELEMENTS;
 use super::qualified_name::QualifiedNameImpl;
 use super::slots;
 use super::slots::IsSlotName;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
+use super::strings::StringField;
 use super::strings::ascii_lowercase_short_raw;
 use super::strings::raw_strings_equal;
 use super::strings::string_hash;
@@ -81,7 +84,9 @@ use crate::css::declaration_block::DeclarationBlock;
 use crate::css::style::dom_inputs;
 use crate::dom::element::as_element;
 use crate::editing::history;
+use crate::html::attr_associated::aria_attribute_change_steps;
 use crate::html::custom_element_reactions::enqueue_an_attribute_changed_callback_reaction;
+use crate::html::html_element;
 use crate::html::input_attributes;
 use crate::html::named_properties;
 use crate::html::named_properties::ChangedAttribute;
@@ -147,12 +152,14 @@ impl<'a> LookupName<'a> {
         }
     }
 
-    /// The name as a string, which the attribute appended under it is created with.
-    fn to_utf16_string(self) -> ak::Utf16String {
+    /// The interned local name to use when the lookup missed.
+    fn intern(self) -> ak::Utf16FlyString {
         match self {
-            // SAFETY: The raw word is that of a live string, or a short string in place, which holds no reference.
-            Self::Exact(raw) => unsafe { ak::Utf16String::from_raw_borrowed(raw) },
-            Self::Lowercased(name) => name.to_utf16_string().to_ascii_lowercase(),
+            // SAFETY: The caller lends the name for the lookup, including the append on a miss.
+            Self::Exact(raw) => fly_string_of(unsafe { BorrowedString::from_raw(raw) }),
+            Self::Lowercased(name) => {
+                ak::Utf16FlyString::from_utf16_string(&name.to_utf16_string().to_ascii_lowercase())
+            }
         }
     }
 }
@@ -227,6 +234,25 @@ pub(crate) fn get_an_attribute_by_name(
     find_by_qualified_name(main_thread, element, name)
 }
 
+/// What `read` makes of the value of the changed attribute `name`, if `element` still has it.
+pub(crate) fn changed_attribute_value<R>(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    read: impl FnOnce(&StringField) -> R,
+) -> Option<R> {
+    let element = as_element(main_thread, element);
+    element
+        .attributes()
+        .iter()
+        .find(|attribute| {
+            attribute.name().local_name().raw_identity() == name.local_name().raw_identity()
+                && attribute.name().namespace().map(|namespace| namespace.raw_identity())
+                    == name.namespace().map(|namespace| namespace.raw_identity())
+        })
+        .map(|attribute| read(attribute.value()))
+}
+
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-namespace
 /// The namespace and the local name are interned strings.
 #[inline(always)]
@@ -286,30 +312,6 @@ pub(super) fn change_an_attribute(
     release_qualified_name(main_thread, name);
 }
 
-/// https://dom.spec.whatwg.org/#concept-element-attributes-append
-/// https://dom.spec.whatwg.org/#concept-create-attribute
-/// `local_name`, `prefix` and `namespace_uri` are raw words of live strings, 0 for a null prefix or namespace.
-fn append_an_attribute(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    local_name: usize,
-    prefix: usize,
-    namespace_uri: usize,
-    value: ak::Utf16String,
-) {
-    // NB: A qualified name is made of interned strings, which script's strings may not be yet.
-    let intern = |raw: usize| {
-        // SAFETY: The caller lends the strings for the call.
-        (raw != 0).then(|| ak::Utf16FlyString::from_utf16_string(&unsafe { ak::Utf16String::from_raw_borrowed(raw) }))
-    };
-    let (local_name, prefix, namespace_uri) = (intern(local_name), intern(prefix), intern(namespace_uri));
-    let raw = |string: &Option<ak::Utf16FlyString>| string.as_ref().map_or(0, ak::Utf16FlyString::raw_identity);
-    // SAFETY: The interned strings are live for the call.
-    let name = unsafe { qualified_name::ensure(main_thread, raw(&local_name), raw(&prefix), raw(&namespace_uri)) };
-    append_an_attribute_named(main_thread, element, name, value);
-    release_qualified_name(main_thread, name);
-}
-
 /// Makes room in the attribute list of `element` for `count` more attributes than it holds.
 pub(crate) fn reserve_attributes(element: NodeRef, count: usize) {
     element
@@ -335,6 +337,19 @@ pub(crate) fn append_an_attribute_with_interned_name(
     let name = unsafe { qualified_name::ensure(main_thread, local_name.raw_identity(), raw(prefix), raw(namespace)) };
     append_an_attribute_named(main_thread, element, name, value);
     release_qualified_name(main_thread, name);
+}
+
+/// Script can give a run of elements the same first attribute before inserting them.
+/// Share the list where only the collection and tree versions can have readers.
+fn can_skip_first_attribute_change_steps(element: NodeRef, name: &QualifiedNameImpl) -> bool {
+    let core = element.element_core().expect("only an element has attributes");
+    !core.data().has_allocation()
+        && !needs_steps_after_adoption(element.class_id().steps(), name)
+        // Only the ID and class checks work unchanged on an element with a parent.
+        && (element.parent().is_none() || name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0)
+        && !element.is_connected()
+        && element.core().style_node_id().is_none()
+        && adoption_is_unobserved(element)
 }
 
 /// Step 2.5 of cloning a single node, for the element `node` and its copy `copy`, which has no attributes.
@@ -394,18 +409,92 @@ fn append_an_attribute_named(
     name: NonNull<QualifiedNameImpl>,
     value: ak::Utf16String,
 ) {
-    // NB: The value is held for the steps, which can take the attribute out of the list.
-    let new_value = value.clone();
-
     // 1. Append attribute to element's attribute list.
-    // NB: The list takes a reference to the name of its own.
-    // SAFETY: The caller holds a reference to the name's parts.
-    append_to_attribute_list(element, hold_qualified_name(unsafe { name.as_ref() }), value);
+    // SAFETY: The caller holds the name for the change steps.
+    let parts = unsafe { name.as_ref() };
+    let skip_change_steps = can_skip_first_attribute_change_steps(element, parts);
+    append_named_to_list(main_thread, element, parts, &value, skip_change_steps);
 
     // 2. Set attribute's element to element.
     // 3. Set attribute's node document to element's node document.
     // 4. Handle attribute changes for attribute with element, null, and attribute's value.
-    handle_attribute_changes(main_thread, element, name, None, Some(new_value.raw_identity()));
+    if skip_change_steps {
+        // The list supplies the ID and parsed classes. Collections may already have seen the element.
+        note_attribute_change(main_thread, element, parts.local_name_facts());
+    } else {
+        handle_attribute_changes(main_thread, element, name, None, Some(value.raw_identity()));
+    }
+}
+
+/// Look for a shared list before allocating one or making a private copy.
+/// Run any remaining steps after releasing the borrow of the document's cache.
+fn append_named_to_list(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    value: &ak::Utf16String,
+    skip_change_steps: bool,
+) {
+    let mut append = || {
+        append_to_attribute_list(element, hold_qualified_name(name), value.clone());
+        if skip_change_steps {
+            set_id_or_classes(main_thread, element, name, value.raw_identity());
+        }
+    };
+    // Don't share the list before steps that could set its ID, classes or inline style.
+    if !skip_change_steps
+        && (name.namespace().is_some()
+            || name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS | LOCAL_NAME_HAS_BASE_STEPS) != 0
+            || element.first_child().is_some())
+    {
+        return append();
+    }
+
+    let core = element.element_core().expect("only an element has attributes");
+    let new_attribute = || ParserAttribute {
+        name: NonNull::from(name),
+        value: value.clone(),
+    };
+    let attributes: &[ParserAttribute] = match core.attributes() {
+        [] if !core.data().has_allocation() => &[new_attribute()],
+        [first]
+            if core.data().is_shared()
+                && name_needs_no_attribute_changes_on_adoption(first.name().parts())
+                && core.data().inline_declarations().is_none() =>
+        {
+            &[
+                ParserAttribute {
+                    name: NonNull::from(first.name().parts()),
+                    value: first.value().to_utf16_string(),
+                },
+                new_attribute(),
+            ]
+        }
+        _ => return append(),
+    };
+    let key = shared_element_data_key(attributes);
+    if key == 0 {
+        return append();
+    }
+    let lists = super::document::shared_element_data_cache(element.document()).cast::<SharedElementDataCache>();
+    // SAFETY: No script runs and no other code borrows the cache during the append.
+    let Some(lists) = (unsafe { lists.as_mut() }) else {
+        return append();
+    };
+    if let Some((list, filter_bits, _)) = lists.find(key, attributes) {
+        // SAFETY: Nothing borrows the attributes through this element across the append.
+        unsafe { core.data().replace_shared(main_thread, list) };
+        add_to_subtree_name_filter(element, filter_bits);
+    } else {
+        append();
+        lists.remember(
+            main_thread,
+            key,
+            core,
+            attributes,
+            name_needs_no_attribute_changes_on_adoption(name),
+        );
+    }
 }
 
 /// Appends an attribute named `name`, which the caller holds a reference to, whose value is `value`, to `element`, an
@@ -434,7 +523,7 @@ fn append_an_attribute_to_new_element(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     attribute: &ParserAttribute,
-    only_id_and_classes: bool,
+    skip_change_steps: bool,
 ) {
     debug_assert!(element.parent().is_none() && !element.is_connected());
     debug_assert!(element.core().style_node_id().is_none());
@@ -448,7 +537,7 @@ fn append_an_attribute_to_new_element(
     // 3. Set attribute's node document to element's node document.
     // 4. Handle attribute changes for attribute with element, null, and attribute's value.
     let raw = attribute.value.raw_identity();
-    if !only_id_and_classes {
+    if !skip_change_steps {
         handle_attribute_changes_of(
             main_thread,
             element,
@@ -459,6 +548,10 @@ fn append_an_attribute_to_new_element(
         );
         return;
     }
+    set_id_or_classes(main_thread, element, name, raw);
+}
+
+fn set_id_or_classes(main_thread: &mut MainThread<'_>, element: NodeRef, name: &QualifiedNameImpl, raw: usize) {
     let facts = name.local_name_facts();
     if facts & LOCAL_NAME_IS_ID != 0 {
         set_id(element, Some(raw));
@@ -625,6 +718,20 @@ fn handle_attribute_changes_of(
     {
         named_properties::element_id_or_name_changed(main_thread, element, ChangedAttribute::Name);
     }
+    // https://html.spec.whatwg.org/multipage/infrastructure.html#html-attribute-change-steps
+    // If element is not on a stack of open elements of an HTML parser, and either localName is id, or localName is
+    // name and element is an a element, then process internal resource links given element's node document.
+    // NB: An element still on the parser's stack is processed for too: popping it only processes the links whose
+    //     target it may be by its ID or name then, which a change before may have taken away from it.
+    if value_changed
+        && !has_namespace
+        && changed_element == ChangedElement::Any
+        && element.is_connected()
+        && (name_facts & LOCAL_NAME_IS_ID != 0
+            || (name_facts & LOCAL_NAME_IS_NAME != 0 && element.class_id().is_a(NodeClassId::HTMLAnchorElement)))
+    {
+        crate::html::link::process_internal_resource_links(main_thread, element.document());
+    }
     // NB: So do those that keep the element's classes, see set_classes(), after which the style engine hears of each
     //     class that joined or left them.
     if keeps_id_and_classes && value_changed && name_facts & LOCAL_NAME_IS_CLASS != 0 {
@@ -658,13 +765,7 @@ fn handle_attribute_changes_of(
             || (changed_element != ChangedElement::Any && base_steps_need_existing_element(parts)))
     {
         // NB: These were all the attribute change steps for the change.
-    } else if has_attribute_change_steps(
-        has_own_steps,
-        element.class_id().is_a(NodeClassId::HTMLElement),
-        has_namespace,
-        name_facts,
-        value_changed,
-    ) {
+    } else if has_attribute_change_steps(has_own_steps, has_namespace, name_facts, value_changed) {
         steps |= ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
     } else if value_changed && style_engine_hears {
         steps |= ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
@@ -696,6 +797,22 @@ fn handle_attribute_changes_of(
         );
     }
 
+    if !has_namespace
+        && name_facts & LOCAL_NAME_HAS_HTML_ELEMENT_STEPS != 0
+        && element.class_id().is_a(NodeClassId::HTMLElement)
+    {
+        // SAFETY: The caller holds a reference to the new value.
+        let borrowed_new_value = new_value.map(|new_value| unsafe { BorrowedString::from_raw(new_value) });
+        html_element::attribute_change_steps(
+            main_thread,
+            element,
+            parts,
+            borrowed_old_value.as_ref().map(BorrowedString::units),
+            borrowed_new_value.as_ref().map(BorrowedString::units),
+            value_changed,
+        );
+    }
+
     if steps & ATTRIBUTE_CHANGE_STEPS != 0 {
         if !value_changed {
             steps |= ATTRIBUTE_CHANGE_VALUE_IS_UNCHANGED;
@@ -713,6 +830,9 @@ fn handle_attribute_changes_of(
     //               class does, and a form-associated custom element.
     if class_has_steps || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0 {
         element_steps::run_attribute_change_steps(main_thread, element, parts, borrowed_old_value, value_changed);
+    }
+    if !has_namespace && name_facts & LOCAL_NAME_REFLECTS_ARIA_ELEMENTS != 0 {
+        aria_attribute_change_steps(main_thread, element, parts.local_name().raw_identity());
     }
     // NB: The DOMTokenLists of the reflected IDL attributes of an element that keeps them in its rarer extras follow
     //     the changes to the content attributes they reflect.
@@ -751,13 +871,17 @@ fn handle_attribute_changes_of(
         // NB: See append_an_attribute_to_new_element() for why no collection needs to hear of a change to a new element
         //     from the parser, and why its tree version stays.
         if changed_element == ChangedElement::Any {
-            let attribute_types = (name_steps & LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES) as u8;
-            if attribute_types != 0 {
-                collection_attributes_changed(main_thread, element, attribute_types);
-            }
-            bump_dom_tree_version(main_thread, element);
+            note_attribute_change(main_thread, element, name_steps);
         }
     }
+}
+
+fn note_attribute_change(main_thread: &mut MainThread<'_>, element: NodeRef, name_facts: u16) {
+    let attribute_types = (name_facts & LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES) as u8;
+    if attribute_types != 0 {
+        collection_attributes_changed(main_thread, element, attribute_types);
+    }
+    bump_dom_tree_version(main_thread, element);
 }
 
 /// Element::run_attribute_change_steps() updates spell checking for these names and the
@@ -928,7 +1052,7 @@ fn for_each_ascii_whitespace_separated_token<T: Copy + Into<u32>>(units: &[T], m
 /// # Safety
 ///
 /// `name` must be the raw word of a live string, which lives for the call.
-unsafe fn name_filter_bit(name: usize) -> u64 {
+pub(crate) unsafe fn name_filter_bit(name: usize) -> u64 {
     // SAFETY: Guaranteed by the caller.
     1 << (unsafe { string_hash(name) } % 64)
 }
@@ -965,8 +1089,7 @@ fn has_own_cxx_attribute_change_steps(element: NodeRef, name: &QualifiedNameImpl
     }
     // OPTIMIZATION: A class that lists the local names its steps act on has the subtree name filter bits of those
     //               names, so a change to an attribute whose bit it lacks skips the steps of the class, which do
-    //               nothing for it. Those of every element and every HTML element still run for it where they act on
-    //               it.
+    //               nothing for it. Those of every element still run for it where they act on it.
     let mask = class_id.cxx_attribute_change_name_mask();
     if mask & name.local_name_filter_bit() == 0 {
         return false;
@@ -980,15 +1103,9 @@ fn has_own_cxx_attribute_change_steps(element: NodeRef, name: &QualifiedNameImpl
 /// Whether the attribute change steps for a change to the attribute of an element whose name has the LOCAL_NAME_* facts
 /// `name_facts`, in a namespace where `has_namespace` says so, which changes its value where `value_changed` says so,
 /// do anything, which they do in C++: those of the element itself where `has_own_steps` says it has some, and those
-/// that every element, and every HTML element where `is_html_element` says it is one, has for the names they act on.
+/// that every element has for the names they act on.
 #[inline(always)]
-fn has_attribute_change_steps(
-    has_own_steps: bool,
-    is_html_element: bool,
-    has_namespace: bool,
-    name_facts: u16,
-    value_changed: bool,
-) -> bool {
+fn has_attribute_change_steps(has_own_steps: bool, has_namespace: bool, name_facts: u16, value_changed: bool) -> bool {
     if has_own_steps {
         return true;
     }
@@ -996,17 +1113,15 @@ fn has_attribute_change_steps(
     if has_namespace {
         return true;
     }
-    has_base_attribute_change_steps(name_facts, is_html_element, value_changed)
+    has_base_attribute_change_steps(name_facts, value_changed)
 }
 
-/// Whether the attribute change steps of every element, or of every HTML element where `is_html_element` says so, do
-/// something for a change to an attribute without a namespace whose name has the LOCAL_NAME_* facts `name_facts`, which
-/// changes its value where `value_changed` says so.
+/// Whether the attribute change steps of every element do something in C++ for a change to an attribute without a
+/// namespace whose name has the LOCAL_NAME_* facts `name_facts`, which changes its value where `value_changed` says so.
 #[inline(always)]
-fn has_base_attribute_change_steps(name_facts: u16, is_html_element: bool, value_changed: bool) -> bool {
+fn has_base_attribute_change_steps(name_facts: u16, value_changed: bool) -> bool {
     name_facts & LOCAL_NAME_HAS_BASE_STEPS != 0
         || (value_changed && name_facts & LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE != 0)
-        || (is_html_element && name_facts & LOCAL_NAME_HAS_HTML_ELEMENT_STEPS != 0)
 }
 
 /// The index of the attribute the element has whose qualified name is `qualified_name`, or -1 for none, for the C++ of
@@ -1017,9 +1132,8 @@ fn has_base_attribute_change_steps(name_facts: u16, is_html_element: bool, value
 /// The element must be live, `qualified_name` the raw word of a live string, and the call must be made on the main
 /// thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_get_an_attribute_by_name(element: &NodeCell, qualified_name: usize) -> isize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_dom_get_an_attribute_by_name(element: EntryNode<'_>, qualified_name: usize) -> isize {
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The string is live for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     get_an_attribute_by_name(&mut main_thread, element, qualified_name).map_or(-1, |index| index as isize)
@@ -1034,12 +1148,11 @@ pub unsafe extern "C" fn rust_dom_get_an_attribute_by_name(element: &NodeCell, q
 /// interned string, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_get_an_attribute_by_namespace_and_local_name(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     namespace_uri: usize,
     local_name: usize,
 ) -> isize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The strings are live for the call.
     let (namespace_uri, local_name) = unsafe {
         (
@@ -1077,8 +1190,14 @@ pub(super) fn set_attribute(
     // 6. Set attribute to the result of creating an attribute given this's node document, qualifiedName, null, null,
     //    and verifiedValue.
     // 7. Append attribute to this.
-    let local_name = qualified_name.to_utf16_string();
-    append_an_attribute(main_thread, element, local_name.raw_identity(), 0, 0, verified_value);
+    append_an_attribute_with_interned_name(
+        main_thread,
+        element,
+        &qualified_name.intern(),
+        None,
+        None,
+        verified_value,
+    );
 }
 
 /// `qualified_name` in ASCII lowercase where the element is in the HTML namespace and its node document is an HTML
@@ -1091,34 +1210,31 @@ pub(super) fn qualified_name_to_set(element: NodeRef, qualified_name: &ak::Utf16
     qualified_name.to_ascii_lowercase()
 }
 
-/// "Set an attribute value". `local_name` is the raw word of a live interned string, `prefix` and `namespace_uri` those
-/// of live interned strings or 0.
+/// "Set an attribute value". `local_name`, `prefix` and `namespace_uri` are interned strings.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
 pub(crate) fn set_an_attribute_value(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    local_name: usize,
+    local_name: BorrowedString<'_>,
     value: ak::Utf16String,
-    prefix: usize,
-    namespace_uri: usize,
+    prefix: Option<BorrowedString<'_>>,
+    namespace_uri: Option<BorrowedString<'_>>,
 ) {
-    // SAFETY: The caller lends the strings for the call.
-    let (namespace_string, local_name_string) = unsafe {
-        (
-            (namespace_uri != 0).then(|| BorrowedString::from_raw(namespace_uri)),
-            BorrowedString::from_raw(local_name),
-        )
-    };
-
     // 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
-    let attribute =
-        get_an_attribute_by_namespace_and_local_name(main_thread, element, namespace_string, local_name_string);
+    let attribute = get_an_attribute_by_namespace_and_local_name(main_thread, element, namespace_uri, local_name);
 
     // 2. If attribute is null, create an attribute whose namespace is namespace, namespace prefix is prefix, local
     //    name is localName, value is value, and node document is element's node document, then append this attribute
     //    to element, and then return.
     let Some(index) = attribute else {
-        append_an_attribute(main_thread, element, local_name, prefix, namespace_uri, value);
+        append_an_attribute_with_interned_name(
+            main_thread,
+            element,
+            &fly_string_of(local_name),
+            prefix.map(fly_string_of).as_ref(),
+            namespace_uri.map(fly_string_of).as_ref(),
+            value,
+        );
         return;
     };
 
@@ -1135,16 +1251,22 @@ pub(crate) fn set_an_attribute_value(
 /// live interned strings or 0, `value` a reference to a string, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_set_an_attribute_value(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     local_name: usize,
     value: usize,
     prefix: usize,
     namespace_uri: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The caller passes its reference to the value.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+    let (mut main_thread, element) = element.enter();
+    // SAFETY: The caller passes its reference to the value, and lends the other strings for the call.
+    let (local_name, value, prefix, namespace_uri) = unsafe {
+        (
+            BorrowedString::from_raw(local_name),
+            ak::Utf16String::from_raw_owned(value),
+            (prefix != 0).then(|| BorrowedString::from_raw(prefix)),
+            (namespace_uri != 0).then(|| BorrowedString::from_raw(namespace_uri)),
+        )
+    };
     set_an_attribute_value(&mut main_thread, element, local_name, value, prefix, namespace_uri);
 }
 
@@ -1175,9 +1297,8 @@ pub(crate) fn remove_an_attribute_by_name(
 /// The element must be live, `qualified_name` the raw word of a live string, and the call must be made on the main
 /// thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_name(element: &NodeCell, qualified_name: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_name(element: EntryNode<'_>, qualified_name: usize) -> bool {
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The string is live for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     remove_an_attribute_by_name(&mut main_thread, element, qualified_name)
@@ -1213,12 +1334,11 @@ pub(crate) fn remove_an_attribute_by_namespace_and_local_name(
 /// interned string, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_namespace_and_local_name(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     namespace_uri: usize,
     local_name: usize,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The strings are live for the call.
     let (namespace_uri, local_name) = unsafe {
         (
@@ -1250,13 +1370,12 @@ pub(super) fn toggle_attribute(
         // 1. If force is not given or is true, then append the result of creating an attribute given this's node
         //    document and qualifiedName to this, and then return true.
         if force != Some(false) {
-            let local_name = qualified_name.to_utf16_string();
-            append_an_attribute(
+            append_an_attribute_with_interned_name(
                 main_thread,
                 element,
-                local_name.raw_identity(),
-                0,
-                0,
+                &qualified_name.intern(),
+                None,
+                None,
                 ak::Utf16String::default(),
             );
             return true;
@@ -1286,12 +1405,11 @@ pub(super) fn toggle_attribute(
 /// must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_append_an_attribute(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     name: NonNull<QualifiedNameImpl>,
     value: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The caller passes its reference to the value.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     // NB: The name is held for the steps, which can run script that drops the caller's.
@@ -1314,15 +1432,7 @@ impl SharedAttributeSteps {
     fn for_copy(source: &ElementCore, copy: NodeRef) -> Option<Self> {
         let (last, preceding) = source.attributes().split_last()?;
         let steps = copy.class_id().steps();
-        let needs_steps = |attribute: &Attribute| {
-            let name = attribute.name().parts();
-            if name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0 {
-                steps & NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS != 0
-            } else {
-                steps & NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS != 0
-                    || !name_needs_no_attribute_changes_on_adoption(name)
-            }
-        };
+        let needs_steps = |attribute: &Attribute| needs_steps_after_adoption(steps, attribute.name().parts());
         if preceding.iter().any(needs_steps) {
             return None;
         }
@@ -1428,7 +1538,8 @@ pub(crate) fn can_batch_parser_attributes(element: NodeRef) -> bool {
     !parser_needs_partial_attribute_list(element.class_id()) && adoption_is_unobserved(element)
 }
 
-/// "Append an attribute" for each of the attributes of the element the parser just made.
+/// Install the initial attributes, sharing the list with other elements of the document when possible.
+/// The caller updates any versions that can already have readers.
 ///
 /// The fragment parser also passes the index of the first attribute on the scanner's tape
 /// and a slot for a repeated run of attributes of this tag.
@@ -1436,11 +1547,10 @@ pub(crate) fn can_batch_parser_attributes(element: NodeRef) -> bool {
 ///
 /// # Safety
 ///
-/// The element must be new, without a parent, not connected, without a style node, without attributes and not custom,
-/// the caller must hold each qualified name for the call, and no script can run until the parser inserts
-/// the element. `shared_lists` must be null, or the lists that rust_dom_shared_element_data_cache_create() made for the
-/// element's node document, which no one else borrows.
-pub(crate) unsafe fn append_attributes_to_new_element(
+/// The element must be disconnected, without a parent, children, attribute storage or style node and not
+/// custom. The caller must hold each qualified name for the call and no script may run during it.
+/// `shared_lists` must be null or the cache of the element's document. No one else may borrow it.
+pub(crate) unsafe fn append_initial_attributes(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     attributes: &[ParserAttribute],
@@ -1462,12 +1572,16 @@ pub(crate) unsafe fn append_attributes_to_new_element(
     // A list item has no list to renumber yet, nor an option group a select to notify.
     let class_has_steps = class_steps & NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS != 0;
     let unobserved = adoption_is_unobserved(element);
-    let mut skip = if unobserved && class_has_steps && class_steps & NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS == 0 {
-        // SAFETY: The caller holds each name.
-        unsafe { leading_attributes_without_steps(element, attributes) }
-    } else {
-        0
-    };
+    let (mut skip, initial_type) =
+        if unobserved && class_has_steps && class_steps & NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS == 0 {
+            // SAFETY: Guaranteed by the caller.
+            unsafe { leading_attributes_without_steps(element, attributes) }
+        } else {
+            (0, None)
+        };
+    if let Some(state) = initial_type {
+        core.set_class_state(state);
+    }
     if !unobserved || (count - skip > 1 && parser_needs_partial_attribute_list(element.class_id())) {
         // Earlier steps can observe a partial list. Append one attribute at a time.
         core.data().reserve(count);
@@ -1501,17 +1615,19 @@ pub(crate) unsafe fn append_attributes_to_new_element(
 
     if let Some((filter_bits, _)) = adopted {
         core.subtree_name_filter_cell().set(filter_bits);
-        // OPTIMIZATION: The same run on the tape can skip building and looking up the list
-        //               altogether. If just the last attribute has steps, get its name and
-        //               value directly from the list when we run them.
+        // OPTIMIZATION: Reuse the list for repeated runs. We can either set the initial input
+        //               type or run the last attribute's steps, but cannot replay both.
         if let Some((start, repeated)) = repeated_run
             && repeated.is_none()
-            && count - skip <= 1
+            && (skip == count || (initial_type.is_none() && count - skip == 1))
         {
             *repeated = core.data().share().map(|list| RepeatedAttributes {
                 start,
                 class: element.class_id(),
-                steps: SharedAttributeSteps::for_last_attribute(element, core, skip < count),
+                steps: match initial_type {
+                    Some(state) => SharedAttributeSteps::SetInputType(state),
+                    None => SharedAttributeSteps::for_last_attribute(element, core, skip < count),
+                },
                 list,
                 filter_bits,
             });
@@ -1540,25 +1656,9 @@ pub(crate) unsafe fn append_attributes_to_new_element(
         return;
     }
 
-    // NB: The element has no children yet, so its subtree name filter holds the bits of its attributes and classes
-    //     alone. The steps above can have changed its attributes, in which case its list is not the one to share.
-    let filter_bits = core.subtree_name_filter();
-    // SAFETY: Guaranteed by the caller.
-    if key == 0 || !unsafe { &mut *shared_lists }.saw(key) {
-        return;
-    }
-    let Some(shared) = core.data().share() else {
-        return;
-    };
-    // NB: An element that adopts the list takes its declarations too, which only declarations that every element with
-    //     the same style attribute gets allow, see DOM::Element::attribute_changed().
-    if !shared.holds(attributes) || !shared.inline_declarations_can_be_adopted() {
-        shared.release(main_thread);
-        return;
-    }
-    // SAFETY: Guaranteed by the caller.
-    if let Some(replaced) = unsafe { &mut *shared_lists }.keep(key, shared, filter_bits, names_need_no_changes) {
-        replaced.release(main_thread);
+    if key != 0 {
+        // SAFETY: A nonzero key means we have a cache. The caller guarantees exclusive access.
+        unsafe { &mut *shared_lists }.remember(main_thread, key, core, attributes, names_need_no_changes);
     }
 }
 
@@ -1566,14 +1666,18 @@ pub(crate) unsafe fn append_attributes_to_new_element(
 /// change steps read its value. Such an element can still adopt a complete list if only
 /// the last attribute has steps to run. The list already supplies the ID and classes.
 /// The fragment parser leaves an input's value and checked attributes to its reset algorithm.
-/// A type attribute after them still sees them when it runs its steps.
+/// A type attribute after them still sees them when it runs its steps. Before them the
+/// type change only sets the state, which we can supply alongside the prefix length.
 ///
 /// # Safety
 ///
 /// The parts of each qualified name must be live. The caller has checked that the
 /// class has no steps for id or class in no namespace.
-unsafe fn leading_attributes_without_steps(element: NodeRef, attributes: &[ParserAttribute]) -> usize {
-    attributes.iter()
+unsafe fn leading_attributes_without_steps(element: NodeRef, attributes: &[ParserAttribute]) -> (usize, Option<u8>) {
+    let mut initial_type = None;
+    let mut saw_value_or_checked = false;
+    let count = attributes
+        .iter()
         .take_while(|attribute| {
             // SAFETY: Guaranteed by the caller.
             let name = unsafe { attribute.name.as_ref() };
@@ -1583,12 +1687,34 @@ unsafe fn leading_attributes_without_steps(element: NodeRef, attributes: &[Parse
             if name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0 {
                 return true;
             }
-            element.class_id() == NodeClassId::HTMLInputElement
-                && matches!(name.local_name().units(), Utf16StringUnits::Ascii(local) if input_attributes::waits_for_parser_reset(element, local))
+            if element.class_id() != NodeClassId::HTMLInputElement || has_own_cxx_attribute_change_steps(element, name)
+            {
+                return false;
+            }
+            let Utf16StringUnits::Ascii(local) = name.local_name().units() else {
+                return false;
+            };
+            if !saw_value_or_checked && local == b"type" {
+                initial_type = input_attributes::initial_parser_type(element, attribute.value.as_units());
+                return initial_type.is_some();
+            }
+            saw_value_or_checked = true;
+            input_attributes::waits_for_parser_reset(element, local)
                 && name_needs_no_attribute_changes_on_adoption(name)
-                && !has_own_cxx_attribute_change_steps(element, name)
         })
-        .count()
+        .count();
+    (count, initial_type)
+}
+
+/// Check the steps of the element class as well as those for the attribute name.
+/// A detached list item has no list to renumber and an option group no select to notify.
+fn needs_steps_after_adoption(class_steps: u16, name: &QualifiedNameImpl) -> bool {
+    if name.local_name_facts() & (LOCAL_NAME_IS_ID | LOCAL_NAME_IS_CLASS) != 0 {
+        class_steps & NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS != 0
+    } else {
+        class_steps & NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS != 0
+            || !name_needs_no_attribute_changes_on_adoption(name)
+    }
 }
 
 /// Whether handle_attribute_changes_of() does nothing for an attribute named `name` that an element gets as it adopts a
@@ -1612,7 +1738,7 @@ fn name_needs_no_attribute_changes_on_adoption(name: &QualifiedNameImpl) -> bool
 ///     - The editing history hears of the change through the attribute_changed hook, only in a document that has one,
 ///       which this checks for.
 ///     - A mutation listener hears of every change in the document. An observer must be registered on the
-///       element or one of its ancestors. The new element has no parent yet.
+///       element or one of its ancestors, which this checks for.
 ///     - The custom element reaction is enqueued only for a custom element, which this checks for.
 ///     - The style engine hears of the change only for ChangedElement::Any.
 ///     - The complete list already supplies the element's ID and classes.
@@ -1631,9 +1757,8 @@ fn name_needs_no_attribute_changes_on_adoption(name: &QualifiedNameImpl) -> bool
 #[inline(always)]
 fn adoption_is_unobserved(element: NodeRef) -> bool {
     let core = element.element_core().expect("only an element has attributes");
-    debug_assert!(element.parent().is_none());
     element.document_core().flags() & (DOCUMENT_HAS_EDITING_HISTORY | DOCUMENT_HAS_MUTATION_LISTENER) == 0
-        && !element.core().has_registered_observers()
+        && !super::mutation_observers::has_observed_inclusive_ancestor(element)
         && core.flags() & (ELEMENT_IS_CUSTOM | ELEMENT_IS_FORM_ASSOCIATED_CUSTOM) == 0
         && core.extra_flags()
             & (ELEMENT_EXTRA_HAS_CLASS_LIST
@@ -1642,8 +1767,7 @@ fn adoption_is_unobserved(element: NodeRef) -> bool {
             == 0
 }
 
-/// Makes the lists that the elements the fragment parser makes for a document share, for the document to keep while
-/// its parser is in use.
+/// Create the cache of initial attribute lists shared by elements of a document.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_shared_element_data_cache_create() -> *mut core::ffi::c_void {
     Box::into_raw(Box::new(SharedElementDataCache::new())).cast()
@@ -1668,8 +1792,7 @@ pub unsafe extern "C" fn rust_dom_shared_element_data_cache_destroy(shared_lists
     }
 }
 
-/// The attribute lists that the elements the fragment parser makes for a document share, see SharedElementData, by
-/// a hash of the names and values of their attributes. The document keeps them while its parser is in use.
+/// Shared initial attribute lists, indexed by a hash of the names and values of their attributes.
 struct SharedElementDataCache {
     entries: [SharedElementDataEntry; SHARED_ELEMENT_DATA_COUNT],
 }
@@ -1741,6 +1864,32 @@ impl SharedElementDataCache {
         }
         entry.challenger.set(0);
         Some((list, entry.filter_bits, entry.names_need_no_changes))
+    }
+
+    /// Cache repeated lists only if they still match after the attribute change steps.
+    fn remember(
+        &mut self,
+        main_thread: &mut MainThread<'_>,
+        key: u64,
+        core: &ElementCore,
+        attributes: &[ParserAttribute],
+        names_need_no_changes: bool,
+    ) {
+        if !self.saw(key) {
+            return;
+        }
+        let Some(shared) = core.data().share() else {
+            return;
+        };
+        // NB: Adopting the list also adopts its inline declarations. See DOM::Element::attribute_changed().
+        if !shared.holds(attributes) || !shared.inline_declarations_can_be_adopted() {
+            shared.release(main_thread);
+            return;
+        }
+        // Extra bits from any children can only give false positives.
+        if let Some(replaced) = self.keep(key, shared, core.subtree_name_filter(), names_need_no_changes) {
+            replaced.release(main_thread);
+        }
     }
 
     /// Notes that an element came with the attributes whose key is `key`, and answers whether one came with them just
@@ -1863,12 +2012,11 @@ fn units_key_hash(units: Utf16StringUnits<'_>) -> u64 {
 /// the element had, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     declarations: *mut DeclarationBlock,
     are_shareable: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+    let (_, element) = element.enter();
     let data = element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1879,14 +2027,9 @@ pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
 
 /// Takes the declarations of `element`'s style attribute out of its data, and gives them back, whose ownership passes
 /// to the caller, or null where it has none. Elements that share the data keep theirs.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_take_inline_declarations(element: &NodeCell) -> *mut DeclarationBlock {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_dom_element_take_inline_declarations(element: EntryNode<'_>) -> *mut DeclarationBlock {
+    let (_, element) = element.enter();
     element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1902,9 +2045,11 @@ pub unsafe extern "C" fn rust_dom_element_take_inline_declarations(element: &Nod
 /// The element must be live, nothing may borrow its declarations, `source` must be a live block that is not the
 /// element's, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(element: &NodeCell, source: &DeclarationBlock) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(
+    element: EntryNode<'_>,
+    source: &DeclarationBlock,
+) {
+    let (_, element) = element.enter();
     let data = element
         .element_core()
         .expect("only an element has a style attribute")
@@ -1924,12 +2069,11 @@ pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(element: &
 /// the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     local_name: usize,
     value: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     // SAFETY: The caller passes its reference to the value.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     let core = element.element_core().expect("only an element has attributes");
@@ -1950,6 +2094,15 @@ pub unsafe extern "C" fn rust_dom_write_attribute_value_without_change_steps(
 
 // NB: The functions below are entry points for libweb_bindings_rust, which links libweb_rust and calls them as Rust
 //     functions rather than through C++.
+
+/// The namespace of the element.
+pub fn element_namespace(cx: impl OnMainThread, element: &NodeCell) -> Option<ak::Utf16FlyString> {
+    let (_, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let core = element.element_core().expect("the node is an element");
+    core.qualified_name()
+        .namespace()
+        .map(|namespace| namespace.to_fly_string())
+}
 
 /// The local name of the element.
 pub fn element_local_name(cx: impl OnMainThread, element: &NodeCell) -> ak::Utf16FlyString {
@@ -2035,49 +2188,49 @@ pub(crate) fn attribute_value_at(element: NodeRef, index: usize) -> ak::Utf16Str
 
 /// "Set an attribute value" with the element, `local_name` and `value`, and a null prefix and namespace.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub unsafe fn element_set_attribute_value(element: &NodeCell, local_name: &ak::Utf16FlyString, value: ak::Utf16String) {
-    // SAFETY: Guaranteed by the caller, who lends the local name for the call and passes the value.
-    unsafe { rust_dom_set_an_attribute_value(element, local_name.raw_identity(), value.into_raw(), 0, 0) }
+pub fn element_set_attribute_value(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+    local_name: &ak::Utf16FlyString,
+    value: ak::Utf16String,
+) {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    set_an_attribute_value(
+        &mut main_thread,
+        element,
+        BorrowedString::of(local_name),
+        value,
+        None,
+        None,
+    );
 }
 
 /// "Set an attribute value" with the element, `local_name`, `value`, `prefix` and `namespace_uri`.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub unsafe fn element_set_attribute_value_ns(
+pub fn element_set_attribute_value_ns(
+    cx: impl OnMainThread,
     element: &NodeCell,
     local_name: &ak::Utf16FlyString,
     value: ak::Utf16String,
     prefix: &ak::Utf16FlyString,
     namespace_uri: &ak::Utf16FlyString,
 ) {
-    // SAFETY: Guaranteed by the caller, who lends the names for the call and passes the value.
-    unsafe {
-        rust_dom_set_an_attribute_value(
-            element,
-            local_name.raw_identity(),
-            value.into_raw(),
-            prefix.raw_identity(),
-            namespace_uri.raw_identity(),
-        );
-    }
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    set_an_attribute_value(
+        &mut main_thread,
+        element,
+        BorrowedString::of(local_name),
+        value,
+        Some(BorrowedString::of(prefix)),
+        Some(BorrowedString::of(namespace_uri)),
+    );
 }
 
 /// "Remove an attribute by name" with `qualified_name` and the element.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub unsafe fn element_remove_attribute(element: &NodeCell, qualified_name: &ak::Utf16FlyString) {
-    // SAFETY: Guaranteed by the caller, who lends the name for the call.
-    unsafe { rust_dom_remove_an_attribute_by_name(element, qualified_name.raw_identity()) };
+pub fn element_remove_attribute(cx: impl OnMainThread, element: &NodeCell, qualified_name: &ak::Utf16FlyString) {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    remove_an_attribute_by_name(&mut main_thread, element, BorrowedString::of(qualified_name));
 }
 
 /// The qualified name and the value of each attribute in the element's attribute list, in order.

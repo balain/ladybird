@@ -7,8 +7,9 @@
 use crate::font::{FontFacts, FontHandle};
 use crate::geometry::FloatRect;
 use crate::{glyph_ink, harfbuzz, text_shaping};
-use hashbrown::hash_map::EntryRef;
-use std::sync::Arc;
+use hashbrown::HashTable;
+use std::hash::BuildHasher;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -181,6 +182,16 @@ impl GlyphPlacement {
         }
     }
 
+    fn place(self, glyph: DrawGlyph, x_origin: f32, cluster_origin: u32) -> PlacedGlyph {
+        PlacedGlyph {
+            glyph,
+            x: self.x - x_origin,
+            y: self.y,
+            cluster_start: self.cluster_start().saturating_sub(cluster_origin),
+            is_rtl: self.is_rtl(),
+        }
+    }
+
     #[inline]
     fn cluster_start(&self) -> u32 {
         self.cluster_start_and_is_rtl & !PLACEMENT_IS_RTL_BIT
@@ -196,7 +207,7 @@ impl GlyphPlacement {
 /// decides the stroke, so this allows for the widest it's known to use: It bounds what a run may paint, and isn't a
 /// measurement of its ink.
 fn synthetic_bold_outset(facts: &FontFacts, scale: f32) -> f32 {
-    if !facts.has_synthetic_bold {
+    if !facts.request.synthesis.bold {
         return 0.0;
     }
     (facts.pixel_size * scale / 24.0).max(1.0)
@@ -209,32 +220,12 @@ fn synthetic_bold_outset(facts: &FontFacts, scale: f32) -> f32 {
 #[must_use]
 pub fn glyph_run_bounding_box(font: &FontHandle, glyphs: &GlyphBuffer, scale: f32) -> [f32; 4] {
     let facts = font.facts();
-    let mut has_painted_glyphs = false;
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for placed in glyphs.placed() {
-        if !placed.glyph.should_paint() {
-            continue;
-        }
-        let origin_x = placed.x * scale;
-        let origin_y = (placed.y + facts.ascent) * scale;
-        if !origin_x.is_finite() || !origin_y.is_finite() {
-            return [0.0; 4];
-        }
-        min_x = min_x.min(origin_x);
-        min_y = min_y.min(origin_y);
-        max_x = max_x.max(origin_x);
-        max_y = max_y.max(origin_y);
-        has_painted_glyphs = true;
-    }
-    if !has_painted_glyphs {
+    let Some([min_x, min_y, max_x, max_y]) = glyphs.painted_origins(facts.metrics.ascent, scale) else {
         return [0.0; 4];
-    }
+    };
 
     let outset = synthetic_bold_outset(facts, scale);
-    let Some(font_bounding_box) = facts.bounding_box_of_all_glyphs else {
+    let Some(font_bounding_box) = font.bounding_box_of_all_glyphs() else {
         // NB: HarfBuzz slants the extents of a synthetic oblique itself.
         let mut bounds = FloatRect::from_array(glyph_run_ink_bounding_box(font, glyphs, scale));
         if outset > 0.0 && !bounds.is_empty() {
@@ -323,14 +314,7 @@ impl Iterator for PlacedGlyphs<'_> {
     fn next(&mut self) -> Option<PlacedGlyph> {
         let glyph = *self.glyphs.next()?;
         if let Some(placements) = &mut self.placements {
-            let placement = placements.next()?;
-            return Some(PlacedGlyph {
-                glyph,
-                x: placement.x,
-                y: placement.y,
-                cluster_start: placement.cluster_start(),
-                is_rtl: placement.is_rtl(),
-            });
+            return Some(placements.next()?.place(glyph, self.pen, self.next_cluster_start));
         }
         let placed = PlacedGlyph {
             glyph,
@@ -356,6 +340,13 @@ impl ExactSizeIterator for PlacedGlyphs<'_> {}
 enum GlyphStorage<T> {
     Shared(Arc<[T]>),
     Owned(Vec<T>),
+    Remainder(Box<GlyphRange<T>>),
+}
+
+#[derive(Clone, Debug)]
+struct GlyphRange<T> {
+    items: Arc<[T]>,
+    range: std::ops::Range<usize>,
 }
 
 impl<T> Default for GlyphStorage<T> {
@@ -370,35 +361,46 @@ impl<T: Clone> GlyphStorage<T> {
         match self {
             Self::Shared(items) => items,
             Self::Owned(items) => items,
+            Self::Remainder(view) => &view.items[view.range.clone()],
         }
+    }
+
+    fn subrange(&self, range: std::ops::Range<usize>) -> Self {
+        let (items, start) = match self {
+            Self::Shared(items) => (items.clone(), 0),
+            Self::Remainder(view) => (view.items.clone(), view.range.start),
+            Self::Owned(items) => (Arc::from(items.as_slice()), 0),
+        };
+        Self::Remainder(Box::new(GlyphRange {
+            items,
+            range: start + range.start..start + range.end,
+        }))
     }
 
     fn into_shared(self) -> Self {
         match self {
             Self::Owned(items) => Self::Shared(Arc::from(items)),
-            shared @ Self::Shared(_) => shared,
-        }
-    }
-
-    /// On the first append to a shared buffer, copy the old and new glyphs
-    /// into one allocation. Calling to_mut() first would have made a copy
-    /// with no room to append to it.
-    fn extend_from_slice(&mut self, tail: &[T]) {
-        match self {
-            Self::Owned(items) => items.extend_from_slice(tail),
-            Self::Shared(shared) => {
-                *self = Self::Owned(shared.iter().chain(tail).cloned().collect());
-            }
+            shared => shared,
         }
     }
 
     fn to_mut(&mut self) -> &mut Vec<T> {
-        if let Self::Shared(shared) = self {
-            *self = Self::Owned(shared.to_vec());
+        self.make_mut_reserving(0)
+    }
+
+    /// When we have to copy shared glyphs anyway, leave room for the append in the same allocation.
+    fn make_mut_reserving(&mut self, additional: usize) -> &mut Vec<T> {
+        match self {
+            Self::Owned(items) => items.reserve(additional),
+            Self::Shared(_) | Self::Remainder(_) => {
+                let mut items = Vec::with_capacity(self.as_slice().len() + additional);
+                items.extend_from_slice(self.as_slice());
+                *self = Self::Owned(items);
+            }
         }
         match self {
             Self::Owned(items) => items,
-            Self::Shared(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }
@@ -422,9 +424,14 @@ fn advance_if_placements_are_derived(shaped: &[ShapedGlyph], glyphs: &[DrawGlyph
     };
     let mut end = DerivedPlacementsEnd::default();
     let mut advances_are_nonnegative = true;
+    let mut min_pen = 0.0_f32;
+    let mut max_pen = 0.0_f32;
     let derived = std::iter::zip(shaped, glyphs).all(|(shaped_glyph, glyph)| {
         let ticks = glyph.advance * 64.0;
         advances_are_nonnegative &= ticks >= 0.0;
+        // Every suffix must also fit on the exact grid when a line break moves its first glyph to zero.
+        min_pen = min_pen.min(end.pen);
+        max_pen = max_pen.max(end.pen);
         !shaped_glyph.is_rtl
             && shaped_glyph.x.to_bits() == end.pen.to_bits()
             && shaped_glyph.y.to_bits() == first.y.to_bits()
@@ -432,7 +439,7 @@ fn advance_if_placements_are_derived(shaped: &[ShapedGlyph], glyphs: &[DrawGlyph
             && ticks.trunc() == ticks
             && end.advance(glyph)
     });
-    if !derived {
+    if !derived || max_pen.max(end.pen) - min_pen.min(end.pen) >= MAX_EXACT_PEN_POSITION {
         None
     } else if advances_are_nonnegative && end.code_units as usize == glyphs.len() {
         Some(end.pen)
@@ -480,12 +487,15 @@ const _: () = assert!(size_of::<GlyphBuffer>() == 40);
 
 impl<T> GlyphStorage<T> {
     fn heap_bytes(&self, first_sight: &mut impl FnMut(*const ()) -> bool) -> usize {
-        match self {
-            Self::Shared(glyphs) if first_sight(Arc::as_ptr(glyphs).cast()) => {
-                2 * size_of::<usize>() + size_of_val::<[T]>(glyphs)
-            }
-            Self::Shared(_) => 0,
-            Self::Owned(glyphs) => glyphs.capacity() * size_of::<T>(),
+        let (items, overhead) = match self {
+            Self::Shared(items) => (items, 0),
+            Self::Remainder(view) => (&view.items, size_of::<GlyphRange<T>>()),
+            Self::Owned(items) => return items.capacity() * size_of::<T>(),
+        };
+        if first_sight(Arc::as_ptr(items).cast()) {
+            overhead + 2 * size_of::<usize>() + size_of_val::<[T]>(items)
+        } else {
+            overhead
         }
     }
 }
@@ -563,28 +573,94 @@ impl GlyphBuffer {
     #[inline]
     #[must_use]
     pub fn placed(&self) -> PlacedGlyphs<'_> {
+        let (pen, next_cluster_start) = self.placement_origin();
         PlacedGlyphs {
             glyphs: self.glyphs.as_slice().iter(),
             placements: self.placements.as_ref().map(|placements| placements.as_slice().iter()),
-            pen: 0.0,
-            next_cluster_start: 0,
+            pen,
+            next_cluster_start,
             baseline_y: self.baseline_y,
         }
     }
 
+    fn placement_origin(&self) -> (f32, u32) {
+        let Some(GlyphStorage::Remainder(view)) = self.placements.as_deref() else {
+            return (0.0, 0);
+        };
+        let first = view.items[view.range.start];
+        if view.range.start > 0 || !first.is_rtl() {
+            (first.x, first.cluster_start())
+        } else {
+            // A right-to-left run loses glyphs at its visual end. Only the text offsets move.
+            (0.0, view.items[view.range.end - 1].cluster_start())
+        }
+    }
+
+    /// Right-to-left runs always store placements, so they can be read from either end without walking the run.
+    #[must_use]
+    pub fn stored_glyph_at(&self, index: usize) -> Option<PlacedGlyph> {
+        let placement = self.placements.as_ref()?.as_slice().get(index)?;
+        let (x, cluster) = self.placement_origin();
+        Some(placement.place(self[index], x, cluster))
+    }
+
+    fn painted_origins(&self, ascent: f32, scale: f32) -> Option<[f32; 4]> {
+        // With derived placements and nonnegative advances, the first and last origins are the
+        // extremes on a common baseline. Advances are exact multiples of 1/64 within the pen limit.
+        if self.placements.is_none()
+            && self.simple_advance > 0.0
+            && scale > 0.0
+            && let [first, .., last] = &self[..]
+            && first.should_paint()
+            && last.should_paint()
+        {
+            let right = (self.simple_advance - last.advance) * scale;
+            let y = (self.baseline_y + ascent) * scale;
+            return (right.is_finite() && y.is_finite()).then_some([0.0, y, right, y]);
+        }
+
+        let mut has_painted_glyphs = false;
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for placed in self.placed() {
+            if !placed.glyph.should_paint() {
+                continue;
+            }
+            let origin_x = placed.x * scale;
+            let origin_y = (placed.y + ascent) * scale;
+            if !origin_x.is_finite() || !origin_y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(origin_x);
+            min_y = min_y.min(origin_y);
+            max_x = max_x.max(origin_x);
+            max_y = max_y.max(origin_y);
+            has_painted_glyphs = true;
+        }
+        has_painted_glyphs.then_some([min_x, min_y, max_x, max_y])
+    }
+
     /// The placements of the glyphs, stored from now on.
     fn placements_mut(&mut self) -> &mut Vec<GlyphPlacement> {
-        if self.placements.is_none() {
-            let placements = self
-                .placed()
-                .map(|placed| GlyphPlacement::new(placed.x, placed.y, placed.cluster_start, placed.is_rtl))
-                .collect();
+        self.placements_mut_reserving(0)
+    }
+
+    fn placements_mut_reserving(&mut self, additional: usize) -> &mut Vec<GlyphPlacement> {
+        if matches!(self.placements.as_deref(), None | Some(GlyphStorage::Remainder(_))) {
+            // Placements kept in a shared range need their origins adjusted as they are copied.
+            let mut placements = Vec::with_capacity(self.len() + additional);
+            placements.extend(
+                self.placed()
+                    .map(|placed| GlyphPlacement::new(placed.x, placed.y, placed.cluster_start, placed.is_rtl)),
+            );
             self.placements = Some(Box::new(GlyphStorage::Owned(placements)));
         }
         self.placements
             .as_mut()
             .expect("the placements were stored above")
-            .to_mut()
+            .make_mut_reserving(additional)
     }
 
     fn glyphs_mut(&mut self) -> &mut Vec<DrawGlyph> {
@@ -593,9 +669,9 @@ impl GlyphBuffer {
     }
 
     pub fn reserve(&mut self, additional_glyphs: usize) {
-        self.glyphs_mut().reserve(additional_glyphs);
-        if let Some(placements) = &mut self.placements {
-            placements.to_mut().reserve(additional_glyphs);
+        self.glyphs.make_mut_reserving(additional_glyphs);
+        if self.placements.is_some() {
+            self.placements_mut_reserving(additional_glyphs);
         }
     }
 
@@ -611,8 +687,8 @@ impl GlyphBuffer {
     /// Moves all glyphs along the block axis.
     pub fn shift_baseline(&mut self, offset: f32) {
         self.baseline_y += offset;
-        if let Some(placements) = &mut self.placements {
-            for placement in placements.to_mut() {
+        if self.placements.is_some() {
+            for placement in self.placements_mut() {
                 placement.y += offset;
             }
         }
@@ -629,17 +705,31 @@ impl GlyphBuffer {
     }
 
     pub fn truncate(&mut self, glyph_count: usize) {
-        self.glyphs_mut().truncate(glyph_count);
-        if let Some(placements) = &mut self.placements {
-            placements.to_mut().truncate(glyph_count);
+        if glyph_count >= self.len() {
+            return;
+        }
+        if let Some(GlyphStorage::Owned(placements)) = self.placements.as_deref_mut() {
+            placements.truncate(glyph_count);
+        } else if self.placements.is_some() {
+            self.placements = Some(Box::new(GlyphStorage::Owned(
+                self.placed()
+                    .take(glyph_count)
+                    .map(|placed| GlyphPlacement::new(placed.x, placed.y, placed.cluster_start, placed.is_rtl))
+                    .collect(),
+            )));
+        }
+        self.simple_advance = 0.0;
+        match &mut self.glyphs {
+            GlyphStorage::Owned(glyphs) => glyphs.truncate(glyph_count),
+            _ => self.glyphs = GlyphStorage::Owned(self[..glyph_count].to_vec()),
         }
     }
 
     pub fn pop(&mut self) {
-        self.glyphs_mut().pop();
-        if let Some(placements) = &mut self.placements {
-            placements.to_mut().pop();
+        if self.placements.is_some() {
+            self.placements_mut().pop();
         }
+        self.glyphs_mut().pop();
     }
 
     /// Drops all glyphs outside of `range`, leaving the placement of the others as it is.
@@ -705,41 +795,41 @@ impl GlyphBuffer {
             };
             end
         };
-        self.simple_advance = 0.0;
-        self.glyphs.extend_from_slice(run);
+        self.simple_advance = if self.simple_advance > 0.0 && run.simple_advance > 0.0 {
+            new_end.pen
+        } else {
+            0.0
+        };
+        self.glyphs.make_mut_reserving(run.len()).extend_from_slice(run);
         *end = Some(new_end);
         true
     }
 
-    /// The glyphs from the one at `index` on, with that glyph at the start of the run and of the text.
+    #[must_use]
+    pub fn is_remainder(&self) -> bool {
+        matches!(self.glyphs, GlyphStorage::Remainder(_))
+    }
+
+    /// A line break advances a range in the shared shape. Only the glyphs taken onto the line need copying.
     #[must_use]
     pub fn remainder_from(&self, index: usize) -> Self {
-        let glyphs = self.glyphs.as_slice()[index..].to_vec();
-        let placements = if self.placements.is_none() && DerivedPlacementsEnd::default().past(&glyphs).is_some() {
-            None
-        } else {
-            let first = self
-                .placed()
-                .nth(index)
-                .expect("the remainder starts at a glyph of the run");
-            Some(Box::new(GlyphStorage::Owned(
-                self.placed()
-                    .skip(index)
-                    .map(|placed| {
-                        GlyphPlacement::new(
-                            placed.x - first.x,
-                            placed.y,
-                            placed.cluster_start.saturating_sub(first.cluster_start),
-                            placed.is_rtl,
-                        )
-                    })
-                    .collect(),
-            )))
-        };
+        self.remainder(index..self.len())
+    }
+
+    #[must_use]
+    pub fn remainder_before(&self, index: usize) -> Self {
+        self.remainder(0..index)
+    }
+
+    fn remainder(&self, range: std::ops::Range<usize>) -> Self {
+        assert!(!range.is_empty());
         Self {
-            glyphs: GlyphStorage::Owned(glyphs),
+            glyphs: self.glyphs.subrange(range.clone()),
             simple_advance: 0.0,
-            placements,
+            placements: self
+                .placements
+                .as_ref()
+                .map(|placements| Box::new(placements.subrange(range))),
             baseline_y: self.baseline_y,
         }
     }
@@ -802,13 +892,13 @@ impl ShapedText {
     }
 }
 
-const SINGLE_ASCII_SHAPE_CACHE_SIZE: usize = 128;
-const MAX_SHAPE_CACHE_FONTS: usize = 64;
-const MAX_SHAPE_CACHE_TEXTS_PER_FONT: usize = 16384;
-/// How many bytes the shapes of texts in one thread's cache may hold. Every thread that lays out text has its own
-/// cache, and a text costs its code units and glyphs, so without this the counts above alone would let each thread
-/// keep hundreds of megabytes of long lines (of code, say) that it shaped once.
-const MAX_SHAPE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// How many bytes the shapes of texts in the cache may hold. A text costs its code units and glyphs, so without this the
+/// cache would keep hundreds of megabytes of long lines (of code, say) that were shaped once.
+const MAX_SHAPE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// How many parts the cache has, each behind a lock of its own, so that threads laying out text rarely wait for each
+/// other.
+const SHAPE_CACHE_SHARD_COUNT: usize = 16;
+const MAX_SHAPE_CACHE_BYTES_PER_SHARD: usize = MAX_SHAPE_CACHE_BYTES / SHAPE_CACHE_SHARD_COUNT;
 
 #[derive(Clone, Copy)]
 struct ShapeParams {
@@ -829,6 +919,13 @@ impl ShapeParams {
             && self.word_spacing.to_bits() == other.word_spacing.to_bits()
             && self.joining_context == other.joining_context
             && self.vertical_forms == other.vertical_forms
+    }
+
+    fn hash(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        std::mem::discriminant(&self.text_type).hash(state);
+        self.letter_spacing.to_bits().hash(state);
+        self.word_spacing.to_bits().hash(state);
     }
 }
 
@@ -922,160 +1019,6 @@ impl PartialEq for SharedShape {
     }
 }
 
-struct ShapeForParams {
-    params: ShapeParams,
-    shape: Arc<CachedShape>,
-}
-
-/// The shapes of a text.
-// OPTIMIZATION: Almost every text is shaped with one set of parameters, whose shape the entry holds itself, so that
-//               it costs no allocation of its own.
-struct ShapesForText {
-    last_used_tick: u32,
-    params: ShapeParams,
-    shape: Arc<CachedShape>,
-    /// The shapes for the other parameters the text was shaped with.
-    more_shapes: Option<Box<MoreShapes>>,
-}
-
-/// The shapes of a text beyond its first, which few texts have, behind one word in the text's entry.
-#[derive(Default)]
-struct MoreShapes(Vec<ShapeForParams>);
-
-const _: () = assert!(size_of::<ShapesForText>() == 32);
-
-impl ShapesForText {
-    /// About what the entry for `text` holds: the text, the entry, and its shapes.
-    fn size_in_bytes(&self, text: &[u16]) -> usize {
-        size_of_val(text)
-            + size_of::<(Box<[u16]>, ShapesForText)>()
-            + self.shape.size_in_bytes()
-            + self.more_shapes.as_ref().map_or(0, |more_shapes| {
-                size_of::<MoreShapes>()
-                    + more_shapes
-                        .0
-                        .iter()
-                        .map(|shape| size_of::<ShapeForParams>() + shape.shape.size_in_bytes())
-                        .sum::<usize>()
-            })
-    }
-}
-
-type FastMap<K, V> = hashbrown::HashMap<K, V, foldhash::fast::RandomState>;
-
-struct FontShapeCache {
-    last_used_tick: u32,
-    single_ascii_common_shapes: [Option<Arc<CachedShape>>; SINGLE_ASCII_SHAPE_CACHE_SIZE],
-    shapes_by_text: FastMap<Box<[u16]>, ShapesForText>,
-    /// What the entries of `shapes_by_text` hold, see `ShapesForText::size_in_bytes()`.
-    bytes: usize,
-}
-
-impl Default for FontShapeCache {
-    fn default() -> Self {
-        Self {
-            last_used_tick: 0,
-            single_ascii_common_shapes: [const { None }; SINGLE_ASCII_SHAPE_CACHE_SIZE],
-            shapes_by_text: FastMap::default(),
-            bytes: 0,
-        }
-    }
-}
-
-impl FontShapeCache {
-    /// Like `ShapingCache::shape_for()`, counting what an entry made here adds in `bytes` and in `total_bytes`, the
-    /// bytes of the whole cache.
-    fn shape_for(
-        &mut self,
-        tick: u32,
-        text: &[u16],
-        params: ShapeParams,
-        total_bytes: &mut usize,
-        shape_uncached: impl FnOnce() -> CachedShape,
-    ) -> &Arc<CachedShape> {
-        if let &[code_unit] = text
-            && (code_unit as usize) < SINGLE_ASCII_SHAPE_CACHE_SIZE
-            && params.text_type == TextType::Common
-            && params.letter_spacing == 0.0
-            && params.word_spacing == 0.0
-            && params.joining_context == JoiningContext::default()
-            && !params.vertical_forms
-        {
-            return self.single_ascii_common_shapes[code_unit as usize]
-                .get_or_insert_with(|| Arc::new(shape_uncached()));
-        }
-
-        if self.shapes_by_text.len() > MAX_SHAPE_CACHE_TEXTS_PER_FONT
-            && let Some(threshold) = median_tick(self.shapes_by_text.values().map(|entry| entry.last_used_tick))
-        {
-            *total_bytes -= self.evict_texts_used_at_or_before(threshold);
-        }
-        let entry = match self.shapes_by_text.entry_ref(text) {
-            EntryRef::Occupied(entry) => entry.into_mut(),
-            EntryRef::Vacant(entry) => {
-                let entry = entry.insert_with_key(
-                    Box::from(text),
-                    ShapesForText {
-                        last_used_tick: tick,
-                        params,
-                        shape: Arc::new(shape_uncached()),
-                        more_shapes: None,
-                    },
-                );
-                let added_bytes = entry.size_in_bytes(text);
-                self.bytes += added_bytes;
-                *total_bytes += added_bytes;
-                return &entry.shape;
-            }
-        };
-        entry.last_used_tick = tick;
-        if entry.params.matches(&params) {
-            return &entry.shape;
-        }
-        let known = entry
-            .more_shapes
-            .as_ref()
-            .and_then(|more_shapes| more_shapes.0.iter().position(|entry| entry.params.matches(&params)));
-        let index = match known {
-            Some(index) => index,
-            None => {
-                let bytes_before = entry.size_in_bytes(text);
-                let more_shapes = &mut entry.more_shapes.get_or_insert_default().0;
-                more_shapes.push(ShapeForParams {
-                    params,
-                    shape: Arc::new(shape_uncached()),
-                });
-                let index = more_shapes.len() - 1;
-                let added_bytes = entry.size_in_bytes(text) - bytes_before;
-                self.bytes += added_bytes;
-                *total_bytes += added_bytes;
-                index
-            }
-        };
-        &entry.more_shapes.as_ref().expect("the text has more shapes").0[index].shape
-    }
-
-    /// Returns the bytes the evicted texts held.
-    fn evict_texts_used_at_or_before(&mut self, threshold: u32) -> usize {
-        let mut evicted_bytes = 0;
-        self.shapes_by_text.retain(|text, entry| {
-            if entry.last_used_tick > threshold {
-                return true;
-            }
-            evicted_bytes += entry.size_in_bytes(text);
-            false
-        });
-        self.bytes -= evicted_bytes;
-        // NB: The table keeps its room otherwise, which is as much as it ever held. It keeps room to grow back to
-        //     twice what it holds, as an eviction leaves about half of the texts.
-        let text_count = self.shapes_by_text.len();
-        if self.shapes_by_text.capacity() > 4 * text_count {
-            self.shapes_by_text.shrink_to(2 * text_count);
-        }
-        evicted_bytes
-    }
-}
-
 fn median_tick(ticks: impl Iterator<Item = u32>) -> Option<u32> {
     let mut ticks: Vec<u32> = ticks.collect();
     if ticks.is_empty() {
@@ -1087,93 +1030,172 @@ fn median_tick(ticks: impl Iterator<Item = u32>) -> Option<u32> {
     Some(*median_tick)
 }
 
-/// A font, shaping in a language. A language selects which of a font's substitutions and positionings apply, so the
-/// cache keeps the shapes of each language of a font apart, as though they were the shapes of separate fonts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct FontShapeCacheKey {
+/// What a shape depends on.
+#[derive(Clone, Copy)]
+struct ShapeKey<'a> {
     font_id: u64,
     language: ShapingLanguage,
+    params: ShapeParams,
+    text: &'a [u16],
 }
 
+struct ShapeCacheEntry {
+    text: Box<[u16]>,
+    shape: Arc<CachedShape>,
+    font_id: u64,
+    language: ShapingLanguage,
+    params: ShapeParams,
+    last_used_tick: u32,
+}
+
+impl ShapeCacheEntry {
+    fn key(&self) -> ShapeKey<'_> {
+        ShapeKey {
+            font_id: self.font_id,
+            language: self.language,
+            params: self.params,
+            text: &self.text,
+        }
+    }
+
+    /// About what the entry holds: itself, its text, and its shape with the counts of the two allocations it shares.
+    fn size_in_bytes(&self) -> usize {
+        size_of::<Self>() + size_of_val::<[u16]>(&self.text) + self.shape.size_in_bytes() + 4 * size_of::<usize>()
+    }
+}
+
+impl ShapeKey<'_> {
+    // NB: The params that few texts differ in are only compared, not hashed.
+    fn hash(&self, hasher: &foldhash::fast::RandomState) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut state = hasher.build_hasher();
+        self.font_id.hash(&mut state);
+        self.language.hash(&mut state);
+        self.params.hash(&mut state);
+        self.text.hash(&mut state);
+        state.finish()
+    }
+
+    fn matches(&self, other: &ShapeKey) -> bool {
+        self.font_id == other.font_id
+            && self.language == other.language
+            && self.params.matches(&other.params)
+            && self.text == other.text
+    }
+}
+
+/// The part of the cache for the texts whose hashes select it.
+// NB: Aligned so that threads taking the locks of different shards do not write to the same cache line.
 #[derive(Default)]
-struct ShapingCache {
-    caches_by_font: FastMap<FontShapeCacheKey, FontShapeCache>,
-    /// Counts the shapes asked for. Starts over, with an empty cache, when it runs out.
+#[repr(align(128))]
+struct ShapeCacheShard {
+    entries: HashTable<ShapeCacheEntry>,
+    /// Counts the shapes asked for. Starts over, with an empty shard, when it runs out.
     tick: u32,
-    /// What the texts of all fonts hold, see `FontShapeCache::bytes`.
+    /// What the entries hold, see `ShapeCacheEntry::size_in_bytes()`.
     bytes: usize,
 }
 
-impl ShapingCache {
-    fn shape_for(
-        &mut self,
-        font: FontShapeCacheKey,
-        text: &[u16],
-        params: ShapeParams,
-        shape_uncached: impl FnOnce() -> CachedShape,
-    ) -> Arc<CachedShape> {
+impl ShapeCacheShard {
+    fn find(&mut self, hash: u64, key: &ShapeKey) -> Option<Arc<CachedShape>> {
         if self.tick == u32::MAX {
             *self = Self::default();
         }
         self.tick += 1;
-        if self.caches_by_font.len() > MAX_SHAPE_CACHE_FONTS {
-            self.evict_least_recently_used_font();
-        }
-        let font_cache = self.caches_by_font.entry(font).or_default();
-        font_cache.last_used_tick = self.tick;
-        let shape = Arc::clone(font_cache.shape_for(self.tick, text, params, &mut self.bytes, shape_uncached));
-        // NB: This keeps the text just used, as it is the most recently used one, unless it alone is over the budget.
-        while self.bytes > MAX_SHAPE_CACHE_BYTES && self.evict_least_recently_used_half_of_texts() {}
-        shape
+        let entry = self.entries.find_mut(hash, |entry| entry.key().matches(key))?;
+        entry.last_used_tick = self.tick;
+        Some(Arc::clone(&entry.shape))
     }
 
-    fn evict_least_recently_used_font(&mut self) {
-        let least_recently_used_font = self
-            .caches_by_font
-            .iter()
-            .min_by_key(|(_, font_cache)| font_cache.last_used_tick)
-            .map(|(font, _)| *font);
-        if let Some(font) = least_recently_used_font
-            && let Some(font_cache) = self.caches_by_font.remove(&font)
-        {
-            self.bytes -= font_cache.bytes;
+    fn insert(&mut self, hash: u64, key: &ShapeKey, shape: Arc<CachedShape>, hasher: &foldhash::fast::RandomState) {
+        let entry = ShapeCacheEntry {
+            text: Box::from(key.text),
+            shape,
+            font_id: key.font_id,
+            language: key.language,
+            params: key.params,
+            last_used_tick: self.tick,
+        };
+        let entry_bytes = entry.size_in_bytes();
+        // NB: Making room for a text that is over the budget by itself would evict all others, and then the text too.
+        if entry_bytes > MAX_SHAPE_CACHE_BYTES_PER_SHARD {
+            return;
         }
+        self.bytes += entry_bytes;
+        self.entries
+            .insert_unique(hash, entry, |entry| entry.key().hash(hasher));
+        // NB: This keeps the text just added, as it is the most recently used one.
+        while self.bytes > MAX_SHAPE_CACHE_BYTES_PER_SHARD && self.evict_least_recently_used_half(hasher) {}
     }
 
-    /// Evicts the least recently used half of the texts of all fonts, and the fonts left with none of them. Returns
-    /// whether there were texts to evict.
-    fn evict_least_recently_used_half_of_texts(&mut self) -> bool {
-        let Some(threshold) = median_tick(
-            self.caches_by_font
-                .values()
-                .flat_map(|font_cache| font_cache.shapes_by_text.values().map(|entry| entry.last_used_tick)),
-        ) else {
+    /// Returns whether there were entries to evict.
+    fn evict_least_recently_used_half(&mut self, hasher: &foldhash::fast::RandomState) -> bool {
+        let Some(threshold) = median_tick(self.entries.iter().map(|entry| entry.last_used_tick)) else {
             return false;
         };
-        self.caches_by_font.retain(|_, font_cache| {
-            self.bytes -= font_cache.evict_texts_used_at_or_before(threshold);
-            let keep = !font_cache.shapes_by_text.is_empty() || font_cache.last_used_tick > threshold;
+        let bytes = &mut self.bytes;
+        self.entries.retain(|entry| {
+            let keep = entry.last_used_tick > threshold;
             if !keep {
-                self.bytes -= font_cache.bytes;
+                *bytes -= entry.size_in_bytes();
             }
             keep
         });
+        // NB: The table keeps its room otherwise, which is as much as it ever held. It keeps room to grow back to
+        //     twice what it holds, as an eviction leaves about half of the texts.
+        let entry_count = self.entries.len();
+        if self.entries.capacity() > 4 * entry_count {
+            self.entries
+                .shrink_to(2 * entry_count, |entry| entry.key().hash(hasher));
+        }
         true
     }
 }
 
-thread_local! {
-    static SHAPING_CACHE: std::cell::RefCell<ShapingCache> = std::cell::RefCell::new(ShapingCache::default());
+/// The shapes of the texts laid out lately. All threads share them, as the threads a document is laid out on mostly
+/// shape the same words.
+#[derive(Default)]
+struct ShapingCache {
+    hasher: foldhash::fast::RandomState,
+    shards: [Mutex<ShapeCacheShard>; SHAPE_CACHE_SHARD_COUNT],
 }
 
-/// Lets go of every shaped text the calling thread keeps, for a process that is short of memory.
-pub fn clear_shaping_cache() {
-    // NB: A thread that is in the middle of using a shape from the cache keeps it borrowed, and keeps its cache.
-    SHAPING_CACHE.with(|cache| {
-        if let Ok(mut cache) = cache.try_borrow_mut() {
-            *cache = ShapingCache::default();
+impl ShapingCache {
+    fn shard(&self, hash: u64) -> MutexGuard<'_, ShapeCacheShard> {
+        // NB: The table of the shard uses the lowest and the highest bits of the hash.
+        let index = (hash >> 32) as usize % SHAPE_CACHE_SHARD_COUNT;
+        self.shards[index].lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shape_for(&self, key: ShapeKey, shape_uncached: impl FnOnce() -> CachedShape) -> Arc<CachedShape> {
+        let hash = key.hash(&self.hasher);
+        if let Some(shape) = self.shard(hash).find(hash, &key) {
+            return shape;
         }
-    });
+        // NB: Other threads can use the shard while this one shapes. One of them may shape the same text meanwhile, and
+        //     the first to be done has its shape kept.
+        let shape = Arc::new(shape_uncached());
+        let mut shard = self.shard(hash);
+        if let Some(shape) = shard.find(hash, &key) {
+            return shape;
+        }
+        shard.insert(hash, &key, Arc::clone(&shape), &self.hasher);
+        shape
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            let entries = std::mem::take(&mut *shard.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(entries);
+        }
+    }
+}
+
+static SHAPING_CACHE: LazyLock<ShapingCache> = LazyLock::new(ShapingCache::default);
+
+/// Lets go of every shaped text this library's cache keeps, for a process that is short of memory.
+pub fn clear_shaping_cache() {
+    SHAPING_CACHE.clear();
 }
 
 fn shape_text_uncached(font: &FontHandle, language: ShapingLanguage, text: &[u16], params: ShapeParams) -> CachedShape {
@@ -1212,13 +1234,13 @@ fn shaped_text_with_baseline_start(shape: &CachedShape, baseline_start_x: f32) -
 }
 
 fn cached_shape(font: &FontHandle, language: ShapingLanguage, text: &[u16], params: ShapeParams) -> Arc<CachedShape> {
-    let key = FontShapeCacheKey {
+    let key = ShapeKey {
         font_id: font.id().0,
         language,
+        params,
+        text,
     };
-    SHAPING_CACHE.with_borrow_mut(|cache| {
-        cache.shape_for(key, text, params, || shape_text_uncached(font, language, text, params))
-    })
+    SHAPING_CACHE.shape_for(key, || shape_text_uncached(font, language, text, params))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1332,6 +1354,31 @@ mod glyph_buffer_tests {
     }
 
     #[test]
+    fn only_painted_origins_set_the_bounds() {
+        let mut shaped = plain_run();
+        let bounds = |shaped: &[ShapedGlyph]| GlyphBuffer::from_shaped(shaped).painted_origins(ASCENT + 0.25, 2.0);
+        assert_eq!(bounds(&shaped), Some([0.0, 0.5, 25.5, 0.5]));
+        shaped[0].should_paint = false;
+        assert_eq!(bounds(&shaped), Some([17.0, 0.5, 25.5, 0.5]));
+        shaped[2].should_paint = false;
+        assert_eq!(bounds(&shaped), Some([17.0, 0.5, 17.0, 0.5]));
+        shaped[1].should_paint = false;
+        assert_eq!(bounds(&shaped), None);
+    }
+
+    #[test]
+    fn stored_placements_override_the_total_advance_for_bounds() {
+        let mut buffer = GlyphBuffer::from_shaped(&plain_run());
+        buffer.update_positions(|_, x, y| {
+            if *x == 8.5 {
+                *x = 32.0;
+                *y += 1.0;
+            }
+        });
+        assert_eq!(buffer.painted_origins(ASCENT, 1.0), Some([0.0, 0.0, 32.0, 1.0]));
+    }
+
+    #[test]
     fn a_glyph_that_paints_nothing_stays_derivable() {
         let mut shaped = plain_run();
         shaped.insert(
@@ -1437,6 +1484,58 @@ mod glyph_buffer_tests {
     }
 
     #[test]
+    fn wrapping_a_word_keeps_linear_space_for_the_glyphs() {
+        for store_positions in [false, true] {
+            let mut shaped: Vec<_> = (0..1024).map(|i| left_to_right_glyph(i as f32, 1.0, i)).collect();
+            if store_positions {
+                shaped[1].y += 1.0;
+            }
+            let mut word = GlyphBuffer::from_shaped(&shaped);
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = word.heap_bytes(|ptr| seen.insert(ptr));
+            while word.len() > 16 {
+                let rest = word.remainder_from(16);
+                bytes += rest.heap_bytes(|ptr| seen.insert(ptr));
+                word.truncate(16);
+                bytes += word.heap_bytes(|ptr| seen.insert(ptr));
+                word = rest;
+            }
+            assert!(bytes < 64 * shaped.len(), "{bytes} bytes for {} glyphs", shaped.len());
+        }
+    }
+
+    #[test]
+    fn a_stored_remainder_from_zero_rebases_left_to_right_placements() {
+        let mut word = GlyphBuffer::from_shaped(&plain_run());
+        word.update_positions(|_, x, _| *x += 0.5);
+        let rest = word.remainder_from(0);
+        assert_eq!(
+            rest.placed().map(|glyph| glyph.cluster_start).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_places_glyphs_as_shaped(&rest, &plain_run());
+    }
+
+    #[test]
+    fn successive_right_to_left_breaks_move_only_cluster_offsets() {
+        let mut shaped = plain_run();
+        for (i, glyph) in shaped.iter_mut().rev().enumerate() {
+            glyph.is_rtl = true;
+            glyph.cluster_start = i as u32;
+            glyph.x += 0.5;
+        }
+        let word = GlyphBuffer::from_shaped(&shaped);
+        assert_places_glyphs_as_shaped(&word.remainder_from(0), &shaped);
+        let rest = word.remainder_before(2);
+        assert_eq!(rest.stored_glyph_at(1).unwrap().cluster_start, 0);
+        let mut last = rest.remainder_before(1);
+        last.shift_baseline(2.0);
+        shaped[0].cluster_start = 0;
+        shaped[0].y += 2.0;
+        assert_places_glyphs_as_shaped(&last, &shaped[..1]);
+    }
+
+    #[test]
     fn a_remainder_starts_at_the_start_of_the_run_and_of_the_text() {
         let shaped = plain_run();
         let expected = [left_to_right_glyph(0.0, 4.25, 0), left_to_right_glyph(4.25, 8.0, 1)];
@@ -1453,6 +1552,58 @@ mod glyph_buffer_tests {
     }
 
     #[test]
+    fn reserving_a_remainder_keeps_its_relative_positions() {
+        for rtl in [false, true] {
+            let mut shaped = plain_run();
+            if rtl {
+                for (i, glyph) in shaped.iter_mut().rev().enumerate() {
+                    glyph.is_rtl = true;
+                    glyph.cluster_start = i as u32;
+                    glyph.x += 0.5;
+                }
+            } else {
+                shaped[1].y += 1.0;
+            }
+            let word = GlyphBuffer::from_shaped(&shaped);
+            let mut rest = if rtl {
+                word.remainder_before(2)
+            } else {
+                word.remainder_from(1)
+            };
+            let placed: Vec<_> = rest.placed().collect();
+            rest.reserve(3);
+            assert!(rest.placed().eq(placed.iter().copied()));
+            for (index, glyph) in placed.into_iter().enumerate() {
+                assert_eq!(rest.stored_glyph_at(index), Some(glyph));
+            }
+            assert_places_glyphs_as_shaped(&word, &shaped);
+        }
+    }
+
+    #[test]
+    fn reserving_space_for_more_glyphs_keeps_the_shape() {
+        for positioned in [false, true] {
+            let mut shaped = plain_run();
+            if positioned {
+                shaped[1].y += 1.0;
+            }
+            let original = GlyphBuffer::from_shaped(&shaped);
+            let mut buffer = original.clone();
+            buffer.reserve(9);
+            assert_eq!(buffer.simple_advance, original.simple_advance);
+            assert_places_glyphs_as_shaped(&buffer, &shaped);
+            let at_start = buffer.as_ptr();
+            for glyph in original.placed() {
+                buffer.push_placed(glyph);
+            }
+            assert_eq!(buffer.as_ptr(), at_start);
+            assert_places_glyphs_as_shaped(&original, &shaped);
+            shaped.extend_from_within(..);
+            assert_places_glyphs_as_shaped(&buffer, &shaped);
+        }
+    }
+
+    #[test]
     fn appending_at_the_end_of_a_run_keeps_placements_derived() {
         let first = plain_run();
         let second = plain_run();
@@ -1462,6 +1613,8 @@ mod glyph_buffer_tests {
 
         assert!(buffer.append_keeping_placements_derived(&mut end, &appended, 20.75, 3));
         assert!(buffer.append_keeping_placements_derived(&mut end, &appended, 41.5, 6));
+        assert_eq!(buffer.simple_advance, 62.25);
+        assert_eq!(buffer.painted_origins(ASCENT, 1.0), Some([0.0, 0.0, 54.25, 0.0]));
         assert!(buffer.placements.is_none());
 
         let mut by_placing_glyphs = GlyphBuffer::from_shaped(&first);
@@ -1578,30 +1731,32 @@ mod shaping_cache_tests {
         }
     }
 
-    fn key(font_id: u64) -> FontShapeCacheKey {
-        FontShapeCacheKey {
+    fn key(font_id: u64, text: &[u16]) -> ShapeKey<'_> {
+        ShapeKey {
             font_id,
             language: ShapingLanguage::default(),
+            params: ShapeParams {
+                text_type: TextType::Common,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                joining_context: JoiningContext::default(),
+                vertical_forms: false,
+            },
+            text,
         }
     }
 
-    fn params_with_letter_spacing(letter_spacing: f32) -> ShapeParams {
-        ShapeParams {
-            text_type: TextType::Common,
-            letter_spacing,
-            word_spacing: 0.0,
-            joining_context: JoiningContext::default(),
-            vertical_forms: false,
-        }
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
     }
 
     #[test]
     fn repeated_lookups_shape_once() {
-        let mut cache = ShapingCache::default();
-        let text: Vec<u16> = "word".encode_utf16().collect();
+        let cache = ShapingCache::default();
+        let text = utf16("word");
         let mut shape_calls = 0;
         for _ in 0..3 {
-            let shape = cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
+            let shape = cache.shape_for(key(1, &text), || {
                 shape_calls += 1;
                 shape_with_glyph_count(4)
             });
@@ -1611,95 +1766,51 @@ mod shaping_cache_tests {
     }
 
     #[test]
-    fn distinct_params_for_the_same_text_shape_separately() {
-        let mut cache = ShapingCache::default();
-        let text: Vec<u16> = "word".encode_utf16().collect();
-        cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-        let mut second_params_shaped = false;
-        cache.shape_for(key(1), &text, params_with_letter_spacing(2.0), || {
-            second_params_shaped = true;
-            shape_with_glyph_count(2)
-        });
-        assert!(second_params_shaped);
-        let shape = cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || unreachable!());
-        assert_eq!(shape.glyphs.len(), 1);
+    fn threads_share_shapes() {
+        let cache = ShapingCache::default();
+        let text = utf16("word");
+        let shape = cache.shape_for(key(1, &text), || shape_with_glyph_count(4));
+        let shape_on_other_thread =
+            std::thread::scope(|scope| scope.spawn(|| cache.shape_for(key(1, &text), || unreachable!())).join());
+        assert!(Arc::ptr_eq(&shape, &shape_on_other_thread.unwrap()));
     }
 
     #[test]
-    fn languages_of_the_same_font_shape_separately() {
-        let mut cache = ShapingCache::default();
-        let text: Vec<u16> = "fi".encode_utf16().collect();
-        let turkish = FontShapeCacheKey {
-            font_id: 1,
-            language: ShapingLanguage(0x10),
-        };
-        cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-        let mut turkish_shaped = false;
-        cache.shape_for(turkish, &text, params_with_letter_spacing(0.0), || {
-            turkish_shaped = true;
-            shape_with_glyph_count(2)
-        });
-        assert!(turkish_shaped);
-        let shape = cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || unreachable!());
-        assert_eq!(shape.glyphs.len(), 1);
-        let shape = cache.shape_for(turkish, &text, params_with_letter_spacing(0.0), || unreachable!());
-        assert_eq!(shape.glyphs.len(), 2);
-    }
-
-    #[test]
-    fn single_ascii_fast_path_requires_common_text_without_spacing() {
-        let mut cache = ShapingCache::default();
-        let text = [b'a' as u16];
-        cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-        let font_cache = &cache.caches_by_font[&key(1)];
-        assert!(font_cache.single_ascii_common_shapes[b'a' as usize].is_some());
-        assert!(font_cache.shapes_by_text.is_empty());
-
-        cache.shape_for(key(1), &text, params_with_letter_spacing(2.0), || {
-            shape_with_glyph_count(1)
-        });
-        let font_cache = &cache.caches_by_font[&key(1)];
-        assert_eq!(font_cache.shapes_by_text.len(), 1);
-    }
-
-    #[test]
-    fn least_recently_used_font_is_evicted_at_capacity() {
-        let mut cache = ShapingCache::default();
-        let text = [b'a' as u16];
-        for font_id in 0..MAX_SHAPE_CACHE_FONTS as u64 {
-            cache.shape_for(key(font_id), &text, params_with_letter_spacing(0.0), || {
-                shape_with_glyph_count(1)
-            });
+    fn a_text_shapes_separately_for_everything_its_shape_depends_on() {
+        let cache = ShapingCache::default();
+        let text = utf16("fi");
+        let plain = key(1, &text);
+        let mut keys = [plain; 8];
+        keys[1].font_id = 2;
+        keys[2].language = ShapingLanguage(0x10);
+        keys[3].params.text_type = TextType::Ltr;
+        keys[4].params.letter_spacing = 2.0;
+        keys[5].params.word_spacing = 2.0;
+        keys[6].params.vertical_forms = true;
+        // NB: Every distinct bit pattern has a shape of its own.
+        keys[7].params.letter_spacing = -0.0;
+        for (index, key) in keys.iter().enumerate() {
+            cache.shape_for(*key, || shape_with_glyph_count(index + 1));
         }
-        cache.shape_for(key(0), &text, params_with_letter_spacing(0.0), || unreachable!());
-
-        let one_font_over_capacity = MAX_SHAPE_CACHE_FONTS as u64;
-        cache.shape_for(
-            key(one_font_over_capacity),
-            &text,
-            params_with_letter_spacing(0.0),
-            || shape_with_glyph_count(1),
-        );
-        cache.shape_for(key(0), &text, params_with_letter_spacing(0.0), || unreachable!());
-        assert_eq!(cache.caches_by_font.len(), MAX_SHAPE_CACHE_FONTS);
-        assert!(cache.caches_by_font.contains_key(&key(0)));
-        assert!(!cache.caches_by_font.contains_key(&key(1)));
-        assert!(cache.caches_by_font.contains_key(&key(one_font_over_capacity)));
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(cache.shape_for(*key, || unreachable!()).glyphs.len(), index + 1);
+        }
     }
 
-    fn counted_bytes(cache: &ShapingCache) -> usize {
-        cache
-            .caches_by_font
-            .values()
-            .flat_map(|font_cache| font_cache.shapes_by_text.iter())
-            .map(|(text, entry)| entry.size_in_bytes(text))
-            .sum()
+    #[test]
+    fn clearing_lets_go_of_all_shapes() {
+        let cache = ShapingCache::default();
+        let texts: Vec<Vec<u16>> = (0..100).map(|index| utf16(&format!("text-{index}"))).collect();
+        let shapes: Vec<_> = texts
+            .iter()
+            .map(|text| cache.shape_for(key(1, text), || shape_with_glyph_count(1)))
+            .collect();
+        cache.clear();
+        assert!(shapes.iter().all(|shape| Arc::strong_count(shape) == 1));
+    }
+
+    fn counted_bytes(shard: &ShapeCacheShard) -> usize {
+        shard.entries.iter().map(ShapeCacheEntry::size_in_bytes).sum()
     }
 
     #[test]
@@ -1710,117 +1821,58 @@ mod shaping_cache_tests {
         assert_eq!(median_tick([4, 1, 3, 2].into_iter()), Some(2));
     }
 
+    /// Looks `text` up in `shard` as `ShapingCache::shape_for()` does, and returns whether it had to be shaped.
+    fn use_text(
+        shard: &mut ShapeCacheShard,
+        hasher: &foldhash::fast::RandomState,
+        text: &[u16],
+        glyph_count: usize,
+    ) -> bool {
+        let key = key(1, text);
+        let hash = key.hash(hasher);
+        if shard.find(hash, &key).is_some() {
+            return false;
+        }
+        shard.insert(hash, &key, Arc::new(shape_with_glyph_count(glyph_count)), hasher);
+        true
+    }
+
     #[test]
-    fn overflowing_the_byte_budget_evicts_the_least_recently_used_half_of_all_texts() {
-        let mut cache = ShapingCache::default();
+    fn overflowing_the_byte_budget_evicts_the_least_recently_used_half_of_the_texts() {
+        let mut shard = ShapeCacheShard::default();
+        let hasher = foldhash::fast::RandomState::default();
         let glyph_count = 1000;
-        let text_bytes = {
-            let mut probe = ShapingCache::default();
-            let probe_text: Vec<u16> = "text-000000".encode_utf16().collect();
-            probe.shape_for(key(1), &probe_text, params_with_letter_spacing(0.0), || {
-                shape_with_glyph_count(glyph_count)
-            });
-            probe.bytes
-        };
-        let text_count = MAX_SHAPE_CACHE_BYTES / text_bytes;
+        assert!(use_text(&mut shard, &hasher, &utf16("text-000"), glyph_count));
+        let text_bytes = shard.bytes;
+        let text_count = MAX_SHAPE_CACHE_BYTES_PER_SHARD / text_bytes;
         let texts: Vec<Vec<u16>> = (0..text_count)
-            .map(|text_index| format!("text-{text_index:06}").encode_utf16().collect())
+            .map(|index| utf16(&format!("text-{index:03}")))
             .collect();
-        for (text_index, text) in texts.iter().enumerate() {
-            let font_id = (text_index % 2) as u64;
-            cache.shape_for(key(font_id), text, params_with_letter_spacing(0.0), || {
-                shape_with_glyph_count(glyph_count)
-            });
+        for text in &texts[1..] {
+            assert!(use_text(&mut shard, &hasher, text, glyph_count));
         }
-        assert!(cache.bytes <= MAX_SHAPE_CACHE_BYTES);
-        assert_eq!(cache.bytes, text_count * text_bytes);
-        assert_eq!(cache.bytes, counted_bytes(&cache));
+        assert_eq!(shard.bytes, text_count * text_bytes);
+        assert_eq!(shard.bytes, counted_bytes(&shard));
 
-        let overflowing_text: Vec<u16> = "one-more".encode_utf16().collect();
-        cache.shape_for(key(0), &overflowing_text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(glyph_count)
-        });
-        assert!(cache.bytes <= MAX_SHAPE_CACHE_BYTES / 2 + text_bytes);
-        assert_eq!(cache.bytes, counted_bytes(&cache));
-        let has_text =
-            |font_id: u64, text: &[u16]| cache.caches_by_font[&key(font_id)].shapes_by_text.contains_key(text);
-        assert!(!has_text(0, &texts[0]));
-        assert!(!has_text(1, &texts[1]));
-        assert!(has_text(((text_count - 1) % 2) as u64, &texts[text_count - 1]));
-        assert!(has_text(0, &overflowing_text));
+        assert!(!use_text(&mut shard, &hasher, &texts[0], glyph_count));
+        assert!(use_text(&mut shard, &hasher, &utf16("one-more"), glyph_count));
+        assert!(shard.bytes <= MAX_SHAPE_CACHE_BYTES_PER_SHARD / 2 + text_bytes);
+        assert_eq!(shard.bytes, counted_bytes(&shard));
+        assert!(!use_text(&mut shard, &hasher, &texts[0], glyph_count));
+        assert!(!use_text(&mut shard, &hasher, &texts[text_count - 1], glyph_count));
+        assert!(!use_text(&mut shard, &hasher, &utf16("one-more"), glyph_count));
+        assert!(use_text(&mut shard, &hasher, &texts[1], glyph_count));
     }
 
     #[test]
-    fn a_text_over_the_byte_budget_by_itself_is_not_kept() {
-        let mut cache = ShapingCache::default();
-        let glyph_count = MAX_SHAPE_CACHE_BYTES / size_of::<DrawGlyph>() + 1;
-        let text: Vec<u16> = "huge".encode_utf16().collect();
-        let shape = cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(glyph_count)
-        });
-        assert_eq!(shape.glyphs.len(), glyph_count);
-        assert_eq!(cache.bytes, 0);
-        assert_eq!(cache.bytes, counted_bytes(&cache));
-    }
-
-    #[test]
-    fn a_text_over_the_byte_budget_by_itself_is_not_kept_after_older_texts() {
-        let mut cache = ShapingCache::default();
-        let older_text: Vec<u16> = "older".encode_utf16().collect();
-        cache.shape_for(key(1), &older_text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-        let glyph_count = MAX_SHAPE_CACHE_BYTES / size_of::<DrawGlyph>() + 1;
-        let text: Vec<u16> = "huge".encode_utf16().collect();
-        let shape = cache.shape_for(key(1), &text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(glyph_count)
-        });
-        assert_eq!(shape.glyphs.len(), glyph_count);
-        assert_eq!(cache.bytes, 0);
-        assert_eq!(cache.bytes, counted_bytes(&cache));
-    }
-
-    #[test]
-    fn overflowing_the_per_font_text_capacity_evicts_the_least_recently_used_half_of_that_font() {
-        let mut cache = ShapingCache::default();
-        let texts: Vec<Vec<u16>> = (0..MAX_SHAPE_CACHE_TEXTS_PER_FONT)
-            .map(|text_index| format!("text-{text_index}").encode_utf16().collect())
-            .collect();
-        for text in &texts {
-            cache.shape_for(key(1), text, params_with_letter_spacing(0.0), || {
-                shape_with_glyph_count(1)
-            });
-        }
-        cache.shape_for(key(1), &texts[0], params_with_letter_spacing(0.0), || unreachable!());
-        let other_font_text: Vec<u16> = "other".encode_utf16().collect();
-        cache.shape_for(key(2), &other_font_text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-
-        let overflowing_text: Vec<u16> = "one-more".encode_utf16().collect();
-        cache.shape_for(key(1), &overflowing_text, params_with_letter_spacing(0.0), || {
-            shape_with_glyph_count(1)
-        });
-        cache.shape_for(key(1), &texts[0], params_with_letter_spacing(0.0), || unreachable!());
-        let font_cache = &cache.caches_by_font[&key(1)];
-        assert_eq!(font_cache.shapes_by_text.len(), MAX_SHAPE_CACHE_TEXTS_PER_FONT / 2);
-        assert!(font_cache.shapes_by_text.capacity() <= 4 * font_cache.shapes_by_text.len());
-        assert!(font_cache.shapes_by_text.contains_key(texts[0].as_slice()));
-        assert!(!font_cache.shapes_by_text.contains_key(texts[1].as_slice()));
-        assert!(
-            font_cache
-                .shapes_by_text
-                .contains_key(texts[texts.len() - 1].as_slice())
-        );
-        assert!(font_cache.shapes_by_text.contains_key(overflowing_text.as_slice()));
-        assert_eq!(cache.caches_by_font[&key(2)].shapes_by_text.len(), 1);
-        assert_eq!(cache.bytes, counted_bytes(&cache));
-
-        cache.shape_for(
-            key(1),
-            &overflowing_text,
-            params_with_letter_spacing(0.0),
-            || unreachable!(),
-        );
+    fn a_text_over_the_byte_budget_by_itself_is_not_kept_and_evicts_nothing() {
+        let mut shard = ShapeCacheShard::default();
+        let hasher = foldhash::fast::RandomState::default();
+        let glyph_count = MAX_SHAPE_CACHE_BYTES_PER_SHARD / size_of::<DrawGlyph>() + 1;
+        use_text(&mut shard, &hasher, &utf16("older"), 1);
+        assert!(use_text(&mut shard, &hasher, &utf16("huge"), glyph_count));
+        assert_eq!(shard.bytes, counted_bytes(&shard));
+        assert!(!use_text(&mut shard, &hasher, &utf16("older"), 1));
+        assert!(use_text(&mut shard, &hasher, &utf16("huge"), glyph_count));
     }
 }

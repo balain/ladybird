@@ -23,29 +23,24 @@ impl Clone for CppCell {
 /// The C++ classes of the cells that LibWeb's C++ code lends the exports of the crate, which name the class of a
 /// LentCppCell.
 pub(crate) mod cpp_class {
-    pub(crate) use libweb_rust::dom::node_class::node_classes::{Document, Element, Node};
+    pub(crate) use libweb_rust::dom::node_class::node_classes::{Document, Element};
 
     /// A GC::Cell of any class, which the code that the export hands it to does not rely on.
     pub(crate) enum Cell {}
 
-    /// A GC::Function<void()> that runs an abort algorithm.
-    pub(crate) enum AbortAlgorithm {}
     /// A GC::Function<void(double)> that runs with the animation frame callbacks of a Window.
     pub(crate) enum AnimationFrameSteps {}
+    /// An HTML::BrowsingContext.
+    pub(crate) enum BrowsingContext {}
+
+    /// An HTML::LocalNavigable.
+    pub(crate) enum LocalNavigable {}
     /// A Fetch::Fetching::BodyStreamPullSource.
     pub(crate) enum BodyStreamPullSource {}
     /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
     pub(crate) enum BytesSteps {}
     /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}
-    /// A CSS::CSSRule.
-    pub(crate) enum CSSRule {}
-    /// A CSS::CSSStyleDeclaration.
-    pub(crate) enum CSSStyleDeclaration {}
-    /// A CSS::CSSStyleProperties.
-    pub(crate) enum CSSStyleProperties {}
-    /// A CSS::CSSStyleSheet.
-    pub(crate) enum CSSStyleSheet {}
     /// An HTML::EnvironmentSettingsObject.
     pub(crate) enum EnvironmentSettingsObject {}
     /// A DOM::Event.
@@ -62,12 +57,16 @@ pub(crate) mod cpp_class {
     pub(crate) enum NativeCallbackSteps {}
     /// An HTML::NavigationParams.
     pub(crate) enum NavigationParams {}
+    /// A Page.
+    pub(crate) enum Page {}
+    /// A PageClient.
+    pub(crate) enum PageClient {}
     /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
-    /// A WebRTC::RTCPeerConnection.
-    pub(crate) enum RTCPeerConnection {}
     /// A Streams::ReadRequest.
     pub(crate) enum ReadRequest {}
+    /// An HTML::RemoteWindow.
+    pub(crate) enum RemoteWindow {}
     /// A Fetch::Infrastructure::ResponseView.
     pub(crate) enum ResponseView {}
     /// A GC::Function<void()> that streams run.

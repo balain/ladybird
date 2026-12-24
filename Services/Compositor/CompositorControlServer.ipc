@@ -2,20 +2,21 @@
 #include <LibCompositing/Types.h>
 #include <LibCompositing/UIOverlays.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/File.h>
-#include <LibIPC/TransportHandle.h>
 
 endpoint CompositorControlServer
 {
-    set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
+    set_font_service(IPC::ChannelEnd<FontClientEndpoint> end, IPC::File catalog, u64 catalog_size, u64 generation) =|
 
     [RustReceiver] set_window_server_may_show_high_dynamic_range(bool may_show) =|
 
-    connect_web_content() => (IPC::TransportHandle handle, i32 web_content_connection_id)
-    connect_render_clock(i32 web_content_connection_id, IPC::TransportHandle handle) =|
-    connect_video_presentation(i32 web_content_connection_id, IPC::TransportHandle handle) =|
-    create_presentation_connection(bool synthesizes_scroll_momentum, bool scrolls_elastically) => (IPC::TransportHandle handle, u64 presentation_id)
+    connect_web_content(i32 web_content_connection_id, IPC::ChannelEnd<CompositorWebContentServerEndpoint> client) =|
+    connect_render_clock(i32 web_content_connection_id, IPC::ChannelEnd<RenderClockServerEndpoint> client) =|
+    connect_video_presentation(i32 web_content_connection_id, IPC::ChannelEnd<VideoPresentationClientEndpoint> end) =|
+    // Synchronous, so that the browser finds out as it launches the Compositor if that one ends before it is up.
+    create_presentation_connection(IPC::ChannelEnd<CompositorPresentationServerEndpoint> client, bool synthesizes_scroll_momentum, bool scrolls_elastically) => (u64 presentation_id)
     [RustReceiver] bind_presentation(Web::CompositorContextId context_id, u64 presentation_id) => ()
     // The host handle's kind is None where the presentation has no remote layers.
     [RustReceiver] create_remote_layer(u64 presentation_id, u64 remote_layer_id) => (Compositing::RemoteLayerHostHandle host_handle)
@@ -26,8 +27,8 @@ endpoint CompositorControlServer
     [RustReceiver] show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId> context_id, Compositing::RemoteLayerWaitForFrame wait_for_frame) =|
     [RustReceiver] set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within) =|
     [RustReceiver] begin_synchronized_resize(u64 remote_layer_id, u64 token) =|
-    [RustReceiver] await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize size) =|
-    [RustReceiver] commit_synchronized_resize(u64 remote_layer_id, u64 token) =|
+    [RustReceiver] await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize size) => async ()
+    [RustReceiver] commit_synchronized_resize(u64 remote_layer_id, u64 token) => async ()
 
     create_context(Web::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id) => ()
 
@@ -40,10 +41,10 @@ endpoint CompositorControlServer
 
     set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility) =|
 
-    // Waits for the WebContent process to name the context and area of the screenshot, which it is told of after this
-    // returns. The screenshot is answered with did_take_screenshot().
-    take_screenshot(i32 web_content_connection_id, Compositing::ScreenshotRequestId request_id) => ()
-    cancel_screenshot(Compositing::ScreenshotRequestId request_id) =|
+    // Waits for the WebContent process to name the context and area of the screenshot. The process does so on another
+    // connection, so it is told of the screenshot after wait_for_earlier_messages() returns.
+    take_screenshot(i32 web_content_connection_id, Compositing::ScreenshotRequestId request_id) => async (Optional<Gfx::ShareableBitmap> screenshot)
+    wait_for_earlier_messages() => ()
     [RustReceiver] set_context_presents_from_cpu_memory(Web::CompositorContextId context_id, bool presents_from_cpu_memory) =|
     [RustReceiver] set_context_scales_frames_to_fit(Web::CompositorContextId context_id, bool scales_frames_to_fit) =|
     crash() =|

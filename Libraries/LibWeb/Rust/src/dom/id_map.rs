@@ -17,6 +17,7 @@
 //! track of gives a miss rather than a freed pointer. Elements leave the map as they leave the tree, so no entry is
 //! meant to outlive its element.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -25,11 +26,9 @@ use hashbrown::HashTable;
 use libgc_api::WeakImpl;
 use smallvec::SmallVec;
 
-use super::character_data::units_of_view;
 use super::node::NodeCell;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
@@ -37,8 +36,6 @@ use super::strings::string_hash;
 use super::strings::units_equal;
 use super::strings::units_hash;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The elements of a connected tree by their IDs, laid out as C++ embeds it in a tree scope's core: a pointer to the
 /// map, which Rust allocates as the first element with an ID joins the tree, or null while it has none.
@@ -50,7 +47,10 @@ pub struct IdMapField {
 const _: () = assert!(size_of::<IdMapField>() == 8 && align_of::<IdMapField>() == 8);
 
 struct IdMap {
-    entries: HashTable<IdEntry>,
+    /// The entry of one of the IDs, which needs no table: the shadow tree of a use element often has only one.
+    single: Option<IdEntry>,
+    /// The entries of the other IDs.
+    others: HashTable<IdEntry>,
 }
 
 /// The elements of the tree whose ID is `id`, in no particular order.
@@ -65,6 +65,25 @@ struct IdEntry {
 }
 
 const NO_FIRST: u32 = u32::MAX;
+
+impl IdEntry {
+    fn new(hash: u32, id: ak::Utf16FlyString) -> Self {
+        Self {
+            hash,
+            id,
+            elements: SmallVec::new(),
+            first: Cell::new(NO_FIRST),
+        }
+    }
+
+    /// Takes `element` out of the entry, along with any element that has died, and answers whether that left any.
+    fn remove(&mut self, element: NodeRef) -> bool {
+        self.elements
+            .retain(|weak| matches!(weak.get(), Some(other) if other != element));
+        self.first.set(if self.elements.len() == 1 { 0 } else { NO_FIRST });
+        !self.elements.is_empty()
+    }
+}
 
 /// The hash the table keys an entry by, which spreads AK's 32-bit hash over 64 bits: the table tells entries apart in a
 /// probe by the top bits of the hash, which AK's leaves zero.
@@ -124,7 +143,8 @@ impl IdMapField {
     fn map_mut(&self) -> &mut IdMap {
         if self.map.get().is_null() {
             self.map.set(Box::into_raw(Box::new(IdMap {
-                entries: HashTable::new(),
+                single: None,
+                others: HashTable::new(),
             })));
         }
         // SAFETY: Only this module writes the map, and its callers borrow it once at a time.
@@ -135,8 +155,31 @@ impl IdMapField {
 impl IdMap {
     #[inline(always)]
     fn find(&self, hash: u32, units: Utf16StringUnits<'_>) -> Option<&IdEntry> {
-        self.entries
+        if let Some(entry) = &self.single
+            && entry.hash == hash
+            && units_equal(entry.id.as_units(), units)
+        {
+            return Some(entry);
+        }
+        self.others
             .find(table_hash(hash), |entry| units_equal(entry.id.as_units(), units))
+    }
+
+    /// The entry of `id`, whose AK hash is `hash`, which is made if there is none.
+    fn ensure(&mut self, hash: u32, id: ak::Utf16FlyString) -> &mut IdEntry {
+        let raw = id.raw_identity();
+        let is_entry = |entry: &IdEntry| entry.id.raw_identity() == raw;
+        let is_single = match &self.single {
+            Some(entry) => is_entry(entry),
+            None => self.others.find(table_hash(hash), is_entry).is_none(),
+        };
+        if is_single {
+            return self.single.get_or_insert_with(|| IdEntry::new(hash, id));
+        }
+        self.others
+            .entry(table_hash(hash), is_entry, |entry| table_hash(entry.hash))
+            .or_insert_with(|| IdEntry::new(hash, id))
+            .into_mut()
     }
 }
 
@@ -167,28 +210,9 @@ fn add(main_thread: &mut MainThread<'_>, root: NodeRef, element: NodeRef, id: &F
     }
 
     let weak = WeakElement::new(main_thread, element);
-    let map = id_map_of(&root).map_mut();
-    let raw = id.raw_identity();
-    let entry = match map
-        .entries
-        .find_mut(table_hash(hash), |entry| entry.id.raw_identity() == raw)
-    {
-        Some(entry) => entry,
-        None => map
-            .entries
-            .insert_unique(
-                table_hash(hash),
-                IdEntry {
-                    hash,
-                    // SAFETY: The element's core holds the ID for the call.
-                    id: unsafe { ak::Utf16FlyString::from_raw_borrowed(raw) },
-                    elements: SmallVec::new(),
-                    first: Cell::new(NO_FIRST),
-                },
-                |entry| table_hash(entry.hash),
-            )
-            .into_mut(),
-    };
+    // SAFETY: The element's core holds the ID for the call.
+    let id = unsafe { ak::Utf16FlyString::from_raw_borrowed(id.raw_identity()) };
+    let entry = id_map_of(&root).map_mut().ensure(hash, id);
     entry.elements.push(weak);
     entry.first.set(if entry.elements.len() == 1 { 0 } else { NO_FIRST });
 }
@@ -201,20 +225,21 @@ fn remove(_main_thread: &mut MainThread<'_>, root: NodeRef, element: NodeRef, ha
     let Some(map) = (unsafe { id_map_of(&root).map.get().as_mut() }) else {
         return;
     };
-    let Ok(mut occupied) = map
-        .entries
-        .find_entry(table_hash(hash), |entry| units_equal(entry.id.as_units(), id))
-    else {
+    if let Some(entry) = &mut map.single
+        && entry.hash == hash
+        && units_equal(entry.id.as_units(), id)
+    {
+        if !entry.remove(element) {
+            map.single = None;
+        }
         return;
-    };
-    let entry = occupied.get_mut();
-    entry
-        .elements
-        .retain(|weak| matches!(weak.get(), Some(other) if other != element));
-    if entry.elements.is_empty() {
+    }
+    if let Ok(mut occupied) = map
+        .others
+        .find_entry(table_hash(hash), |entry| units_equal(entry.id.as_units(), id))
+        && !occupied.get_mut().remove(element)
+    {
         occupied.remove();
-    } else {
-        entry.first.set(if entry.elements.len() == 1 { 0 } else { NO_FIRST });
     }
 }
 
@@ -367,78 +392,28 @@ pub(crate) fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'
     Some(element)
 }
 
-/// Gets an element by ID given `node` and the ID whose code units C++ passes as a view of `length` Latin-1 code units
-/// at `latin1`, where it is not null, or UTF-16 code units at `utf16`, for DOM::ParentNode::get_element_by_id().
+/// Gets an element by ID given `node` and the ID whose raw word is `id`, for C++.
 ///
 /// # Safety
 ///
-/// The node must be live, the code units live for the call, and the call must be made on the main thread.
+/// `id` must be the raw word of a live string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_get_element_by_id(
-    node: &NodeCell,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> *const NodeCell {
+pub unsafe extern "C" fn rust_dom_get_element_by_id(node: EntryNode<'_>, id: usize) -> *const NodeCell {
+    let (_, node) = node.enter();
     // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
-    // SAFETY: The code units live for the call.
-    let element_id = unsafe { units_of_view(latin1, utf16, length) };
-    get_an_element_by_id(node, element_id).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
+    let id = unsafe { BorrowedString::from_raw(id) };
+    get_an_element_by_id(node, id.units()).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }
 
-/// Appends the elements of the connected tree whose root is `root` whose ID has the code units C++ passes as a view of
-/// `length` Latin-1 code units at `latin1`, where it is not null, or UTF-16 code units at `utf16`, to `result`: in tree
-/// order if `in_tree_order` is true, and otherwise in no particular order.
-///
-/// # Safety
-///
-/// The root must be a live document or shadow root, the code units live for the call, `result` the core of a
-/// DOM::RootedNodeList that lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_elements_with_id(
-    root: &NodeCell,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    in_tree_order: bool,
-    result: &RootedNodeListCore,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, root) = unsafe { main_thread_and_node(root) };
-    // SAFETY: The list lives for the call, and nothing else uses it.
-    let mut result = unsafe { RootedNodes::from_core(result) };
-    // SAFETY: The code units live for the call.
-    let units = unsafe { units_of_view(latin1, utf16, length) };
-    let Some(entry) = id_map_of(&root)
-        .map()
-        .and_then(|map| map.find(units_hash(&units), units))
-    else {
+/// Appends the elements of the connected tree whose root is `root` whose ID is `id` to `result`, in no particular order.
+pub(crate) fn elements_with_id(root: NodeRef, id: &ak::Utf16FlyString, result: &mut RootedNodes<'_>) {
+    // SAFETY: The string lives for the call.
+    let hash = unsafe { string_hash(id.raw_identity()) };
+    let Some(entry) = id_map_of(&root).map().and_then(|map| map.find(hash, id.as_units())) else {
         return;
     };
-    if in_tree_order {
-        let count = entry.elements.iter().filter(|weak| weak.get().is_some()).count();
-        if count > 1 {
-            // NB: Several elements with the ID are found in tree order by walking the tree, up to the last of them,
-            //     which sorting them by comparing their tree positions can take quadratic time for, as for siblings.
-            let mut remaining = count;
-            let mut current = Some(root);
-            while let Some(node) = current
-                && remaining > 0
-            {
-                if has_id(node, units) {
-                    result.push(node);
-                    remaining -= 1;
-                }
-                current = node.next_in_subtree(root);
-            }
-            return;
-        }
-    }
-    for weak in &entry.elements {
-        if let Some(element) = weak.get() {
-            result.push(element);
-        }
+    for element in entry.elements.iter().filter_map(WeakElement::get) {
+        result.push(element);
     }
 }
 
@@ -447,11 +422,7 @@ pub unsafe extern "C" fn rust_dom_elements_with_id(
 pub(crate) fn element_with_id(root: NodeRef, id: &ak::Utf16FlyString) -> (Option<NodeRef>, usize) {
     // SAFETY: The string lives for the call.
     let hash = unsafe { string_hash(id.raw_identity()) };
-    element_with_id_units(root, hash, id.as_units())
-}
-
-fn element_with_id_units(root: NodeRef, hash: u32, units: Utf16StringUnits<'_>) -> (Option<NodeRef>, usize) {
-    let Some(entry) = id_map_of(&root).map().and_then(|map| map.find(hash, units)) else {
+    let Some(entry) = id_map_of(&root).map().and_then(|map| map.find(hash, id.as_units())) else {
         return (None, 0);
     };
     let mut element = None;
@@ -465,33 +436,13 @@ fn element_with_id_units(root: NodeRef, hash: u32, units: Utf16StringUnits<'_>) 
     (element, count)
 }
 
-/// An element of the connected tree whose root is `root` whose ID is the string whose raw word is `id`, or null if there
-/// is none, and in `count`, how many such elements there are.
-///
-/// # Safety
-///
-/// The root must be a live document or shadow root, the string live for the call, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_with_id(root: &NodeCell, id: usize, count: &mut usize) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, root) = unsafe { main_thread_and_node(root) };
-    // SAFETY: The string lives for the call.
-    let units = unsafe { ak::utf16_string_units(&id) };
-    // SAFETY: The string lives for the call.
-    let hash = unsafe { string_hash(id) };
-    let (element, element_count) = element_with_id_units(root, hash, units);
-    *count = element_count;
-    element.map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
-}
-
 /// Calls `callback` with the raw word of each ID of an element of the connected tree whose root is `root`, in no
 /// particular order. The callback must not change the tree or the IDs of its elements.
-pub(crate) fn for_each_id(root: NodeRef, mut callback: impl FnMut(usize)) {
+pub(crate) fn for_each_id(root: NodeRef, mut callback: impl FnMut(&ak::Utf16FlyString)) {
     let Some(map) = id_map_of(&root).map() else {
         return;
     };
-    for entry in &map.entries {
-        callback(entry.id.raw_identity());
+    for entry in map.single.iter().chain(&map.others) {
+        callback(&entry.id);
     }
 }

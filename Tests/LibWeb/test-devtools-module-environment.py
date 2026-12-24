@@ -9,12 +9,12 @@ module's bindings."""
 
 import argparse
 import http.server
-import json
-import socket
 import subprocess
 import tempfile
 import threading
-import time
+
+from devtools import Connection
+from devtools import wait_for_port
 
 PAGE = b"""<!DOCTYPE html>
 <script type="module">
@@ -38,50 +38,6 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
-
-
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
-class Connection:
-    def __init__(self, port, timeout):
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.1)
-        self.buffer = b""
-
-    def receive(self):
-        while True:
-            separator = self.buffer.find(b":")
-            if separator != -1:
-                length = int(self.buffer[:separator])
-                if len(self.buffer) >= separator + 1 + length:
-                    packet = self.buffer[separator + 1 : separator + 1 + length]
-                    self.buffer = self.buffer[separator + 1 + length :]
-                    return json.loads(packet)
-            chunk = self.socket.recv(65536)
-            if not chunk:
-                raise EOFError("the DevTools server closed the connection")
-            self.buffer += chunk
-
-    def send(self, packet):
-        data = json.dumps(packet).encode()
-        self.socket.sendall(str(len(data)).encode() + b":" + data)
-
-    def wait_for(self, predicate):
-        while True:
-            packet = self.receive()
-            if predicate(packet):
-                return packet
 
 
 def paused_frame_actor(packet):
@@ -108,7 +64,6 @@ def binding_values(environment):
 def run_test(browser_binary):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PageHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    devtools_port = free_port()
     with tempfile.TemporaryDirectory() as profile, tempfile.TemporaryFile(mode="w+") as log:
         browser = subprocess.Popen(
             [
@@ -116,14 +71,14 @@ def run_test(browser_binary):
                 "--profile-path",
                 profile,
                 "--headless=manual",
-                f"--devtools={devtools_port}",
+                "--devtools=0",
                 f"http://127.0.0.1:{server.server_port}/",
             ],
             stdout=log,
             stderr=log,
         )
         try:
-            connection = Connection(devtools_port, timeout=30)
+            connection = Connection(wait_for_port(browser, log), timeout=30)
             connection.receive()
             connection.send({"to": "root", "type": "listTabs"})
             tab = connection.wait_for(lambda packet: "tabs" in packet)["tabs"][0]

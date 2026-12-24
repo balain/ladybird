@@ -7,6 +7,8 @@
 //! What a copied or cut selection becomes on the clipboard: its text/plain representation, which the stringifier of a
 //! selection shares, and its text/html representation, the styled markup of the rendered selection.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::entry_node::EntryRange;
 use std::collections::HashSet;
 use std::ptr::NonNull;
 
@@ -19,14 +21,16 @@ use crate::css::serialize::serialize_style_value_to_utf16;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::editability::{editing_host, is_editing_host};
 use crate::dom::element_core::Attribute;
-use crate::dom::hooks;
+use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
+use crate::dom::hooks::{self, GeometryRead, LayoutRead};
 use crate::dom::html_serialization::html_fragment_serialization;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_IS_HTML_DOCUMENT, NodeType};
 use crate::dom::node_objects::{create_document_fragment, create_text};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{
-    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point, range_boundary_points, range_common_ancestor,
+    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point, range_boundary_points, range_collapsed,
+    range_common_ancestor,
 };
 use crate::dom::remove::remove;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
@@ -46,8 +50,10 @@ use crate::editing::replacement::{
 };
 use crate::editing::visible_position::VisiblePosition;
 use crate::html::focus::is_inert;
+use crate::html::input_state;
 use crate::html::offset_parent::flat_tree_parent_element;
 use crate::html::presentational_hints::attribute;
+use crate::html::text_control::{active_text_control, selected_text_of_active_text_control};
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::query::inline_cursor::InlineCursor;
 use crate::layout::row_reads::RowSnapshot;
@@ -56,10 +62,9 @@ use crate::painting::ffi::{render_state_text_has_lines, render_state_text_line_b
 use crate::painting::paint_read::PaintSource;
 use crate::render_state::DocumentHost;
 use crate::selection::caret_navigation::read_layout_for_editing;
+use crate::selection::core::selection_range_of;
 use crate::stage::MainThread;
 use ak::character_types::is_ascii_space;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 const SPACE: u16 = b' ' as u16;
 const TAB: u16 = b'\t' as u16;
@@ -488,7 +493,7 @@ impl RangeTextSerializer<'_, '_> {
                 && !self.rows.text_awaiting_render().contains(&layout_text)
                 && let Some(text) = &slot.rendered
             {
-                text.text.as_slice()
+                text.text.as_ref()
             } else {
                 owned = rendered_text_of_text_row(self.host, layout_text);
                 &owned
@@ -1672,14 +1677,9 @@ fn serialize_accumulated_fragment(
 
 /// The text/plain representation of `range` for the clipboard, as the raw word of a string the caller takes. The layout
 /// must be up to date.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboard(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboard(range: EntryRange<'_>) -> usize {
+    let (mut main_thread, range) = range.enter();
     Utf16String::from_utf16(&serialize_range_as_plain_text(
         &mut main_thread,
         range,
@@ -1688,17 +1688,56 @@ pub unsafe extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboar
     .into_raw()
 }
 
-/// The text/html representation of `range`, which must not be collapsed, for the clipboard, as the raw word of a string
-/// the caller takes. The layout must be up to date for the common ancestor of the range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
+/// The text that is selected in `document`, as it is copied. Updates the layout.
+pub(crate) fn selected_text(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+    hooks::prepare_geometry_read(main_thread, document, GeometryRead::SelectedText);
+
+    if active_text_control(document).is_some_and(|control| {
+        control.class_id() == NodeClassId::HTMLInputElement
+            && input_state::type_state(control) == INPUT_TYPE_STATE_PASSWORD
+    }) {
+        // Apparently nobody wants bullet characters. We leave the clipboard alone here like other browsers.
+        return Utf16String::default();
+    }
+    if let Some(text) = selected_text_of_active_text_control(main_thread, document) {
+        return text;
+    }
+    let Some(range) = selection_range_of(document) else {
+        return Utf16String::default();
+    };
+    // SAFETY: The selection keeps its range alive, and serializing it runs no script.
+    let range = unsafe { range.as_ref() };
+    Utf16String::from_utf16(&serialize_range_as_plain_text(
+        main_thread,
+        range,
+        TextDestination::Clipboard,
+    ))
+}
+
+/// The markup of what is selected in `document`, as it is copied, which is empty for a selection in a text control.
+/// Updates the layout.
+pub(crate) fn selected_html(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+    if selected_text_of_active_text_control(main_thread, document).is_some() {
+        return Utf16String::default();
+    }
+    let Some(range) = selection_range_of(document) else {
+        return Utf16String::default();
+    };
+    // SAFETY: The selection keeps its range alive, and serializing it runs no script.
+    let range = unsafe { range.as_ref() };
+    if range_collapsed(range.core()) {
+        return Utf16String::default();
+    }
+    let common_ancestor = NodeRef::from(range_common_ancestor(main_thread, range));
+    hooks::update_layout_if_needed_for_node(main_thread, common_ancestor, LayoutRead::ComputedStyle);
+    Utf16String::from_utf16(&serialize_styled_markup_for_clipboard(main_thread, range))
+}
+
+/// The text that is selected in `document`, as it is copied, as the raw word of a string the caller takes, for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_serialize_range_as_html_for_clipboard(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    Utf16String::from_utf16(&serialize_styled_markup_for_clipboard(&mut main_thread, range)).into_raw()
+pub extern "C" fn rust_editing_selected_text(document: EntryNode<'_>) -> usize {
+    let (mut main_thread, document) = document.enter();
+    selected_text(&mut main_thread, document).into_raw()
 }
 
 /// Whether `element` is one that clipboard markup must not bring into the document, as it would load, run or apply
@@ -1713,7 +1752,7 @@ fn is_active_element(element: NodeRef) -> bool {
 }
 
 /// Whether `attribute` of `element` runs script, embeds a document, or holds a javascript: URL.
-fn is_unsafe_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, attribute: &Attribute) -> bool {
+fn is_unsafe_attribute(element: NodeRef, attribute: &Attribute) -> bool {
     let name = attribute.name().parts().local_name().units();
     if (name.len() >= 2 && name.code_unit_at(0) == u16::from(b'o') && name.code_unit_at(1) == u16::from(b'n'))
         || attribute.name().parts().local_name().raw_identity() == ak::fly_string_raw!("srcdoc")
@@ -1735,7 +1774,9 @@ fn is_unsafe_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, attri
     ) {
         return false;
     }
-    hooks::encoding_parse_url(main_thread, element, &attribute.value().to_utf16_string())
+    element
+        .document_object()
+        .encoding_parse_url(attribute.value().units())
         .is_some_and(|url| url.scheme() == "javascript")
 }
 
@@ -1768,7 +1809,7 @@ pub(crate) fn sanitize_clipboard_html(
                 .into_iter()
                 .flat_map(|element| element.attributes())
             {
-                if is_unsafe_attribute(main_thread, current, attribute) {
+                if is_unsafe_attribute(current, attribute) {
                     attributes_to_remove.push(attribute.name().as_string().to_fly_string());
                 }
             }

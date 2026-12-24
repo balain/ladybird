@@ -80,7 +80,7 @@ unsafe impl Trace for EcmascriptFunctionObjectStorage {
 }
 
 pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: EcmascriptFunctionObject::internal_get_own_property,
+    internal_get_own_property: Some(EcmascriptFunctionObject::internal_get_own_property),
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
     is_cacheable_for_absence_of: |_, _, property_key| {
@@ -93,7 +93,7 @@ pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
                 | ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION,
         )
     }),
-    internal_own_property_keys: EcmascriptFunctionObject::internal_own_property_keys,
+    internal_own_property_keys: Some(EcmascriptFunctionObject::internal_own_property_keys),
     internal_call: Some(EcmascriptFunctionObject::internal_call),
     internal_construct: Some(EcmascriptFunctionObject::internal_construct),
     has_constructor: |object| as_ecmascript_function(object).has_constructor(),
@@ -174,13 +174,16 @@ pub fn value_as_ecmascript_function_object(value: Value) -> Option<Gc<Ecmascript
     as_ecmascript_function_object(value.as_object())
 }
 
-fn performs_prepare_for_tail_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
+/// Whether `function` is one of the builtins that forward their call to another function, whose frames the legacy
+/// `caller` property and stack traces skip: JIT code calls and constructs their targets without them.
+pub(crate) fn forwards_its_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
     let Some(function) = function.upcast::<Object>().downcast::<RawNativeFunction>() else {
         return false;
     };
     FunctionPrototype::is_call_function(vm, &function)
         || FunctionPrototype::is_apply_function(vm, &function)
         || ReflectObject::is_apply_function(vm, &function)
+        || ReflectObject::is_construct_function(vm, &function)
 }
 
 fn prototype_for_function_kind(realm: Gc<Realm>, kind: FunctionKind) -> Gc<Object> {
@@ -488,12 +491,29 @@ impl EcmascriptFunctionObject {
     }
 
     /// Whether the function has the property `property_key` without having made it yet, which looking it up makes.
-    #[cfg(feature = "jit")]
     pub(crate) fn has_lazy_property(&self, property_key: &PropertyKey) -> bool {
         (self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
             && (*property_key == NAMES.length || *property_key == NAMES.name))
             || (self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
                 && *property_key == NAMES.prototype)
+    }
+
+    /// The value of "length" or "name" while the function has not made them yet, which is the value making them gives
+    /// them, or `None`.
+    pub(crate) fn lazy_length_or_name(&self, vm: &Vm, property_key: &PropertyKey) -> Option<Value> {
+        if !self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
+            return None;
+        }
+        if *property_key == NAMES.length {
+            return Some(Value::from_i32(self.function_length()));
+        }
+        if *property_key == NAMES.name {
+            return Some(Value::from_string(PrimitiveString::create_from_fly_string(
+                vm,
+                &self.name(),
+            )));
+        }
+        None
     }
 
     pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
@@ -880,26 +900,16 @@ impl EcmascriptFunctionObject {
 
     // 10.2.1.2 OrdinaryCallBindThis ( F, calleeContext, thisArgument ), https://tc39.es/ecma262/#sec-ordinarycallbindthis
     pub fn ordinary_call_bind_this(&self, vm: &Vm, callee_context: &ExecutionContext, this_argument: Value) {
-        if let Some(this_value) =
-            self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument)
-        {
-            callee_context.this_value.set(this_value);
-        }
+        let this_value = self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument);
+        callee_context.this_value.set(this_value);
     }
 
-    /// OrdinaryCallBindThis() for a call whose callee context has `local_env` as its LexicalEnvironment: binds and
-    /// returns the this value, or returns nothing if the function's this is lexical.
-    pub fn resolve_and_bind_this(
-        &self,
-        vm: &Vm,
-        local_env: Option<Gc<Environment>>,
-        this_argument: Value,
-    ) -> Option<Value> {
-        // 1. Let thisMode be F.[[ThisMode]].
-        // If thisMode is lexical, return unused.
-        if self.this_mode() == ThisMode::Lexical {
-            return None;
-        }
+    /// Binds and returns the this value for a call that uses its receiver and has `local_env` as its LexicalEnvironment.
+    pub fn resolve_and_bind_this(&self, vm: &Vm, local_env: Option<Gc<Environment>>, this_argument: Value) -> Value {
+        // 1. Let thisMode be func.[[ThisMode]].
+        // 2. If thisMode is lexical, return unused.
+        // NB: Callers skip OrdinaryCallBindThis for functions that do not use the supplied receiver, including arrows.
+        debug_assert!(self.uses_this() && self.this_mode() != ThisMode::Lexical);
 
         // 3. Let calleeRealm be F.[[Realm]].
         let callee_realm = self.realm().expect("an ECMAScript function has a realm");
@@ -944,7 +954,7 @@ impl EcmascriptFunctionObject {
         }
 
         // 10. Return unused.
-        Some(this_value)
+        this_value
     }
 
     /// The LexicalEnvironment and VariableEnvironment of a call of the function in an inline frame: a new function
@@ -1102,8 +1112,12 @@ impl EcmascriptFunctionObject {
         self.shared_data().can_inline_call()
     }
 
+    pub fn can_inline_async_call(&self) -> bool {
+        self.shared_data().can_inline_async_call()
+    }
+
     pub fn inline_call_executable(&self) -> Gc<Executable> {
-        assert!(self.can_inline_call());
+        assert!(self.can_inline_call() || self.can_inline_async_call());
         self.shared_data()
             .executable()
             .expect("a function that can be called inline has an executable")
@@ -1246,9 +1260,11 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             };
 
-            // NB: The spec has these built-ins perform PrepareForTailCall(), which discards their execution context
-            //     before they call this function. We don't implement it, so skip the frames we keep for them.
-            if performs_prepare_for_tail_call(vm, function) {
+            // NB: The spec has call, apply and Reflect.apply perform PrepareForTailCall(), which discards their
+            //     execution context before they call this function. We don't implement it, so skip the frames we keep
+            //     for them. JIT code calls and constructs the targets of these builtins and of Reflect.construct
+            //     without a frame of the builtin, so the frame of Reflect.construct is skipped too.
+            if forwards_its_call(vm, function) {
                 return ControlFlow::Continue(());
             }
 

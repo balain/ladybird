@@ -8,8 +8,6 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::mem::offset_of;
-use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use ak::Utf16String;
@@ -20,11 +18,12 @@ use libweb_rust::dom::event::EventKind;
 use super::event_modifier::EventModifierInit;
 use super::touch::Touch;
 use super::touch_list::TouchList;
-use super::ui_event::{UIEvent, UIEventData};
+use super::ui_event::UIEvent;
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInterface};
 
 /// The dictionary TouchEventInit of UIEvents/TouchEvent.idl.
@@ -36,13 +35,12 @@ pub(crate) struct TouchEventInit<'vm> {
 }
 
 /// The modifier keys of a TouchEvent.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TouchEventModifiers {
-    alt_key: bool,
-    meta_key: bool,
-    ctrl_key: bool,
-    shift_key: bool,
+    pub(super) alt_key: bool,
+    pub(super) meta_key: bool,
+    pub(super) ctrl_key: bool,
+    pub(super) shift_key: bool,
 }
 
 // https://w3c.github.io/touch-events/#touchevent-interface
@@ -61,13 +59,7 @@ pub(crate) struct TouchEvent {
     modifiers: TouchEventModifiers,
 }
 
-impl Inherits<UIEvent> for TouchEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, ui_event) == 0;
-
-    fn parent(&self) -> &UIEvent {
-        &self.ui_event
-    }
-}
+inherits_event!(TouchEvent, UIEvent, ui_event);
 
 impl Wrappable for TouchEvent {}
 
@@ -76,7 +68,7 @@ fn is_same_target(target: Option<&CppEventTarget>, other: *mut c_void) -> bool {
 }
 
 impl TouchEvent {
-    fn create(
+    pub(super) fn create(
         vm: &Vm,
         ui_event: UIEvent,
         touches: &[Ref<Touch>],
@@ -245,42 +237,7 @@ pub(crate) fn create_touch_event_for_create_event(vm: &Vm, time_stamp: f64) -> R
     TouchEvent::create(vm, ui_event, &[], &[], &[], modifiers)
 }
 
-/// # Safety
-///
-/// The type and the view of `event` must be live.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_ui_events_create_touch_event(
-    event: &UIEventData,
-    touches: ak::Span<'_, NonNull<c_void>>,
-    target_touches: ak::Span<'_, NonNull<c_void>>,
-    changed_touches: ak::Span<'_, NonNull<c_void>>,
-    modifiers: TouchEventModifiers,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let to_touches = |cells: ak::Span<'_, NonNull<c_void>>| {
-        let touches = MarkedVec::with_capacity(vm, cells.as_slice().len());
-        for &cell in cells.as_slice() {
-            // SAFETY: C++ lends live Touch objects.
-            touches.push(unsafe { cell_from_abi::<Touch>(cell.as_ptr()) });
-        }
-        touches
-    };
-    let touches = to_touches(touches);
-    let target_touches = to_touches(target_touches);
-    let changed_touches = to_touches(changed_touches);
-    cell_into_abi(TouchEvent::create(
-        vm,
-        // SAFETY: Guaranteed by the caller.
-        unsafe { UIEvent::from_data::<TouchEvent>(EventKind::Other, event) },
-        &touches.values(),
-        &target_touches.values(),
-        &changed_touches.values(),
-        modifiers,
-    ))
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_retarget_touch_lists(event: &EventCell) {
+pub(crate) fn retarget_touch_lists(event: &EventCell) {
     if let Some(event) = AnyEvent::of_cell(event).downcast::<TouchEvent>() {
         event.retarget_touch_lists(Vm::of_this_thread());
     }

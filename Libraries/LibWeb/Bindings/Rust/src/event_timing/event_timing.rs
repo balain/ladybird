@@ -4,22 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::bindings::interface::cell_from_abi;
 use crate::bindings::world::on_main_thread;
+use crate::gamepad::gamepad::current_high_resolution_time;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use libweb_rust::dom::bindings::EventTimingEntry;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
 
 use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{InterfaceCell, Ref, cell_into_abi};
+use crate::bindings::interface::Ref;
 use crate::dom::event::AnyEvent;
 use crate::event_timing::event_counts::EventCounts;
-use crate::event_timing::performance_event_timing::PerformanceEventTiming;
+use crate::event_timing::performance_event_timing::{
+    DEFAULT_DURATION_THRESHOLD, PendingEventTiming, PerformanceEventTiming,
+};
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::ui_events::input_event::InputEvent;
@@ -36,18 +41,19 @@ unsafe extern "C" {
 #[derive(Trace)]
 pub(crate) struct WindowEventTimingState {
     // entries to be queued, a list that stores PerformanceEventTiming objects, which will initially be empty.
-    entries_to_be_queued: GcRefCell<Vec<Ref<PerformanceEventTiming>>>,
+    // NB: This and the pending key downs and pointer downs hold what the entries hold, see PendingEventTiming.
+    entries_to_be_queued: GcRefCell<Vec<PendingEventTiming>>,
     // has dispatched input event, a boolean which is initially set to false.
     has_dispatched_input_event: Cell<bool>,
     // user interaction value, an integer which is initially set to a random integer between 100 and 10000.
     user_interaction_value: Cell<u64>,
     // pending key downs, a map of integers to PerformanceEventTimings which is initially empty.
-    pending_key_downs: GcRefCell<Vec<(u32, Ref<PerformanceEventTiming>)>>,
+    pending_key_downs: GcRefCell<Vec<(u32, PendingEventTiming)>>,
     // pointer interaction value map, a map of integers which is initially empty.
     #[gc(untraced)]
     pointer_interaction_value_map: RefCell<Vec<(i32, u64)>>,
     // pending pointer downs, a map of integers to PerformanceEventTimings which is initially empty.
-    pending_pointer_downs: GcRefCell<Vec<(i32, Ref<PerformanceEventTiming>)>>,
+    pending_pointer_downs: GcRefCell<Vec<(i32, PendingEventTiming)>>,
     // is contextmenu triggered, a boolean which is initially set to false.
     is_contextmenu_triggered: Cell<bool>,
     // AD-HOC: The interactionId of the last keydown, which its keypress and a click that it simulates share.
@@ -61,6 +67,10 @@ pub(crate) struct WindowEventTimingState {
     // interactionCount, an integer which counts the total number of distinct user interactions, for which there was a
     // unique interactionId computed via computing interactionId.
     interaction_count: Cell<u64>,
+    // OPTIMIZATION: The targetSelector of the last timed event, which the next entry shares if its selector is the
+    //               same, as the events of a row mostly go to one target.
+    #[gc(untraced)]
+    last_target_selector: RefCell<Utf16String>,
 }
 
 static WINDOW_EVENT_TIMING_STATE_CLASS: EmbedderClass<WindowEventTimingState> =
@@ -91,6 +101,7 @@ impl WindowEventTimingState {
             last_click_interaction_value: Cell::new(None),
             event_counts: Cell::new(None),
             interaction_count: Cell::new(0),
+            last_target_selector: RefCell::default(),
         })
     }
 
@@ -111,48 +122,54 @@ impl WindowEventTimingState {
         self.has_dispatched_input_event.get()
     }
 
-    fn take_pending_key_down(&self, vm: &Vm, code: u32) -> Option<Ref<PerformanceEventTiming>> {
+    fn take_pending_key_down(&self, vm: &Vm, code: u32) -> Option<PendingEventTiming> {
         let mut pending_key_downs = self.pending_key_downs.borrow_mut(vm);
         let index = pending_key_downs.iter().position(|(key, _)| *key == code)?;
         Some(pending_key_downs.remove(index).1)
     }
 
-    fn take_pending_pointer_down(&self, vm: &Vm, pointer_id: i32) -> Option<Ref<PerformanceEventTiming>> {
+    fn take_pending_pointer_down(&self, vm: &Vm, pointer_id: i32) -> Option<PendingEventTiming> {
         let mut pending_pointer_downs = self.pending_pointer_downs.borrow_mut(vm);
         let index = pending_pointer_downs.iter().position(|(key, _)| *key == pointer_id)?;
         Some(pending_pointer_downs.remove(index).1)
     }
 
-    fn pending_key_down(&self, code: u32) -> Option<Ref<PerformanceEventTiming>> {
-        self.pending_key_downs
-            .borrow()
-            .iter()
-            .find(|(key, _)| *key == code)
-            .map(|(_, entry)| *entry)
-    }
-
-    fn set_pending_key_down(&self, vm: &Vm, code: u32, entry: Ref<PerformanceEventTiming>) {
+    /// Sets pendingKeyDowns[code] to `entry`, and answers the entry that it replaces, if it existed.
+    fn replace_pending_key_down(&self, vm: &Vm, code: u32, entry: PendingEventTiming) -> Option<PendingEventTiming> {
         let mut pending_key_downs = self.pending_key_downs.borrow_mut(vm);
         match pending_key_downs.iter_mut().find(|(key, _)| *key == code) {
-            Some(pending_key_down) => pending_key_down.1 = entry,
-            None => pending_key_downs.push((code, entry)),
+            Some(pending_key_down) => Some(core::mem::replace(&mut pending_key_down.1, entry)),
+            None => {
+                pending_key_downs.push((code, entry));
+                None
+            }
         }
     }
 
-    fn pending_pointer_down(&self, pointer_id: i32) -> Option<Ref<PerformanceEventTiming>> {
-        self.pending_pointer_downs
-            .borrow()
-            .iter()
-            .find(|(key, _)| *key == pointer_id)
-            .map(|(_, entry)| *entry)
-    }
-
-    fn set_pending_pointer_down(&self, vm: &Vm, pointer_id: i32, entry: Ref<PerformanceEventTiming>) {
+    /// Sets pendingPointerDowns[pointerId] to `entry`, and answers the entry that it replaces, if it existed.
+    fn replace_pending_pointer_down(
+        &self,
+        vm: &Vm,
+        pointer_id: i32,
+        entry: PendingEventTiming,
+    ) -> Option<PendingEventTiming> {
         let mut pending_pointer_downs = self.pending_pointer_downs.borrow_mut(vm);
         match pending_pointer_downs.iter_mut().find(|(key, _)| *key == pointer_id) {
-            Some(pending_pointer_down) => pending_pointer_down.1 = entry,
-            None => pending_pointer_downs.push((pointer_id, entry)),
+            Some(pending_pointer_down) => Some(core::mem::replace(&mut pending_pointer_down.1, entry)),
+            None => {
+                pending_pointer_downs.push((pointer_id, entry));
+                None
+            }
         }
+    }
+
+    /// `target_selector`, sharing the string of the last one if it is the same.
+    fn share_target_selector(&self, target_selector: Utf16String) -> Utf16String {
+        let mut last_target_selector = self.last_target_selector.borrow_mut();
+        if *last_target_selector != target_selector {
+            *last_target_selector = target_selector;
+        }
+        last_target_selector.clone()
     }
 
     fn pointer_interaction_value(&self, pointer_id: i32) -> Option<u64> {
@@ -273,7 +290,7 @@ fn compute_interaction_id(vm: &Vm, event: AnyEvent, window: &CppWindow) -> u64 {
         // 6. Let interactionId be window's user interaction value value.
         // 7. Set entry's interactionId to interactionId.
         // AD-HOC: The keydown has its interactionId already, see above.
-        let interaction_id = entry.interaction_id.get();
+        let interaction_id = entry.interaction_id;
 
         // AD-HOC: A click that the release of a key simulates, such as that of the space key on a button, comes after
         //         its keyup, and shares the interactionId of that key, even if another key was pressed since. This does
@@ -370,7 +387,7 @@ fn compute_interaction_id(vm: &Vm, event: AnyEvent, window: &CppWindow) -> u64 {
     // 5. Let pointerDownEntry be pendingPointerDowns[pointerId].
     // 6. Assert that pointerDownEntry is a PerformanceEventTiming entry.
     // 9. Remove pendingPointerDowns[pointerId].
-    let Some(pointer_down_entry) = state.take_pending_pointer_down(vm, pointer_id) else {
+    let Some(mut pointer_down_entry) = state.take_pending_pointer_down(vm, pointer_id) else {
         // AD-HOC: A keydown since can have moved the user interaction value on, see above, so this returns the
         //         interactionId of the pointer where there is one.
         let user_interaction_value = state
@@ -404,7 +421,7 @@ fn compute_interaction_id(vm: &Vm, event: AnyEvent, window: &CppWindow) -> u64 {
         state.set_pointer_interaction_value(pointer_id, state.user_interaction_value.get());
 
         // 3. Set pointerDownEntry's interactionId to pointerMap[pointerId].
-        pointer_down_entry.set_interaction_id(state.user_interaction_value.get());
+        pointer_down_entry.interaction_id = state.user_interaction_value.get();
     }
 
     // 8. Append pointerDownEntry to window’s entries to be queued.
@@ -482,7 +499,7 @@ fn finalize_event_timing(
 
     // 7. Set timingEntry's targetSelector to the result of running the algorithm to generate a CSS selector with
     //    target as input.
-    timing_entry.set_target_selector(target_selector);
+    timing_entry.set_target_selector(state.share_target_selector(target_selector));
 
     // 8. If event's type attribute value is pointerdown:
     let r#type = Utf16String::from(event.core().r#type());
@@ -494,7 +511,10 @@ fn finalize_event_timing(
             .map_or(0, |pointer_event| pointer_event.pointer_id_value());
 
         // 3. If pendingPointerDowns[pointerId] exists:
-        if let Some(previous_pointer_down_entry) = state.pending_pointer_down(pointer_id) {
+        // 4. Set pendingPointerDowns[pointerId] to timingEntry.
+        if let Some(previous_pointer_down_entry) =
+            state.replace_pending_pointer_down(vm, pointer_id, timing_entry.to_pending())
+        {
             // 1. Let previousPointerDownEntry be pendingPointerDowns[pointerId].
             // 2. Add previousPointerDownEntry to relevantGlobal's entries to be queued.
             state
@@ -502,9 +522,6 @@ fn finalize_event_timing(
                 .borrow_mut(vm)
                 .push(previous_pointer_down_entry);
         }
-
-        // 4. Set pendingPointerDowns[pointerId] to timingEntry.
-        state.set_pending_pointer_down(vm, pointer_id, timing_entry);
 
         // 5. Set relevantGlobal's is contextmenu triggered to false.
         state.is_contextmenu_triggered.set(false);
@@ -516,7 +533,10 @@ fn finalize_event_timing(
         // 1. If event's isComposing attribute value is true:
         if keyboard_event.is_composing_flag() {
             // 1. Append timingEntry to relevantGlobal's entries to be queued.
-            state.entries_to_be_queued.borrow_mut(vm).push(timing_entry);
+            state
+                .entries_to_be_queued
+                .borrow_mut(vm)
+                .push(timing_entry.to_pending());
 
             // 2. Return.
             return;
@@ -527,7 +547,8 @@ fn finalize_event_timing(
         let code = keyboard_event.key_code_value();
 
         // 4. If pendingKeyDowns[code] exists:
-        if let Some(previous_key_down_entry) = state.pending_key_down(code) {
+        // 5. Set pendingKeyDowns[code] to timingEntry.
+        if let Some(previous_key_down_entry) = state.replace_pending_key_down(vm, code, timing_entry.to_pending()) {
             // 1. Let previousKeyDownEntry be pendingKeyDowns[code].
             // 2. If code is not 229:
             //    1. Increase relevantGlobal's user interaction value value by a small number chosen by the user agent.
@@ -537,14 +558,14 @@ fn finalize_event_timing(
             // 3. Add previousKeyDownEntry to relevantGlobal's entries to be queued.
             state.entries_to_be_queued.borrow_mut(vm).push(previous_key_down_entry);
         }
-
-        // 5. Set pendingKeyDowns[code] to timingEntry.
-        state.set_pending_key_down(vm, code, timing_entry);
     }
     // 10. Otherwise:
     else {
         // 1. Append timingEntry to relevantGlobal's entries to be queued.
-        state.entries_to_be_queued.borrow_mut(vm).push(timing_entry);
+        state
+            .entries_to_be_queued
+            .borrow_mut(vm)
+            .push(timing_entry.to_pending());
     }
 
     // AD-HOC: The duration of the entry is set by the next rendering update, which is asked for here in case nothing
@@ -553,34 +574,69 @@ fn finalize_event_timing(
     unsafe { web_event_timing_request_frame(relevant_global.as_ptr()) };
 }
 
-// https://w3c.github.io/event-timing/#set-event-timing-entry-duration
-fn set_event_timing_entry_duration(
-    vm: &Vm,
-    timing_entry: Ref<PerformanceEventTiming>,
-    window: &CppWindow,
-    state: &WindowEventTimingStateRef,
-    rendering_timestamp: f64,
-    first_input_candidate: Option<Ref<PerformanceEventTiming>>,
-) {
-    // 1. If timingEntry's duration attribute value is nonzero, return.
-    // AD-HOC: A duration that rounds to zero is a duration that has been set all the same. Otherwise, a pending
-    //         pointerdown or keydown entry would be given a duration again by every later rendering update until its
-    //         duration rounds to a nonzero value, and its event would be counted in eventCounts each time.
-    if timing_entry.has_duration() {
-        return;
+/// A list of pending entries, which window's entries to be queued, pending key downs and pending pointer downs are.
+trait HoldsPendingEventTiming {
+    fn timing_entry(&self) -> &PendingEventTiming;
+    fn timing_entry_mut(&mut self) -> &mut PendingEventTiming;
+}
+
+impl HoldsPendingEventTiming for PendingEventTiming {
+    fn timing_entry(&self) -> &PendingEventTiming {
+        self
     }
 
-    let entry = AnyPerformanceEntry::PerformanceEventTiming(timing_entry);
+    fn timing_entry_mut(&mut self) -> &mut PendingEventTiming {
+        self
+    }
+}
 
-    // 2. Let start be timingEntry's startTime attribute value.
-    let start = entry.start_time();
+impl<Key> HoldsPendingEventTiming for (Key, PendingEventTiming) {
+    fn timing_entry(&self) -> &PendingEventTiming {
+        &self.1
+    }
 
-    // 3. Set timingEntry's duration to a DOMHighResTimeStamp resulting from renderingTimestamp - start, with
-    //    granularity of 8ms or less.
-    timing_entry.set_duration(((rendering_timestamp - start) / 8.0).round() * 8.0);
+    fn timing_entry_mut(&mut self) -> &mut PendingEventTiming {
+        &mut self.1
+    }
+}
 
-    // 4. Let name be timingEntry's name attribute value.
-    let name = entry.name();
+// https://w3c.github.io/event-timing/#set-event-timing-entry-duration
+// NB: timingEntry is the entry at `index` of `entries`, where it stays, so that the event target it holds stays traced.
+fn set_event_timing_entry_duration<E: HoldsPendingEventTiming>(
+    vm: &Vm,
+    window: &CppWindow,
+    state: &WindowEventTimingStateRef,
+    entries: &GcRefCell<Vec<E>>,
+    index: usize,
+    rendering_timestamp: f64,
+    first_input_candidate: Option<u64>,
+) {
+    let (name, interaction_id, dispatch_order) = {
+        let mut entries = entries.borrow_mut(vm);
+        let timing_entry = entries[index].timing_entry_mut();
+
+        // 1. If timingEntry's duration attribute value is nonzero, return.
+        // AD-HOC: A duration that rounds to zero is a duration that has been set all the same. Otherwise, a pending
+        //         pointerdown or keydown entry would be given a duration again by every later rendering update until
+        //         its duration rounds to a nonzero value, and its event would be counted in eventCounts each time.
+        if timing_entry.duration.is_some() {
+            return;
+        }
+
+        // 2. Let start be timingEntry's startTime attribute value.
+        let start = timing_entry.start_time;
+
+        // 3. Set timingEntry's duration to a DOMHighResTimeStamp resulting from renderingTimestamp - start, with
+        //    granularity of 8ms or less.
+        timing_entry.duration = Some(((rendering_timestamp - start) / 8.0).round() * 8.0);
+
+        // 4. Let name be timingEntry's name attribute value.
+        (
+            timing_entry.name.clone(),
+            timing_entry.interaction_id,
+            timing_entry.dispatch_order,
+        )
+    };
 
     // 5. Perform the following steps to update the event counts:
     // 1. Let eventCounts be window's eventCounts.
@@ -590,15 +646,15 @@ fn set_event_timing_entry_duration(
 
     // 6. If window's has dispatched input event is false, and timingEntry's interactionId is not 0, run the following
     //    steps:
-    if !state.has_dispatched_input_event.get()
-        && timing_entry.interaction_id.get() != 0
-        && first_input_candidate == Some(timing_entry)
-    {
+    if !state.has_dispatched_input_event.get() && interaction_id != 0 && first_input_candidate == Some(dispatch_order) {
         // 1. Let firstInputEntry be a copy of timingEntry.
         // 2. Set firstInputEntry's entryType to "first-input".
-        let first_input_entry = AnyPerformanceEntry::PerformanceEventTiming(
-            timing_entry.copy_with_entry_type(vm, Utf16String::from_utf8("first-input")),
-        );
+        let first_input_entry =
+            AnyPerformanceEntry::PerformanceEventTiming(PerformanceEventTiming::create_from_pending(
+                vm,
+                entries.borrow()[index].timing_entry(),
+                Utf16String::from_utf8("first-input"),
+            ));
 
         // 3. Queue firstInputEntry.
         let timeline = PerformanceTimeline::of(vm, window.realm());
@@ -619,12 +675,12 @@ fn has_pending_event_timing_entries(vm: &Vm, window: &CppWindow) -> bool {
         .pending_pointer_downs
         .borrow()
         .iter()
-        .any(|(_, entry)| !entry.has_duration())
+        .any(|(_, entry)| entry.duration.is_none())
         || state
             .pending_key_downs
             .borrow()
             .iter()
-            .any(|(_, entry)| !entry.has_duration())
+            .any(|(_, entry)| entry.duration.is_none())
 }
 
 // https://w3c.github.io/event-timing/#dispatch-pending-event-timing-entries
@@ -655,76 +711,100 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     let first_input_candidate = if state.has_dispatched_input_event.get() {
         None
     } else {
-        state
-            .entries_to_be_queued
-            .borrow()
+        let entries_to_be_queued = state.entries_to_be_queued.borrow();
+        let pending_key_downs = state.pending_key_downs.borrow();
+        entries_to_be_queued
             .iter()
-            .copied()
-            .chain(state.pending_key_downs.borrow().iter().map(|(_, entry)| *entry))
-            .filter(|entry| !entry.has_duration() && entry.interaction_id.get() != 0)
+            .chain(pending_key_downs.iter().map(|(_, entry)| entry))
+            .filter(|entry| entry.duration.is_none() && entry.interaction_id != 0)
             .min_by(|lhs, rhs| {
                 // NB: Entries can have the same coarsened startTime, so those break ties by dispatch order.
-                AnyPerformanceEntry::PerformanceEventTiming(*lhs)
-                    .start_time()
-                    .total_cmp(&AnyPerformanceEntry::PerformanceEventTiming(*rhs).start_time())
+                lhs.start_time
+                    .total_cmp(&rhs.start_time)
                     .then_with(|| lhs.dispatch_order.cmp(&rhs.dispatch_order))
             })
+            .map(|entry| entry.dispatch_order)
     };
 
-    // 3. For each timingEntry in window's entries to be queued:
-    // 4. Set window's entries to be queued to an empty list.
-    let entries_to_be_queued = MarkedVec::new(vm);
-    entries_to_be_queued.extend_from_slice(&state.entries_to_be_queued.borrow());
-    state.entries_to_be_queued.borrow_mut(vm).clear();
     let timeline = PerformanceTimeline::of(vm, window.realm());
-    for timing_entry in entries_to_be_queued.values().iter().copied() {
+    let event_entry_type = Utf16String::from_utf8("event");
+    // NB: No script runs while the entries are dispatched, so this does not change meanwhile.
+    let event_entries_are_observed = timeline.has_registered_performance_observer_for(&event_entry_type);
+
+    // 3. For each timingEntry in window's entries to be queued:
+    // NB: Nothing adds to the entries to be queued while they are dispatched.
+    let entries_to_be_queued_count = state.entries_to_be_queued.borrow().len();
+    for index in 0..entries_to_be_queued_count {
         // 1. Set event timing entry duration passing timingEntry, window, and renderingTimestamp.
         set_event_timing_entry_duration(
             vm,
-            timing_entry,
             window,
             &state,
+            &state.entries_to_be_queued,
+            index,
             rendering_timestamp,
             first_input_candidate,
         );
 
         // 2. If timingEntry's duration attribute value is greater than or equal to 16, then queue timingEntry.
-        let entry = AnyPerformanceEntry::PerformanceEventTiming(timing_entry);
-        if entry.duration() >= 16.0 {
-            timeline.queue_performance_entry(vm, &entry);
-            timeline.add_performance_entry(vm, &entry, true);
+        let duration = state.entries_to_be_queued.borrow()[index]
+            .duration
+            .expect("setting the event timing entry duration sets it");
+        if duration < 16.0 {
+            continue;
         }
+
+        // OPTIMIZATION: Without an observer of "event" entries, queuing an entry only adds it to the performance entry
+        //               buffer, which takes no entry shorter than the default duration threshold, and none once it is
+        //               full. So such an entry is made only where the buffer takes it, and otherwise this only does
+        //               what adding it does to the buffer: determining whether it is full.
+        if !event_entries_are_observed
+            && (timeline.determine_if_performance_entry_buffer_is_full(vm, &event_entry_type)
+                || duration < DEFAULT_DURATION_THRESHOLD)
+        {
+            continue;
+        }
+        let entry = AnyPerformanceEntry::PerformanceEventTiming(PerformanceEventTiming::create_from_pending(
+            vm,
+            &state.entries_to_be_queued.borrow()[index],
+            event_entry_type.clone(),
+        ));
+        timeline.queue_performance_entry(vm, &entry);
+        timeline.add_performance_entry(vm, &entry, true);
     }
 
+    // 4. Set window's entries to be queued to an empty list.
+    state
+        .entries_to_be_queued
+        .borrow_mut(vm)
+        .drain(..entries_to_be_queued_count)
+        .for_each(drop);
+
     // 5. For each pendingPointerDownEntry in the values from window's pending pointer downs:
-    let pending_pointer_downs = MarkedVec::new(vm);
-    for (_, entry) in state.pending_pointer_downs.borrow().iter() {
-        pending_pointer_downs.push(*entry);
-    }
-    for pending_pointer_down_entry in pending_pointer_downs.values().iter().copied() {
+    let pending_pointer_down_count = state.pending_pointer_downs.borrow().len();
+    for index in 0..pending_pointer_down_count {
         // 1. Set event timing entry duration passing pendingPointerDownEntry, window, and renderingTimestamp.
         set_event_timing_entry_duration(
             vm,
-            pending_pointer_down_entry,
             window,
             &state,
+            &state.pending_pointer_downs,
+            index,
             rendering_timestamp,
             first_input_candidate,
         );
     }
 
     // 6. For each pendingKeyDownEntry in the values from window's pending key downs:
-    let pending_key_downs = MarkedVec::new(vm);
-    for (_, entry) in state.pending_key_downs.borrow().iter() {
-        pending_key_downs.push(*entry);
-    }
-    for pending_key_down_entry in pending_key_downs.values().iter().copied() {
+    let pending_key_down_count = state.pending_key_downs.borrow().len();
+    for index in 0..pending_key_down_count {
         // 1. Set event timing entry duration passing pendingKeyDownEntry, window, and renderingTimestamp.
         set_event_timing_entry_duration(
             vm,
-            pending_key_down_entry,
             window,
             &state,
+            &state.pending_key_downs,
+            index,
             rendering_timestamp,
             first_input_candidate,
         );
@@ -732,51 +812,59 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
 }
 
 /// Steps 1 and 2 of the event timing modifications of dispatch for `event`, whose target's relevant global object is
-/// `window`, which the dispatch in libweb_rust calls through its event hooks: answers the timing entry.
+/// `window`, for the dispatch in libweb_rust: answers the timing entry, if any.
 /// https://w3c.github.io/event-timing/#sec-modifications-DOM
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_initialize_event_timing(
+pub(crate) fn initialize_event_timing_of_dispatch(
     event: &EventCell,
-    window: &LentCppCell<cpp_class::Window>,
-    processing_start: f64,
-) -> *mut c_void {
+    window: &EventTargetCell,
+) -> Option<EventTimingEntry> {
     let vm = Vm::of_this_thread();
-    let (event, window) = (AnyEvent::of_cell(event), CppWindow::from_lent(window));
+    let event = AnyEvent::of_cell(event);
+    let window = CppWindow::of_event_target(on_main_thread(vm), window)?;
+    let processing_start = current_high_resolution_time(&window);
 
     // 1. Let interactionId be the result of computing interactionId given event.
     let interaction_id = compute_interaction_id(vm, event, &window);
 
     // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution time, and
     //    interactionId.
-    cell_into_abi(initialize_event_timing(vm, event, processing_start, interaction_id))
+    let timing_entry = initialize_event_timing(vm, event, processing_start, interaction_id);
+    // SAFETY: The entry is a live PerformanceEventTiming.
+    Some(unsafe { EventTimingEntry::from_cell(timing_entry.as_non_null().cast()) })
 }
 
 /// Finalizes event timing for `timing_entry`, `event` and `target`, whose relevant global object is the Window
-/// `relevant_global`, which the dispatch in libweb_rust calls through its event hooks.
+/// `relevant_global`, at the current high resolution time of the Window `clock_window`, for the dispatch in libweb_rust.
 /// https://w3c.github.io/event-timing/#finalize-event-timing
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_finalize_event_timing(
-    timing_entry: &InterfaceCell,
+pub(crate) fn finalize_event_timing_of_dispatch(
+    timing_entry: EventTimingEntry,
     event: &EventCell,
-    relevant_global: &LentCppCell<cpp_class::Window>,
+    relevant_global: &EventTargetCell,
     target: &EventTargetCell,
-    processing_end: f64,
+    clock_window: &EventTargetCell,
 ) {
-    let vm = timing_entry.vm();
+    let vm = Vm::of_this_thread();
     let cx = on_main_thread(vm);
-    // SAFETY: The dispatch keeps the target alive.
-    let (target_node, target_selector) = unsafe {
-        let target_node = dom_bindings::event_target_is_node(cx, target)
-            .then(|| CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()));
-        (target_node, dom_bindings::generate_a_css_selector(cx, target))
+    let (Some(relevant_global), Some(clock_window)) = (
+        CppWindow::of_event_target(cx, relevant_global),
+        CppWindow::of_event_target(cx, clock_window),
+    ) else {
+        return;
     };
+    let processing_end = current_high_resolution_time(&clock_window);
+    let target_node = dom_bindings::event_target_is_node(cx, target).then(|| {
+        // SAFETY: The target is a live cell of LibWeb's C++ code.
+        unsafe { CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()) }
+    });
+    // SAFETY: The entry is a live PerformanceEventTiming, see EventTimingEntry::from_cell().
+    let timing_entry: Ref<PerformanceEventTiming> = unsafe { cell_from_abi(timing_entry.cell().as_ptr()) };
     finalize_event_timing(
         vm,
-        timing_entry.object::<PerformanceEventTiming>(),
+        timing_entry,
         AnyEvent::of_cell(event),
-        &CppWindow::from_lent(relevant_global),
+        &relevant_global,
         target_node,
-        target_selector,
+        dom_bindings::generate_a_css_selector(cx, target),
         processing_end,
     );
 }

@@ -27,9 +27,10 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::CanvasImageSourceKind;
+use crate::html::canvas_bitmap::ReadIn;
 use crate::html::canvas_draw_image::CanvasImageSource;
 use crate::html::canvas_pattern::read_back_current_video_frame;
-use crate::html::html_canvas_element::copy_of_bitmap_without_presenting;
+use crate::html::html_canvas_element::{self, canvas_element};
 use crate::html::image_bitmap::{
     ColorSpaceConversion, ImageBitmap, ImageBitmapOptions, ImageBitmapSource, ImageOrientation, PixelView,
     ResizeQuality, copy_of_pixels,
@@ -237,7 +238,7 @@ fn create_image_bitmap_steps(
             //         the main thread.
             let network_state = unsafe {
                 let node = DomNode::from_ptr(video.cell_ptr().as_ptr()).expect("a video is a node");
-                dom_bindings::media_network_state(node.cell())
+                dom_bindings::media_network_state(node.on_main_thread(), node.cell())
             };
             if network_state == NETWORK_EMPTY {
                 reject(invalid_state_error("Video has no media resource"));
@@ -271,10 +272,9 @@ fn create_image_bitmap_steps(
             // NB: The bitmap of a canvas element is copied without presenting it, which would clear the drawing buffer
             //     of a WebGL context that does not preserve it.
             let frame = match image {
-                // SAFETY: The wrapper is a live HTMLCanvasElement, whose cell starts at its node.
-                ImageBitmapSource::HTMLCanvasElement(canvas) => copy_of_bitmap_without_presenting(&unsafe {
-                    DomNode::from_ptr(canvas.cell_ptr().as_ptr()).expect("a canvas is a node")
-                }),
+                ImageBitmapSource::HTMLCanvasElement(canvas) => {
+                    html_canvas_element::frame(&canvas_element(canvas), ReadIn::ColorSpaceOfContext)
+                }
                 _ => canvas.frame(),
             };
             // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure

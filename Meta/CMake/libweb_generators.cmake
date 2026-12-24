@@ -20,14 +20,6 @@ function (generate_css_implementation)
         arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Enums.json"
     )
 
-    invoke_py_header_generator(
-        "MediaFeatureID.h"
-        "generate_libweb_css_media_feature_id.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/MediaFeatures.json"
-        "CSS/MediaFeatureID.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/MediaFeatures.json"
-    )
-
     invoke_py_generator(
         "PropertyID.cpp"
         "generate_libweb_css_property_id.py"
@@ -96,7 +88,6 @@ function (generate_css_implementation)
     set(CSS_GENERATED_HEADERS
        "CSS/Enums.h"
        "CSS/Keyword.h"
-       "CSS/MediaFeatureID.h"
        "CSS/PropertyID.h"
        "CSS/PseudoClass.h"
        "CSS/PseudoElement.h"
@@ -200,36 +191,11 @@ function (generate_js_bindings target)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
     set(generated_idl_targets ${LIBWEB_ALL_GENERATED_IDL})
     list(TRANSFORM generated_idl_targets PREPEND "generate_")
-    set(LIBWEB_ALL_BINDINGS_SOURCES)
     set(LIBWEB_ALL_COMMON_BINDINGS_HEADERS)
     get_target_property(libwebcommon_binary_dir LibWebCommon BINARY_DIR)
     set(LIBWEB_COMMON_BINDINGS_DIRECTORY "${libwebcommon_binary_dir}/Bindings")
     set(LIBWEB_ALL_IDL_FILES)
     set(LIBWEB_ALL_PARSED_IDL_FILES)
-    macro(libweb_add_bindings_source class)
-        get_filename_component(basename "${class}" NAME)
-
-        set(BINDINGS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/Bindings/${basename}.h")
-        set(BINDINGS_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/Bindings/${basename}.cpp")
-        set(BINDINGS_SOURCES ${BINDINGS_HEADER} ${BINDINGS_SOURCE})
-        target_sources(${target} PRIVATE ${BINDINGS_SOURCES})
-
-        if (ENABLE_INSTALL_HEADERS)
-            install(FILES ${BINDINGS_HEADER} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/Bindings")
-        endif()
-
-        list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${BINDINGS_HEADER})
-
-        list(APPEND LIBWEB_ALL_BINDINGS_SOURCES ${BINDINGS_SOURCES})
-
-        # The module's enumerations, which LibWebCommon provides so that processes without LibWeb can use them.
-        set(COMMON_BINDINGS_HEADER "${LIBWEB_COMMON_BINDINGS_DIRECTORY}/${basename}.h")
-        if (ENABLE_INSTALL_HEADERS)
-            install(FILES ${COMMON_BINDINGS_HEADER} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/Bindings")
-        endif()
-        list(APPEND LIBWEB_ALL_COMMON_BINDINGS_HEADERS ${COMMON_BINDINGS_HEADER})
-    endmacro()
-
     macro(libweb_js_bindings class)
         get_filename_component(basename "${class}" NAME)
         set(idl_path "${LIBWEB_INPUT_FOLDER}/${class}.idl")
@@ -237,7 +203,12 @@ function (generate_js_bindings target)
             set(idl_path "${CMAKE_CURRENT_BINARY_DIR}/${class}.idl")
         endif()
 
-        libweb_add_bindings_source(${class})
+        # The module's enumerations, which LibWebCommon provides so that processes without LibWeb can use them.
+        set(COMMON_BINDINGS_HEADER "${LIBWEB_COMMON_BINDINGS_DIRECTORY}/${basename}.h")
+        if (ENABLE_INSTALL_HEADERS)
+            install(FILES ${COMMON_BINDINGS_HEADER} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/Bindings")
+        endif()
+        list(APPEND LIBWEB_ALL_COMMON_BINDINGS_HEADERS ${COMMON_BINDINGS_HEADER})
 
         list(APPEND LIBWEB_ALL_IDL_FILES "${idl_path}")
 
@@ -248,25 +219,16 @@ function (generate_js_bindings target)
     set(bindings_generator_dependencies
         "${bindings_generator}"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/__init__.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/attributes.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constants.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constructors.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/context.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/cpp_types.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/default_values.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/glue_headers.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/includes.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/interface_declaration.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/interfaces.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/intrinsics.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/json_conversions.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/operations.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/overload_resolution.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/property_keys.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/realms.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_bindings.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_cpp_steps.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_event_handlers.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_interface_objects.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_members.py"
@@ -280,7 +242,6 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_usage.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/security_checks.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/to_idl_value.py"
-        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/to_js_value.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/wrappers.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Utils/lexer.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Utils/utils.py"
@@ -288,8 +249,7 @@ function (generate_js_bindings target)
 
     set(exposed_interface_sources
         Forward.h
-        IntrinsicDefinitions.cpp IntrinsicDefinitions.h
-        WrapperFactory.cpp)
+        IntrinsicDefinitions.h)
     list(TRANSFORM exposed_interface_sources PREPEND "Bindings/")
     target_sources(${target} PRIVATE ${exposed_interface_sources})
 
@@ -324,7 +284,7 @@ function (generate_js_bindings target)
     set(rust_bindings_source "${CMAKE_CURRENT_BINARY_DIR}/Bindings/RustBindings.rs")
 
     add_custom_command(
-        OUTPUT ${LIBWEB_ALL_BINDINGS_SOURCES} ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${exposed_interface_sources} ${rust_bindings_source}
+        OUTPUT ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${exposed_interface_sources} ${rust_bindings_source}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "Bindings"
         COMMAND "${Python3_EXECUTABLE}" "${bindings_generator}" -o "Bindings"
                 --common-output-path "${LIBWEB_COMMON_BINDINGS_DIRECTORY}"
@@ -336,7 +296,7 @@ function (generate_js_bindings target)
         DEPENDS ${bindings_generator_dependencies} ${LIBWEB_ALL_IDL_FILES} ${LIBWEB_ALL_PARSED_IDL_FILES}
     )
 
-    add_custom_target(generate_bindings DEPENDS ${LIBWEB_ALL_BINDINGS_SOURCES} ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${rust_bindings_source})
+    add_custom_target(generate_bindings DEPENDS ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${rust_bindings_source})
     add_dependencies(ladybird_codegen_accumulator generate_bindings)
     add_dependencies(${target} generate_bindings)
     add_dependencies(generate_bindings ${generated_idl_targets})

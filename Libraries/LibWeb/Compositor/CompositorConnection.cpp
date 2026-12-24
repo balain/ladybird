@@ -6,6 +6,7 @@
 
 #include <AK/QuickSort.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
+#include <LibWeb/Compositor/EncodedImage.h>
 
 #include <AK/Debug.h>
 #include <AK/Mutex.h>
@@ -18,10 +19,10 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/Typeface.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Limits.h>
 #include <LibIPC/Transport.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
@@ -69,11 +70,11 @@ void CompositorConnection::ensure_video_presentation_channel()
     dbgln_if(VIDEO_PRESENTATION_CHANNEL_DEBUG, "WebContent: asked the Browser for a video presentation channel to the Compositor");
 }
 
-void CompositorConnection::attach_render_clock(IPC::TransportHandle handle)
+void CompositorConnection::attach_render_clock(IPC::ChannelEnd<RenderClockClientEndpoint> const& end)
 {
     if (!can_send_message_to_compositor())
         return;
-    if (auto result = RenderClock::the().attach(move(handle)); result.is_error())
+    if (auto result = RenderClock::the().attach(end); result.is_error())
         dbgln("Failed to attach the render clock to the compositor: {}", result.error());
 }
 
@@ -103,10 +104,13 @@ void CompositorConnection::destroy_context(Web::CompositorContextId context_id)
 // of them, so image frames are registered in messages of at most this many image frames each.
 static constexpr size_t max_image_frames_per_message = 100;
 static_assert(max_image_frames_per_message <= IPC::MAX_MESSAGE_FD_COUNT);
+// An encoded image carries the descriptor of its data, and may carry that of its pixels.
+static constexpr size_t max_encoded_images_per_message = max_image_frames_per_message / 2;
 
 struct ResourcesRegisteredWithCompositor {
     HashTable<u64> typeface_ids;
     HashMap<u64, Gfx::DecodedImageFrame::SharedIdentity const*> image_frame_identities_by_id;
+    HashTable<u64> encoded_image_ids;
 };
 
 struct ResourcesRegisteredWithCompositors {
@@ -148,6 +152,58 @@ static void unregister_destroyed_image_frame(Gfx::DecodedImageFrame::SharedIdent
     }
 }
 
+EncodedImage::EncodedImage(Gfx::IntSize natural_size, bool can_decode_at_reduced_sizes, Core::AnonymousBuffer encoded_data)
+    : m_resource {
+        .id = Compositing::ImageFrameResourceId { Gfx::DecodedImageFrame::allocate_id() },
+        .natural_size = natural_size,
+        .can_decode_at_reduced_sizes = can_decode_at_reduced_sizes,
+        .encoded_data = move(encoded_data),
+        .pixels = {},
+        .animation = {},
+    }
+{
+}
+
+EncodedImage::EncodedImage(Gfx::DecodedImageFrame const& first_frame, Compositing::ImageAnimation animation, Core::AnonymousBuffer encoded_data)
+    : EncodedImage(first_frame.size(), false, move(encoded_data))
+{
+    m_resource.pixels = first_frame;
+    m_resource.animation = move(animation);
+}
+
+EncodedImage::~EncodedImage()
+{
+    auto& registry = resources_registered_with_compositors();
+    MutexLocker locker(registry.mutex);
+    for (auto& [poster, resources] : registry.resources_by_poster) {
+        if (!resources.encoded_image_ids.remove(id()))
+            continue;
+        auto encoded_message = MUST(Messages::CompositorWebContentServer::UnregisterImageFrame::static_encode(m_resource.id));
+        (void)poster->try_post(encoded_message);
+    }
+}
+
+void EncodedImage::set_pixels(Optional<Gfx::DecodedImageFrame> pixels)
+{
+    MutexLocker locker(resources_registered_with_compositors().mutex);
+    // NB: The old frame unregisters itself as it is destroyed, which takes the lock, so it outlasts the locker.
+    swap(m_resource.pixels, pixels);
+}
+
+void EncodedImage::set_is_animating(bool is_animating)
+{
+    auto start_time = is_animating ? MonotonicTime::now() : Optional<MonotonicTime> {};
+    auto& registry = resources_registered_with_compositors();
+    MutexLocker locker(registry.mutex);
+    m_resource.animation->start_time = start_time;
+    for (auto& [poster, resources] : registry.resources_by_poster) {
+        if (!resources.encoded_image_ids.contains(id()))
+            continue;
+        auto encoded_message = MUST(Messages::CompositorWebContentServer::SetImageAnimationStartTime::static_encode(m_resource.id, start_time));
+        (void)poster->try_post(encoded_message);
+    }
+}
+
 static void start_registering_resources_with_compositor(IPC::ThreadSafeMessagePoster& poster)
 {
     Gfx::Typeface::set_destruction_observer(unregister_destroyed_typeface);
@@ -185,9 +241,9 @@ static bool register_typefaces_of_fonts_with_compositor(IPC::ThreadSafeMessagePo
     return true;
 }
 
-// The image frames stay registered for as long as the caller holds them, which has to be until it has posted whatever
+// The images stay registered for as long as the caller holds them, which has to be until it has posted whatever
 // names them. Their registrations are posted while the registry is locked, as those of typefaces are.
-static bool register_image_frames_with_compositor(IPC::ThreadSafeMessagePoster& poster, ReadonlySpan<Gfx::DecodedImageFrame const*> image_frames)
+static bool register_images_with_compositor(IPC::ThreadSafeMessagePoster& poster, ReadonlySpan<FfiDrawnImage> images)
 {
     auto& registry = resources_registered_with_compositors();
     MutexLocker locker(registry.mutex);
@@ -195,21 +251,47 @@ static bool register_image_frames_with_compositor(IPC::ThreadSafeMessagePoster& 
     if (resources == registry.resources_by_poster.end())
         return false;
     auto& registered_identities = resources->value.image_frame_identities_by_id;
-    Vector<Compositing::DisplayListImageFrameResource> batch;
-    auto post_batch = [&] {
-        auto encoded_message = MUST(Messages::CompositorWebContentServer::RegisterImageFrames::static_encode(batch));
-        batch.clear();
+    Vector<Compositing::DisplayListImageFrameResource> frames;
+    Vector<Compositing::EncodedImageResource> encoded_images;
+    auto post_frames = [&] {
+        auto encoded_message = MUST(Messages::CompositorWebContentServer::RegisterImageFrames::static_encode(frames));
+        frames.clear();
         return poster.try_post(encoded_message);
     };
-    for (auto const* image_frame : image_frames) {
-        if (registered_identities.get(image_frame->id()).value_or(nullptr) == &image_frame->identity())
+    auto post_encoded_images = [&] {
+        auto encoded_message = MUST(Messages::CompositorWebContentServer::RegisterEncodedImages::static_encode(encoded_images));
+        encoded_images.clear();
+        return poster.try_post(encoded_message);
+    };
+    for (auto const& image : images) {
+        if (auto const* encoded_image = image.encoded_image) {
+            if (resources->value.encoded_image_ids.set(encoded_image->id()) != AK::HashSetResult::InsertedNewEntry)
+                continue;
+            encoded_images.append(encoded_image->resource_while_registry_is_locked());
+            if (encoded_images.size() == max_encoded_images_per_message && !post_encoded_images())
+                return false;
             continue;
-        registered_identities.set(image_frame->id(), &image_frame->identity());
-        batch.append({ Compositing::ImageFrameResourceId { image_frame->id() }, *image_frame });
-        if (batch.size() == max_image_frames_per_message && !post_batch())
+        }
+        auto const& frame = *image.frame;
+        if (registered_identities.get(frame.id()).value_or(nullptr) == &frame.identity())
+            continue;
+        registered_identities.set(frame.id(), &frame.identity());
+        frames.append({ Compositing::ImageFrameResourceId { frame.id() }, frame });
+        if (frames.size() == max_image_frames_per_message && !post_frames())
             return false;
     }
-    return batch.is_empty() || post_batch();
+    if (!encoded_images.is_empty() && !post_encoded_images())
+        return false;
+    return frames.is_empty() || post_frames();
+}
+
+static bool register_image_frames_with_compositor(IPC::ThreadSafeMessagePoster& poster, ReadonlySpan<Gfx::DecodedImageFrame const*> image_frames)
+{
+    Vector<FfiDrawnImage> images;
+    images.ensure_capacity(image_frames.size());
+    for (auto const* frame : image_frames)
+        images.unchecked_append({ frame, nullptr });
+    return register_images_with_compositor(poster, images);
 }
 
 static Vector<Compositing::DisplayListFontDescription> descriptions_of_fonts(ReadonlySpan<Gfx::Font const*> fonts)
@@ -228,11 +310,11 @@ struct SharedBufferForRust {
     Core::AnonymousBuffer buffer;
 };
 
-// Registers what `fonts` and `image_frames` need registered, posts the descriptions of `fonts` for the context to
+// Registers what `fonts` and `images` need registered, posts the descriptions of `fonts` for the context to
 // hold, and answers whether the compositor could still be reached.
-static bool post_fonts_and_register_image_frames(IPC::ThreadSafeMessagePoster& poster, Web::CompositorContextId context_id, ReadonlySpan<Gfx::Font const*> fonts, ReadonlySpan<Gfx::DecodedImageFrame const*> image_frames)
+static bool post_fonts_and_register_images(IPC::ThreadSafeMessagePoster& poster, Web::CompositorContextId context_id, ReadonlySpan<Gfx::Font const*> fonts, ReadonlySpan<FfiDrawnImage> images)
 {
-    if (!register_image_frames_with_compositor(poster, image_frames))
+    if (!register_images_with_compositor(poster, images))
         return false;
     if (fonts.is_empty())
         return true;
@@ -274,15 +356,15 @@ void CompositorConnection::hand_poster_to_paint_thread()
     paint_stage_adopt_compositor_poster(m_poster->to_ffi_with_one_reference());
 }
 
-// Gives the compositor a connection of its own to this process's image decoder, so that an animated image keeps getting
-// frames while the main thread is busy.
+// Gives the compositor a connection of its own to this process's image decoder, so that it can have images decoded while
+// the main thread is busy.
 void CompositorConnection::ensure_image_decoder_channel()
 {
     auto& image_codec = Platform::ImageCodecPlugin::the();
     if (m_image_decoder_channel_client_generation == image_codec.client_generation())
         return;
 
-    auto channel_or_error = IPC::TransportHandle::create_pair();
+    auto channel_or_error = IPC::create_channel<ImageDecoderServerEndpoint, ImageDecoderClientEndpoint>();
     if (channel_or_error.is_error()) {
         dbgln("Failed to create an image decoder channel for the Compositor: {}", channel_or_error.error());
         return;
@@ -293,44 +375,18 @@ void CompositorConnection::ensure_image_decoder_channel()
     m_image_decoder_channel_client_generation = image_codec.client_generation();
 }
 
-void CompositorConnection::add_animated_image(u64 frame_id, AnimatedImageRegistration const& image)
+AnimatedImageState CompositorConnection::animated_image_state_for_testing(EncodedImage const& image)
 {
-    if (!can_send_message_to_compositor())
-        return;
-    ensure_image_decoder_channel();
-    // NB: Session ids start over with each decoder, so a session of a replaced decoder could name one of another image.
-    auto session_id = image.image_decoder_client_generation == Platform::ImageCodecPlugin::the().client_generation() ? image.session_id : 0;
-    async_add_animated_image(frame_id, session_id, image.size, image.color_space, image.frame_durations_in_milliseconds, image.loop_count);
-}
-
-void CompositorConnection::remove_animated_image(u64 frame_id)
-{
-    if (can_send_message_to_compositor())
-        async_remove_animated_image(frame_id);
-}
-
-void CompositorConnection::start_animated_image(u64 frame_id)
-{
-    if (can_send_message_to_compositor())
-        async_start_animated_image(frame_id);
-}
-
-void CompositorConnection::stop_animated_image(u64 frame_id)
-{
-    if (can_send_message_to_compositor())
-        async_stop_animated_image(frame_id);
-}
-
-AnimatedImageState CompositorConnection::animated_image_state_for_testing(u64 frame_id)
-{
-    if (!can_send_message_to_compositor())
+    // NB: Only an image that a display list drew is registered already.
+    FfiDrawnImage const images[] { { .frame = nullptr, .encoded_image = &image } };
+    if (!can_send_message_to_compositor() || !register_images_with_compositor(*m_poster, images))
         return {};
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::AnimatedImageStateForTesting>(frame_id);
+    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::AnimatedImageStateForTesting>(Compositing::ImageFrameResourceId { image.id() });
     if (!response) {
         did_lose_compositor();
         return {};
     }
-    return { .is_animating = response->is_animating(), .frame_index = response->frame_index(), .shown_frame_index = response->shown_frame_index(), .loops_completed = response->loops_completed() };
+    return { .is_animating = response->is_animating(), .frame_index = response->frame_index(), .shown_frame_index = response->shown_frame_index(), .loops_completed = response->loops_completed(), .is_open_in_decoder = response->is_open_in_decoder(), .shown_frame_size = response->shown_frame_size() };
 }
 
 void CompositorConnection::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
@@ -390,45 +446,11 @@ bool CompositorConnection::register_image_frames(ReadonlySpan<Gfx::DecodedImageF
     return register_image_frames_with_compositor(*m_poster, image_frames);
 }
 
-Optional<Web::Compositor::PlaceholderCanvasLink> CompositorConnection::allocate_placeholder_canvas()
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::AllocatePlaceholderCanvas>();
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    return Web::Compositor::PlaceholderCanvasLink { response->canvas_id(), response->secret() };
-}
-
-void CompositorConnection::release_placeholder_canvas(Compositing::CanvasId canvas_id)
-{
-    if (!can_send_message_to_compositor())
-        return;
-    async_release_placeholder_canvas(canvas_id);
-}
-
 void CompositorConnection::commit_placeholder_canvas(Web::Compositor::PlaceholderCanvasLink link, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean)
 {
     if (!can_send_message_to_compositor())
         return;
     async_commit_placeholder_canvas(link.canvas_id, link.secret, source_canvas_id, size, origin_clean);
-}
-
-Web::Compositor::PlaceholderCanvasPixels CompositorConnection::get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect)
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::GetPlaceholderCanvasPixels>(canvas_id, rect);
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    auto pixels = response->take_pixels();
-    return { pixels.is_valid() ? pixels.bitmap() : nullptr, response->origin_clean() };
 }
 
 bool CompositorConnection::rasterize_image(Layout::RustFFI::FfiImageRasterization const& image, NonnullRefPtr<Gfx::Bitmap> target)
@@ -507,27 +529,10 @@ void CompositorConnection::bring_video_sink_up_to_date(Compositing::VideoSinkHan
 {
     if (!can_send_message_to_compositor())
         return;
-    auto token = m_next_video_sink_up_to_date_token++;
-    async_bring_video_sink_up_to_date(video_sink_handle, token);
-    while (true) {
-        OwnPtr<Messages::CompositorWebContentClient::VideoSinkIsUpToDate> answer;
-        if (deadline.has_value())
-            answer = wait_for_specific_endpoint_message_until<Messages::CompositorWebContentClient::VideoSinkIsUpToDate>(deadline.value());
-        else
-            answer = wait_for_specific_endpoint_message<Messages::CompositorWebContentClient::VideoSinkIsUpToDate>();
-        if (!answer) {
-            if (!is_open())
-                did_lose_compositor();
-            return;
-        }
-        if (answer->token() == token)
-            return;
-    }
-}
-
-void CompositorConnection::video_sink_is_up_to_date(u64)
-{
-    // CompositorConnection::bring_video_sink_up_to_date() waits for its answer, and an answer it gave up on goes nowhere.
+    using Request = Messages::CompositorWebContentServer::BringVideoSinkUpToDate;
+    auto answer = deadline.has_value() ? send_sync_until<Request>(deadline.value(), video_sink_handle) : send_sync_but_allow_failure<Request>(video_sink_handle);
+    if (!answer && !is_open())
+        did_lose_compositor();
 }
 
 void CompositorConnection::invalidate_keyboard_scroll_state(Web::CompositorContextId context_id, u64 generation)
@@ -545,39 +550,6 @@ void CompositorConnection::invalidate_wheel_event_listener_state(Web::Compositor
     if (!can_send_message_to_compositor())
         return;
     async_invalidate_wheel_event_listener_state(context_id, generation);
-}
-
-Compositing::WheelEventAnswer CompositorConnection::take_wheel_event_from_main_thread(Web::CompositorContextId context_id, Web::MouseEvent const& event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing)
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::TakeWheelEventFromMainThread>(context_id, event.clone_without_browser_data(), operation_tracking, routing);
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    return response->take_answer();
-}
-
-Compositing::WheelEventAnswer CompositorConnection::wheel_event_let_through(Web::CompositorContextId context_id, Compositing::WheelStepLetThrough const& step, Compositing::AsyncScrollOperationTracking operation_tracking)
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::WheelEventLetThrough>(context_id, step, operation_tracking);
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    return response->take_answer();
-}
-
-void CompositorConnection::wheel_event_canceled(Web::CompositorContextId context_id, u64 wheel_gesture_id)
-{
-    if (!can_send_message_to_compositor())
-        return;
-    async_wheel_event_canceled(context_id, wheel_gesture_id);
 }
 
 String CompositorConnection::scroll_state_for_testing(Web::CompositorContextId context_id, Web::AsyncScrollNodeStableID stretched_scroller)
@@ -774,20 +746,15 @@ void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::Compos
         callback();
         return;
     }
-    m_remote_descendant_preparations.set(request_id, move(callback));
-    async_prepare_remote_descendants_for_screenshot(request_id, context_id);
+    async_prepare_remote_descendants_for_screenshot(request_id, context_id, m_remote_descendant_preparations.track([callback = move(callback)](IPC::ReplyOr<void>) {
+        callback();
+    }));
 }
 
-void CompositorConnection::remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId request_id)
+void CompositorConnection::did_finish_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
 {
-    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
-        (*callback)();
-}
-
-void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
-{
-    if (on_key_event)
-        on_key_event(Web::PageId { page_id }, move(event));
+    if (on_keyboard_scroll_finished)
+        on_keyboard_scroll_finished(dispatch_id, performed_default_action, user_input_scroll_count_with_nothing_to_scroll);
 }
 
 void CompositorConnection::pinch_event(u64 page_id, Web::PinchEvent event)
@@ -833,14 +800,65 @@ void CompositorConnection::animated_content_moved_under_pointer(Web::CompositorC
     }
 }
 
-void CompositorConnection::raster_scale_of_embedding_changed(Web::CompositorContextId context_id, double raster_scale)
+void CompositorConnection::request_image_decoder_channel()
 {
-    for (auto& navigable : Web::HTML::all_local_navigables()) {
-        if (!navigable.has_compositor_context() || navigable.compositor_context().id() != context_id)
-            continue;
-        navigable.adopt_compositor_raster_scale_of_embedding(raster_scale);
+    // NB: The channel the compositor had, if any, is gone.
+    m_image_decoder_channel_client_generation = {};
+    ensure_image_decoder_channel();
+}
+
+void CompositorConnection::ask_whether_image_decoder_is_in_use(Function<void(bool is_in_use)> on_answer)
+{
+    if (!can_send_message_to_compositor()) {
+        on_answer(false);
         return;
     }
+    async_image_decoder_is_in_use([on_answer = move(on_answer)](IPC::ReplyOr<bool> is_in_use) {
+        on_answer(!is_in_use.is_error() && is_in_use.value());
+    });
+}
+
+void CompositorConnection::decode_still_image(EncodedImage const& image, u8 reduction_denominator, Function<void(bool is_decoded)> on_done)
+{
+    FfiDrawnImage const images[] { { .frame = nullptr, .encoded_image = &image } };
+    if (!can_send_message_to_compositor() || !register_images_with_compositor(*m_poster, images)) {
+        on_done(true);
+        return;
+    }
+    async_decode_still_image(Compositing::ImageFrameResourceId { image.id() }, reduction_denominator, m_still_image_decodes.track([on_done = move(on_done)](IPC::ReplyOr<bool> is_decoded) {
+        // NB: A compositor that is lost says nothing of the image, which the next one decodes once it is drawn.
+        on_done(is_decoded.is_error() || is_decoded.value());
+    }));
+}
+
+Gfx::IntSize CompositorConnection::still_image_pixels_for_testing(u64 image_id)
+{
+    if (!can_send_message_to_compositor())
+        return {};
+    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::StillImagePixelsForTesting>(Compositing::ImageFrameResourceId { image_id });
+    return response ? response->size() : Gfx::IntSize {};
+}
+
+bool CompositorConnection::still_images_await_pixels_for_testing()
+{
+    if (!can_send_message_to_compositor())
+        return false;
+    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::StillImagesAwaitPixelsForTesting>();
+    return response && response->await_pixels();
+}
+
+u64 CompositorConnection::discard_pixels_of_still_images_for_testing(bool includes_needed_pixels)
+{
+    if (!can_send_message_to_compositor())
+        return 0;
+    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::DiscardPixelsOfStillImagesForTesting>(includes_needed_pixels);
+    return response ? response->image_count() : 0;
+}
+
+void CompositorConnection::set_delay_before_decoding_still_images_smaller_for_testing(Optional<u32> delay_in_milliseconds)
+{
+    if (can_send_message_to_compositor())
+        async_set_delay_before_decoding_still_images_smaller_for_testing(delay_in_milliseconds);
 }
 
 void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility> visibilities)
@@ -856,10 +874,10 @@ void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::Ov
 
 void CompositorConnection::placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean)
 {
-    Web::HTML::HTMLCanvasElement::placeholder_frame_committed(canvas_id, size, origin_clean);
+    Web::HTML::placeholder_canvas_frame_committed(canvas_id, size, origin_clean);
 }
 
-void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> context_ids)
+void CompositorConnection::paint_contexts_for_screenshot(Vector<Web::CompositorContextId> context_ids, IPC::Reply<> reply)
 {
     // The compositor names a context before those below it, and each is painted after them, as a rendering update would.
     GC::RootVector<GC::Ref<Web::HTML::LocalNavigable>> navigables;
@@ -885,7 +903,7 @@ void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vec
     // The frames reach the compositor on this connection once the Paint thread has handed them over, ahead of the
     // answer.
     Web::HTML::main_thread_event_loop().take_committed_frames_in();
-    async_did_paint_contexts_for_screenshot(preparation_id);
+    reply();
 }
 
 void CompositorConnection::did_lose_compositor()
@@ -900,9 +918,7 @@ void CompositorConnection::did_lose_compositor()
     if (on_compositor_lost)
         on_compositor_lost();
 
-    // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
-    for (auto& [_, callback] : exchange(m_remote_descendant_preparations, {}))
-        callback();
+    m_remote_descendant_preparations.cancel_all();
 }
 
 bool CompositorConnection::can_send_message_to_compositor() const
@@ -912,7 +928,7 @@ bool CompositorConnection::can_send_message_to_compositor() const
 
 }
 
-extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster, u64 context_id, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count);
+extern "C" WEB_API bool web_compositor_post_fonts_and_images(void* poster, u64 context_id, void const* const* fonts, size_t font_count, Web::Compositor::FfiDrawnImage const* images, size_t image_count);
 extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out);
 extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner);
 extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner);
@@ -922,15 +938,15 @@ extern "C" WEB_API bool web_compositor_connection_for_sync_requests(Web::Composi
 extern "C" WEB_API bool web_compositor_connection_register_image_frames(Web::Compositor::CompositorConnection*, void const* const* image_frames, size_t image_frame_count);
 extern "C" WEB_API bool web_compositor_post_screenshot_request(void* poster, void* request);
 extern "C" WEB_API void web_screenshot_request_destroy(void* request);
-extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 token, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count, void const* target_bitmap);
+extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 token, void const* const* fonts, size_t font_count, Web::Compositor::FfiDrawnImage const* images, size_t image_count, void const* target_bitmap);
 
-extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster, u64 context_id, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count)
+extern "C" WEB_API bool web_compositor_post_fonts_and_images(void* poster, u64 context_id, void const* const* fonts, size_t font_count, Web::Compositor::FfiDrawnImage const* images, size_t image_count)
 {
-    return Web::Compositor::post_fonts_and_register_image_frames(
+    return Web::Compositor::post_fonts_and_register_images(
         *static_cast<IPC::ThreadSafeMessagePoster*>(poster),
         Web::CompositorContextId { context_id },
         { reinterpret_cast<Gfx::Font const* const*>(fonts), font_count },
-        { reinterpret_cast<Gfx::DecodedImageFrame const* const*>(image_frames), image_frame_count });
+        { images, image_count });
 }
 
 extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out)
@@ -1008,22 +1024,49 @@ extern "C" WEB_API void web_screenshot_request_destroy(void* request)
     delete static_cast<Web::Compositor::ScreenshotRequestForPaintThread*>(request);
 }
 
-extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 token, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count, void const* target_bitmap)
+extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 token, void const* const* fonts, size_t font_count, Web::Compositor::FfiDrawnImage const* images, size_t image_count, void const* target_bitmap)
 {
     auto& message_poster = *static_cast<IPC::ThreadSafeMessagePoster*>(poster);
     ReadonlySpan<Gfx::Font const*> staged_fonts { reinterpret_cast<Gfx::Font const* const*>(fonts), font_count };
     if (!Web::Compositor::register_typefaces_of_fonts_with_compositor(message_poster, staged_fonts))
         return false;
-    ReadonlySpan<Gfx::DecodedImageFrame const*> staged_image_frames { reinterpret_cast<Gfx::DecodedImageFrame const* const*>(image_frames), image_frame_count };
-    if (!Web::Compositor::register_image_frames_with_compositor(message_poster, staged_image_frames))
+    ReadonlySpan<Web::Compositor::FfiDrawnImage> staged_images { images, image_count };
+    if (!Web::Compositor::register_images_with_compositor(message_poster, staged_images))
         return false;
     Vector<Compositing::ImageFrameResourceId> staged_image_frame_ids;
-    staged_image_frame_ids.ensure_capacity(staged_image_frames.size());
-    for (auto const* image_frame : staged_image_frames)
-        staged_image_frame_ids.unchecked_append(Compositing::ImageFrameResourceId { image_frame->id() });
+    staged_image_frame_ids.ensure_capacity(staged_images.size());
+    for (auto const& image : staged_images)
+        staged_image_frame_ids.unchecked_append(Compositing::ImageFrameResourceId { image.encoded_image ? image.encoded_image->id() : image.frame->id() });
     Optional<Gfx::ShareableBitmap> target;
     if (target_bitmap)
         target = Gfx::ShareableBitmap { const_cast<Gfx::Bitmap&>(*static_cast<Gfx::Bitmap const*>(target_bitmap)), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
     auto encoded_message = MUST(Messages::CompositorWebContentServer::StageRasterization::static_encode(token, Web::Compositor::descriptions_of_fonts(staged_fonts), staged_image_frame_ids, move(target)));
     return message_poster.try_post(encoded_message);
+}
+
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::AnonymousBuffer const& encoded_data, u64* id);
+extern "C" WEB_API void web_encoded_image_destroy(Web::Compositor::EncodedImage*);
+extern "C" WEB_API void web_encoded_image_set_pixels(Web::Compositor::EncodedImage*, Gfx::DecodedImageFrame const*);
+extern "C" WEB_API void web_encoded_image_set_is_animating(Web::Compositor::EncodedImage*, bool);
+
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::AnonymousBuffer const& encoded_data, u64* id)
+{
+    auto* image = new Web::Compositor::EncodedImage({ natural_width, natural_height }, can_decode_at_reduced_sizes, encoded_data);
+    *id = image->id();
+    return image;
+}
+
+extern "C" WEB_API void web_encoded_image_destroy(Web::Compositor::EncodedImage* image)
+{
+    delete image;
+}
+
+extern "C" WEB_API void web_encoded_image_set_pixels(Web::Compositor::EncodedImage* image, Gfx::DecodedImageFrame const* frame)
+{
+    image->set_pixels(frame ? Optional<Gfx::DecodedImageFrame> { *frame } : OptionalNone {});
+}
+
+extern "C" WEB_API void web_encoded_image_set_is_animating(Web::Compositor::EncodedImage* image, bool is_animating)
+{
+    image->set_is_animating(is_animating);
 }

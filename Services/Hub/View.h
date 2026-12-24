@@ -7,6 +7,7 @@
 #pragma once
 
 #include <Hub/HubClientEndpoint.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace Hub {
@@ -46,17 +47,11 @@ public:
     // Tells the UI where the view has changed, which it must hear of before anything that makes it look.
     void push_state_to_ui();
 
-    void did_get_answer(u64 answer_id, bool answer);
-    void did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutcome);
-    void did_get_passkey_choice(u64 answer_id, Optional<u32> index);
-    void did_get_pin(u64 answer_id, Optional<String> pin);
-
     Gfx::IntSize screen_size() const;
 
     void set_viewport(Web::DevicePixelSize, double device_pixel_ratio);
     void set_system_theme(Core::AnonymousBuffer);
     void set_screen_rects(ScreenRects);
-    void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
     // Whether the view is that of a tab, rather than of a window that is part of one.
@@ -72,6 +67,7 @@ private:
     virtual Optional<ScreenRects> screen_rects() const override { return m_screen_rects; }
     virtual void update_zoom() override;
     virtual void did_change_state() override { push_state_to_ui(); }
+    virtual void did_unregister_view_id() override;
     virtual bool supports_discarding() const override { return m_is_tab; }
     virtual void did_request_discard() override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
@@ -96,18 +92,17 @@ private:
     Web::DevicePixelSize m_viewport_size;
     bool m_websites_prefer_dark { false };
     bool m_is_tab { true };
-    ByteBuffer m_last_state_pushed_to_ui;
-    bool m_wants_frame_notifications { false };
-    bool m_ui_awaits_first_frame_in_remote_layer { false };
-
-    // What the view waits to hear from the user, through the UI.
-    HashMap<u64, Function<void(bool)>> m_pending_answers;
-    // The answer that the prompt for the touch of a security key gives when the user cancels it.
-    Optional<u64> m_security_key_prompt_answer_id;
-    HashMap<u64, WebView::PermissionPromptCallback> m_pending_permission_answers;
-    HashMap<u64, WebView::PasskeyChoiceCallback> m_pending_passkey_choices;
-    HashMap<u64, Function<void(Optional<String>)>> m_pending_pins;
-    u64 m_next_answer_id { 1 };
+    Optional<Utf16String> m_loading_navigation_id;
+    IPC::ReplyScope m_replies;
+    IPC::ReplyScope m_dialog_replies;
+    IPC::ReplyScope m_file_picker_replies;
+    IPC::ReplyScope m_date_picker_replies;
+    IPC::ReplyScope m_permission_replies;
+    IPC::ReplyScope m_authentication_reply;
+    IPC::ReplyScope m_display_capture_choice;
+    IPC::ReplyScope m_paste_confirmation;
+    IPC::ReplyScope m_select_dropdown;
+    IPC::ReplyScope m_security_key_prompt;
 };
 
 }

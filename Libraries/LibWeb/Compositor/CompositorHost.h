@@ -7,20 +7,17 @@
 #pragma once
 
 #include <AK/Function.h>
-#include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
-#include <AK/Weakable.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/Types.h>
 #include <LibCompositing/Video/VideoFrameHold.h>
 #include <LibCompositing/Video/VideoSinkHandle.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/ColorSpace.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/Size.h>
@@ -60,30 +57,6 @@ struct PlaceholderCanvasLink {
     u64 secret { 0 };
 };
 
-struct PlaceholderCanvasPixels {
-    RefPtr<Gfx::Bitmap> bitmap;
-    bool origin_clean { true };
-};
-
-// What the compositor needs to animate an image: it asks the decoder's session for the frames.
-struct AnimatedImageRegistration {
-    i64 session_id { 0 };
-    Gfx::IntSize size;
-    Gfx::ColorSpace color_space;
-    Vector<u32> frame_durations_in_milliseconds;
-    u32 loop_count { 0 };
-    // The decoder the session belongs to, which may be gone by the time a new compositor hears of the image.
-    u64 image_decoder_client_generation { 0 };
-    bool is_started { false };
-};
-
-struct AnimatedImageState {
-    bool is_animating { false };
-    u32 frame_index { 0 };
-    u32 shown_frame_index { 0 };
-    u32 loops_completed { 0 };
-};
-
 class WEB_API CompositorContextHandle {
     AK_MAKE_NONCOPYABLE(CompositorContextHandle);
     AK_MAKE_NONMOVABLE(CompositorContextHandle);
@@ -99,9 +72,6 @@ public:
 
     void invalidate_wheel_event_listener_state(u64 generation);
     void invalidate_keyboard_scroll_state(u64 generation);
-    Compositing::WheelEventAnswer take_wheel_event_from_main_thread(Web::MouseEvent const&, Compositing::AsyncScrollOperationTracking, Compositing::WheelEventRouting);
-    Compositing::WheelEventAnswer wheel_event_let_through(Compositing::WheelStepLetThrough const&, Compositing::AsyncScrollOperationTracking);
-    void wheel_event_canceled(u64 wheel_gesture_id);
     String scroll_state_for_testing(Web::AsyncScrollNodeStableID stretched_scroller);
     void synchronize_for_testing();
     Optional<Compositing::FirstWheelStepRouteForTesting> route_first_wheel_step_for_testing(Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels);
@@ -127,7 +97,7 @@ private:
     Web::CompositorContextId m_context_id;
 };
 
-class WEB_API CompositorHost : public Weakable<CompositorHost> {
+class WEB_API CompositorHost {
     AK_MAKE_NONCOPYABLE(CompositorHost);
     AK_MAKE_NONMOVABLE(CompositorHost);
 
@@ -138,6 +108,8 @@ public:
 
     OwnPtr<CompositorContextHandle> create_context(Web::CompositorContextId);
 
+    virtual CompositorConnection* compositor_connection() const = 0;
+
     struct Canvas2DTransport {
         void* stream { nullptr };
         CompositorConnection* connection { nullptr };
@@ -146,10 +118,7 @@ public:
     void flush_canvas_2d_stream();
     void discard_canvas_2d_stream();
 
-    Optional<PlaceholderCanvasLink> allocate_placeholder_canvas();
-    void release_placeholder_canvas(Compositing::CanvasId);
     void commit_placeholder_canvas(PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
-    PlaceholderCanvasPixels read_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect);
 
     // Has the compositor draw an image into the target, which must be a shareable BGRA8888 bitmap with premultiplied
     // alpha. Returns false if nothing was drawn.
@@ -170,15 +139,6 @@ public:
     void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>);
     void stop_presenting_to_client(Web::CompositorContextId);
 
-    // Has the compositor show the frames of an animated image under the image frame with the id.
-    void add_animated_image(u64 frame_id, AnimatedImageRegistration);
-    void remove_animated_image(u64 frame_id);
-    void start_animated_image(u64 frame_id);
-    void stop_animated_image(u64 frame_id);
-    AnimatedImageState animated_image_state_for_testing(u64 frame_id) const;
-    // A new compositor process has heard of none of the images.
-    void register_animated_images_with_new_compositor();
-
     // Returns whether a compositor heard of the sink, which one that connects later will not have.
     [[nodiscard]] bool add_video_sink(Compositing::VideoSinkHandle, NonnullRefPtr<Compositing::VideoFramePresentationPage>);
     void remove_video_sink(Compositing::VideoSinkHandle);
@@ -186,9 +146,6 @@ public:
     Compositing::VideoFrameHold::ReleaseThroughCompositor video_frame_hold_releaser_for_current_connection() const;
     void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation);
     void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation);
-    Compositing::WheelEventAnswer take_wheel_event_from_main_thread(Web::CompositorContextId, Web::MouseEvent const&, Compositing::AsyncScrollOperationTracking, Compositing::WheelEventRouting);
-    Compositing::WheelEventAnswer wheel_event_let_through(Web::CompositorContextId, Compositing::WheelStepLetThrough const&, Compositing::AsyncScrollOperationTracking);
-    void wheel_event_canceled(Web::CompositorContextId, u64 wheel_gesture_id);
     String scroll_state_for_testing(Web::CompositorContextId, Web::AsyncScrollNodeStableID stretched_scroller);
     void synchronize_for_testing();
     Optional<Compositing::FirstWheelStepRouteForTesting> route_first_wheel_step_for_testing(Web::CompositorContextId, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels);
@@ -205,16 +162,12 @@ public:
 protected:
     CompositorHost();
 
-    // The connection to the compositor process, while there is one.
-    virtual CompositorConnection* compositor_connection() const = 0;
     // The first connection to the compositor process, waited for while there's never been one, or none if it's late.
     virtual CompositorConnection* wait_for_first_compositor_connection() { return nullptr; }
     virtual void context_was_destroyed(Web::CompositorContextId) { }
 
 private:
     friend class CompositorContextHandle;
-
-    HashMap<u64, AnimatedImageRegistration> m_animated_images;
 
     void* m_canvas_2d_stream { nullptr };
 };

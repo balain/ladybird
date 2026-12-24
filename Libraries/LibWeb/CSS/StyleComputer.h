@@ -8,7 +8,6 @@
 #pragma once
 
 #include <AK/HashMap.h>
-#include <AK/JsonArray.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
@@ -16,8 +15,6 @@
 #include <AK/WeakPtr.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Animations/AnimationEffect.h>
-#include <LibWeb/CSS/CSSFontFaceRule.h>
-#include <LibWeb/CSS/CSSKeyframesRule.h>
 #include <LibWeb/CSS/CascadeOrigin.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -55,19 +52,15 @@ public:
     // Interns the document's own style, the viewport's, which no element holds.
     [[nodiscard]] StyleRecordID intern_document_style(Layout::BegunRead const&) const;
 
-    // The document element's style installed: the metrics `rem` resolves against are its font's.
-    void update_root_element_font_metrics(ComputedValues const&);
     // The style of a pseudo-element the element holds no style for, as the style engine derives it for one read alone;
     // null where the engine leaves the read to C++.
-    [[nodiscard]] RefPtr<ComputedValues const> engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const&, StyleEngine::DemandedPseudoElement, StyleAtomID name_argument = {});
-    [[nodiscard]] JsonArray collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
+    [[nodiscard]] JsonValue collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
 
     // The way back from a StyleEngine rule identity to what that rule contributes to the cascade.
     // Matching in the engine answers with identities; the cascade needs a declaration and the place
     // it sits in. Rust owns the rule data and per-document identities; this side resolves only
     // the source's document/loading state.
     // DevTools resolves native identities to CSSOM wrappers only when requested.
-    [[nodiscard]] Optional<StyleEngineRuleTarget> style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const;
 
     // Computes, for script reading the keyframes of a CSS animation, what the declarations `properties` of
     // `keyframe_count` keyframes from a style sheet with `resource_context` compute to over the style of the element,
@@ -79,11 +72,6 @@ public:
 
     void set_viewport_rect(Badge<DOM::Document>, CSSPixelRect const& viewport_rect) { m_viewport_rect = viewport_rect; }
     [[nodiscard]] CSSPixelRect const& viewport_rect_for_style_environment() const { return m_viewport_rect; }
-    [[nodiscard]] Length::FontMetrics const& root_element_font_metrics() const { return m_root_element_font_metrics; }
-    [[nodiscard]] bool root_element_font_metrics_depend_on_viewport_metrics() const { return m_root_element_font_metrics_depend_on_viewport_metrics; }
-    // https://drafts.csswg.org/css-viewport/#effective-zoom
-    // NB: The root element font metrics are zoomed by this effective zoom of the root element.
-    [[nodiscard]] double root_element_effective_zoom() const { return m_root_element_effective_zoom; }
     // Moves with the viewport rect the environment resolves viewport units against.
     void bump_viewport_environment_version() { ++m_viewport_environment_version; }
     // The environment as a compositor animation request names it: the document's version and the viewport's.
@@ -119,8 +107,6 @@ public:
     [[nodiscard]] StyleRecordID intern_anonymous_layout_style(Layout::BegunRead const& read, ComputedValues const&) const;
 
     [[nodiscard]] ComputedStyleRecordView computed_style_record_view(InstalledStyle const&) const;
-    // The style an element or a pseudo-element installs as `style_record`, which a style update answered.
-    [[nodiscard]] InstalledStyle install_style(Layout::BegunRead const& read, StyleRecordID style_record) const;
     // A style installation swaps in the styles the render side noted the elements hold as it published them, so it
     // tells the render side only of the elements whose styles the installation cleared before swapping theirs in.
     void begin_style_installation();
@@ -166,12 +152,6 @@ public:
     [[nodiscard]] bool has_animations_to_compose(DOM::AbstractElement) const;
     void stop_publishing_animated_custom_properties(DOM::AbstractElement) const;
 
-    static NonnullRefPtr<StyleValue const> compute_font_style(NonnullRefPtr<StyleValue const> const& absolutized_value);
-    // The font slope a computed font-style selects.
-    static int font_slope(StyleValue const& computed_font_style);
-    static NonnullRefPtr<StyleValue const> compute_font_weight(NonnullRefPtr<StyleValue const> const& absolutized_value, Optional<DOM::AbstractElement> const& inheritance_parent);
-    static NonnullRefPtr<StyleValue const> compute_font_width(NonnullRefPtr<StyleValue const> const& absolutized_value);
-
     [[nodiscard]] AnimationWorkingSet create_animation_working_set(InstalledStyle const&) const;
 
     [[nodiscard]] AnimationWorkingSet compute_style_for_animation_commit(Layout::BegunRead const&, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>) const;
@@ -179,9 +159,9 @@ public:
     // https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
     // Keeps `before_change_style` as the style a later pass of the stabilization epoch decides the element's
     // transitions against, unless a pass already kept one.
-    void record_transition_stabilization_baseline(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_transition_stabilization_baseline(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
     // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
-    void record_transition_baseline_for_later_passes(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_transition_baseline_for_later_passes(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
     void record_first_pass_transition_baselines() const;
     // Decide the transitions over the installed record and return a sample only if it changes the style.
     [[nodiscard]] Optional<SampledAnimationOverlay> sample_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
@@ -225,8 +205,6 @@ public:
     [[nodiscard]] StyleEngine& style_engine() { return m_style_engine; }
     [[nodiscard]] StyleEngine const& style_engine() const { return m_style_engine; }
 
-    [[nodiscard]] StyleEngineRuleID style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const&) const;
-
     // The node a style node identity names, which the document's style engine host keeps.
     [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_style_node(m_style_engine.host(), style_node_id.value()); }
     [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const { return as_if<DOM::Element>(node_for_style_node(style_node_id).ptr()); }
@@ -243,10 +221,6 @@ private:
     // The time of the style change event of a style update outside a rendering update, which all its transitions share.
     mutable Optional<double> m_style_change_event_time_outside_rendering;
     mutable size_t m_style_change_event_time_generation { 0 };
-
-    mutable Length::FontMetrics m_root_element_font_metrics;
-    mutable bool m_root_element_font_metrics_depend_on_viewport_metrics { false };
-    mutable double m_root_element_effective_zoom { 1 };
 
     mutable u64 m_style_update_depth { 0 };
     mutable u64 m_inheritance_chain_read_depth { 0 };

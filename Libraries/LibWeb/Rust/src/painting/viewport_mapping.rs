@@ -328,13 +328,13 @@ impl<'a> ViewportMapping<'a> {
         }
     }
 
-    /// The offset by which sticky positioning moves `node`, as the sum of the offsets of the sticky positioned box and
-    /// its sticky positioned ancestors.
-    pub(crate) fn sticky_offset(&self, arena: &impl PaintRead, node: NodeSlotId) -> CssPixelPoint {
+    /// The offset by which sticky positioning and anchor scroll shifts move `node`, as the sum of the offsets of the box
+    /// and its ancestors that are sticky positioned or shifted with the scroll of their default anchor.
+    pub(crate) fn sticky_and_anchor_scroll_offset(&self, arena: &impl PaintRead, node: NodeSlotId) -> CssPixelPoint {
         self.offset_along_spatial_chain(arena, node, |transforms, spatial| {
             transforms
                 .tree
-                .accumulated_sticky_offset(spatial, transforms.scroll_offsets)
+                .accumulated_sticky_and_anchor_scroll_offset(spatial, transforms.scroll_offsets)
         })
     }
 
@@ -571,6 +571,26 @@ pub extern "C" fn viewport_mapping_rect_in_space_to_viewport(
         .mapping()
         .rect_in_space_to_viewport(spatial, rect.into(), space)
         .into();
+}
+
+/// The offsetX and offsetY of a mouse event at `viewport_position` whose target has the committed box in `slot`, for
+/// C++. https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_mouse_event_offset(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: FfiViewportMapping<'_>,
+    viewport_position: FfiCssPixelPoint,
+    offset: &mut FfiCssPixelPoint,
+) {
+    *offset = crate::dom::cssom_view::mouse_event_offset_in_box(
+        host,
+        slot,
+        &viewport_mapping.resolve(),
+        viewport_position.into(),
+    )
+    .unwrap_or_default()
+    .into();
 }
 
 /// Gives false where [`ViewportMapping::point_to_local`] gives none. Clips are ignored: C++ maps points over a box it hit

@@ -45,8 +45,7 @@ public:
         Yes,
     };
 
-    explicit RequestClient(NonnullOwnPtr<IPC::Transport>);
-    // For a client whose ID the process that connected it already knows, so that no round trip is needed.
+    // The UI process picks the ID of each client.
     RequestClient(NonnullOwnPtr<IPC::Transport>, int client_id);
     virtual ~RequestClient() override;
 
@@ -55,7 +54,8 @@ public:
     // that extensions do not see. web_request_document_url: the URL of the document that the request is for, if any.
     // web_request_document_namespace_id and web_request_document_local_id: the ID of the document that asks, if any.
     // web_request_chain_id: the random ID that the request keeps across its redirects, or 0.
-    RefPtr<Request> start_request(ByteString const& method, URL::URL const&, HTTP::Cookie::SameSiteContext, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {}, StringView web_request_type = {}, Optional<URL::URL> web_request_document_url = {}, Optional<u64> web_request_document_namespace_id = {}, Optional<u64> web_request_document_local_id = {}, u64 web_request_chain_id = 0, bool allows_http_authentication = false);
+    // authentication_entry_id: the authentication entry that the request sends the stored credentials of.
+    RefPtr<Request> start_request(ByteString const& method, URL::URL const&, HTTP::Cookie::SameSiteContext, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {}, StringView web_request_type = {}, Optional<URL::URL> web_request_document_url = {}, Optional<u64> web_request_document_namespace_id = {}, Optional<u64> web_request_document_local_id = {}, u64 web_request_chain_id = 0, bool allows_http_authentication = false, Optional<u64> authentication_entry_id = {});
     // For a request that carries a secret of the browser's own. See RequestServer.ipc.
     RefPtr<Request> start_strict_request(ByteString const& method, URL::URL const&, HTTP::HeaderList const& request_headers, ReadonlyBytes request_body);
     RefPtr<Request> adopt_request(int source_client_id, u64 source_request_id, TransferLease = TransferLease::No, Optional<int> owner_client_id = {});
@@ -77,10 +77,14 @@ public:
         // Looks up again past what the resolver remembers.
         Bypass,
     };
+    void probe_host(ByteString const& host, Function<void(Vector<ByteString>, ByteString)> on_resolved);
     void resolve_host(ByteString const& host, HostCacheUse, Function<void(Vector<ByteString> addresses, ByteString canonical_name)> on_resolved);
-    // Answers each host lookup that waits for an answer with no addresses, as for a client that is being replaced.
-    void fail_host_lookups();
     void look_up_known_hsts_host(String const& host, Function<void(bool is_known)> on_answer);
+
+    void look_up_authentication_entry(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer);
+    // Returns steps that close the prompt, after which the given steps do not run.
+    Function<void()> prompt_for_credentials(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete);
+    void store_url_credentials(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, ByteString const& realm);
     int request_server_client_id() const { return m_request_server_client_id; }
 
     RefPtr<WebSocket> websocket_connect(URL::URL const&, Optional<HTTP::NetworkIsolationKey> const&, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, StringView web_request_type = {}, Optional<URL::URL> web_request_document_url = {}, Optional<u64> web_request_document_namespace_id = {}, Optional<u64> web_request_document_local_id = {});
@@ -98,10 +102,8 @@ private:
     virtual void request_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
     virtual void request_cached_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
     virtual void request_finished(u64 request_id, u64, RequestTimingInfo, Optional<NetworkError>) override;
-    virtual void headers_became_available(u64 request_id, URL::URL, Vector<HTTP::Header>, Optional<u32>, Optional<String>, CacheState, ByteString http_version) override;
+    virtual void headers_became_available(u64 request_id, URL::URL, Vector<HTTP::Header>, Optional<u32>, Optional<String>, CacheState, ByteString http_version, bool redirected_by_extension) override;
     virtual void request_transferred(u64 request_id) override;
-    virtual void host_resolved(u64 lookup_id, Vector<ByteString> addresses, ByteString canonical_name) override;
-    virtual void looked_up_known_hsts_host(u64 lookup_id, bool is_known) override;
 
     virtual void websocket_connected(u64 websocket_id) override;
     virtual void websocket_received(u64 websocket_id, bool, ByteBuffer) override;
@@ -118,12 +120,6 @@ private:
 
     HashMap<u64, NonnullRefPtr<WebSocket>> m_websockets;
     u64 m_next_websocket_id { 0 };
-
-    HashMap<u64, Function<void(Vector<ByteString>, ByteString)>> m_host_lookups;
-    u64 m_next_host_lookup_id { 0 };
-
-    HashMap<u64, Function<void(bool)>> m_known_hsts_host_lookups;
-    u64 m_next_known_hsts_host_lookup_id { 0 };
 };
 
 }

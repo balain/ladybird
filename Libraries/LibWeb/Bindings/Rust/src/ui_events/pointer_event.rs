@@ -8,21 +8,19 @@
 //! PointerEvent, https://w3c.github.io/pointerevents/#pointerevent-interface
 
 use core::f64::consts::PI;
-use core::ffi::c_void;
 use core::mem::offset_of;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{MarkedVec, Trace, Vm};
-use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell};
+use libweb_rust::dom::bindings::{self as dom_bindings, EventCell};
 use libweb_rust::dom::direct_getters::{Field, FieldKind};
 use libweb_rust::dom::event::EventKind;
 
-use super::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
-use super::ui_event::{UIEvent, UIEventData};
+use super::mouse_event::{MouseEvent, MouseEventInit};
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInterface};
 
 pub(crate) const MOUSE_POINTER_ID: i32 = 0;
@@ -51,27 +49,22 @@ pub(crate) struct PointerEventInit<'vm> {
     pub(crate) predicted_events: MarkedVec<'vm, Ref<PointerEvent>>,
 }
 
-/// The state of a PointerEvent other than its MouseEvent and its pointerType, which C++ passes as
-/// UIEvents::PointerEventData when it creates one.
-#[repr(C)]
+/// The state of a PointerEvent other than its MouseEvent and its pointerType.
 #[derive(Clone, Copy)]
-// NB: The doubles come first, so that the struct has no padding between its fields.
 pub(crate) struct PointerEventData {
-    width: f64,
-    height: f64,
-    altitude_angle: f64,
-    azimuth_angle: f64,
-    pointer_id: i32,
-    pressure: f32,
-    tangential_pressure: f32,
-    tilt_x: i32,
-    tilt_y: i32,
-    twist: i32,
-    persistent_device_id: i32,
-    is_primary: bool,
+    pub(super) width: f64,
+    pub(super) height: f64,
+    pub(super) altitude_angle: f64,
+    pub(super) azimuth_angle: f64,
+    pub(super) pointer_id: i32,
+    pub(super) pressure: f32,
+    pub(super) tangential_pressure: f32,
+    pub(super) tilt_x: i32,
+    pub(super) tilt_y: i32,
+    pub(super) twist: i32,
+    pub(super) persistent_device_id: i32,
+    pub(super) is_primary: bool,
 }
-
-const _: () = assert!(size_of::<PointerEventData>() == 64);
 
 // https://w3c.github.io/pointerevents/#pointerevent-interface
 #[derive(Trace)]
@@ -95,13 +88,7 @@ struct PointerEventLists {
     predicted_events: Box<[Ref<PointerEvent>]>,
 }
 
-impl Inherits<MouseEvent> for PointerEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, mouse_event) == 0;
-
-    fn parent(&self) -> &MouseEvent {
-        &self.mouse_event
-    }
-}
+inherits_event!(PointerEvent, MouseEvent, mouse_event);
 
 impl Wrappable for PointerEvent {}
 
@@ -282,7 +269,7 @@ impl PointerEvent {
     pub(crate) const PERSISTENT_DEVICE_ID_GETTER: Field =
         Field::new(offset_of!(Self, data.persistent_device_id), FieldKind::Int32);
 
-    fn create(
+    pub(super) fn create(
         vm: &Vm,
         mouse_event: MouseEvent,
         data: PointerEventData,
@@ -420,51 +407,15 @@ impl PointerEvent {
     }
 }
 
-/// # Safety
-///
-/// The type and the view of `event` must be live.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_ui_events_create_pointer_event(
-    event: &UIEventData,
-    related_target: Option<&EventTargetCell>,
-    with_coalesced_event: bool,
-    mouse_data: &MouseEventData,
-    data: &PointerEventData,
-    pointer_type: LentUtf16FlyString<'_>,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let pointer_type = pointer_type.to_utf16_fly_string();
-    let create = |event: &UIEventData, coalesced_events: &[Ref<PointerEvent>]| {
-        // SAFETY: Guaranteed by the caller.
-        let ui_event = unsafe { UIEvent::from_data::<PointerEvent>(EventKind::PointerEvent, event) };
-        let mouse_event = MouseEvent::new(ui_event, *mouse_data);
-        let object = PointerEvent::create(vm, mouse_event, *data, pointer_type.clone(), coalesced_events, &[]);
-        object.event().set_related_target(related_target);
-        object
-    };
-    let coalesced_event = with_coalesced_event.then(|| create(&event.without_default_flags(), &[]));
-    cell_into_abi(create(event, coalesced_event.as_slice()))
-}
-
-/// Returns false if the event is not a PointerEvent. The caller adopts `pointer_type`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_pointer_event_pointer_type(event: &EventCell, pointer_type: &mut usize) -> bool {
-    let Some(event) = AnyEvent::of_cell(event).downcast::<PointerEvent>() else {
-        return false;
-    };
-    *pointer_type = event.pointer_type.clone().into_raw();
-    true
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_is_mouse_pointer_event(event: &EventCell) -> bool {
+/// Whether the event is a PointerEvent whose pointerType is "mouse".
+pub(crate) fn is_mouse_pointer_event(event: &EventCell) -> bool {
     AnyEvent::of_cell(event)
         .downcast::<PointerEvent>()
         .is_some_and(|event| Utf16String::from(&event.pointer_type) == "mouse")
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_set_target_of_coalesced_events(event: &EventCell) {
+/// Gives the coalesced events of the event, a PointerEvent, its target.
+pub(crate) fn set_target_of_coalesced_events(event: &EventCell) {
     let event = AnyEvent::of_cell(event)
         .downcast::<PointerEvent>()
         .expect("the event is a pointer event");

@@ -6,134 +6,72 @@
 
 #pragma once
 
-#include <AK/Optional.h>
-#include <AK/String.h>
-#include <AK/Time.h>
-#include <AK/Variant.h>
-#include <AK/Vector.h>
+#include <AK/Error.h>
+#include <AK/JsonValue.h>
+#include <AK/StringView.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
+#include <LibGfx/Point.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/WebDriver/InputSource.h>
-#include <LibWebCommon/PixelUnits.h>
-#include <LibWebCommon/UIEvents/MouseButton.h>
+#include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebCommon/WebDriver/Response.h>
 
 namespace Web::WebDriver {
 
-// https://w3c.github.io/webdriver/#dfn-action-object
-struct WEB_API ActionObject {
-    enum class Subtype {
-        Pause,
-        KeyUp,
-        KeyDown,
-        PointerUp,
-        PointerDown,
-        PointerMove,
-        PointerCancel,
-        Scroll,
-    };
-
-    enum class OriginType {
-        Viewport,
-        Pointer,
-    };
-    using Origin = Variant<OriginType, String>;
-
-    struct PauseFields {
-        Optional<AK::Duration> duration;
-    };
-
-    struct KeyFields {
-        u32 value { 0 };
-    };
-
-    struct PointerFields {
-        PointerInputSource::Subtype pointer_type { PointerInputSource::Subtype::Mouse };
-        Optional<double> width;
-        Optional<double> height;
-        Optional<double> pressure;
-        Optional<double> tangential_pressure;
-        Optional<i32> tilt_x;
-        Optional<i32> tilt_y;
-        Optional<u32> twist;
-        Optional<double> altitude_angle;
-        Optional<double> azimuth_angle;
-    };
-
-    struct PointerUpDownFields : public PointerFields {
-        UIEvents::MouseButton button { UIEvents::MouseButton::None };
-    };
-
-    struct PointerMoveFields : public PointerFields {
-        Optional<AK::Duration> duration;
-        Origin origin { OriginType::Viewport };
-        CSSPixelPoint position;
-    };
-
-    struct PointerCancelFields {
-        PointerInputSource::Subtype pointer_type { PointerInputSource::Subtype::Mouse };
-    };
-
-    struct ScrollFields {
-        Origin origin { OriginType::Viewport };
-        Optional<AK::Duration> duration;
-        i64 x { 0 };
-        i64 y { 0 };
-        i64 delta_x { 0 };
-        i64 delta_y { 0 };
-    };
-
-    ActionObject(String id, InputSourceType type, Subtype subtype);
-
-    void set_pointer_type(PointerInputSource::Subtype);
-
-    PauseFields& pause_fields() { return fields.get<PauseFields>(); }
-    PauseFields const& pause_fields() const { return fields.get<PauseFields>(); }
-
-    KeyFields& key_fields() { return fields.get<KeyFields>(); }
-    KeyFields const& key_fields() const { return fields.get<KeyFields>(); }
-
-    PointerUpDownFields& pointer_up_down_fields() { return fields.get<PointerUpDownFields>(); }
-    PointerUpDownFields const& pointer_up_down_fields() const { return fields.get<PointerUpDownFields>(); }
-
-    PointerMoveFields& pointer_move_fields() { return fields.get<PointerMoveFields>(); }
-    PointerMoveFields const& pointer_move_fields() const { return fields.get<PointerMoveFields>(); }
-
-    ScrollFields& scroll_fields() { return fields.get<ScrollFields>(); }
-    ScrollFields const& scroll_fields() const { return fields.get<ScrollFields>(); }
-
-    String id;
-    InputSourceType type;
-    Subtype subtype;
-
-    using Fields = Variant<PauseFields, KeyFields, PointerUpDownFields, PointerMoveFields, PointerCancelFields, ScrollFields>;
-    Fields fields;
+// The input of a pointer or a wheel, as PointerInput in Bindings/Rust/src/webdriver/action_dispatch.rs lays it out.
+struct PointerInput {
+    CSSPixelPoint position;
+    double wheel_delta_x;
+    double wheel_delta_y;
+    double wheel_tick_120ths_x;
+    double wheel_tick_120ths_y;
+    PointerProperties properties;
+    Gfx::Point<double> const* locked_pointer_movement;
+    UIEvents::KeyModifier modifiers;
+    i32 click_count;
+    UIEvents::MouseButton button;
+    UIEvents::MouseButton buttons;
+    MouseEvent::Type type;
+    WheelDeltaPrecision wheel_delta_precision;
+    ScrollGesturePhase scroll_gesture_phase;
+    bool is_in_viewport_of_document;
 };
 
-// https://w3c.github.io/webdriver/#dfn-actions-options
-struct ActionsOptions {
-    using IsElementOrigin = bool (*)(JsonValue const&);
-    using GetElementOrigin = ErrorOr<GC::Ref<DOM::Element>, WebDriver::Error> (*)(HTML::BrowsingContext const&, StringView);
-    using ExtractElementOrigin = String (*)(JsonObject const&);
-
-    IsElementOrigin is_element_origin { nullptr };
-    GetElementOrigin get_element_origin { nullptr };
-
-    // NB: Extract the reference passed to the get element origin steps. By default, use a WebDriver classic web
-    //     element reference.
-    ExtractElementOrigin extract_element_origin { nullptr };
+// The input of a key, as KeyInput in Bindings/Rust/src/webdriver/action_dispatch.rs lays it out.
+struct KeyInput {
+    TextEditingCommand const* editing_command;
+    UIEvents::KeyModifier modifiers;
+    u32 code_point;
+    UIEvents::KeyCode key;
+    UIEvents::KeyCode physical_key;
+    UIEvents::KeyCode unmodified_key;
+    bool is_down;
+    bool repeat;
+    bool should_insert_text;
 };
+
+MouseEvent mouse_event_from(DOM::Document&, PointerInput const&);
+KeyEvent key_event_from(KeyInput const&);
 
 using OnActionsComplete = GC::Ref<GC::Function<void(Web::WebDriver::Response)>>;
 
-WEB_API ErrorOr<Vector<Vector<ActionObject>>, WebDriver::Error> extract_an_action_sequence(InputState&, JsonValue const&, ActionsOptions const&);
+// Private command-boundary snapshots contain sources and cancellation records, never live action queue tokens.
+WEB_API JsonValue serialize_input_state(Page&);
+WEB_API ErrorOr<void, Error> restore_input_state(Page&, JsonValue const&);
 
-WEB_API void wait_for_an_action_queue_token(InputState&);
-WEB_API GC::Ref<GC::Cell> dispatch_actions(InputState&, Vector<Vector<ActionObject>>, HTML::BrowsingContext&, ActionsOptions, OnActionsComplete);
-WEB_API GC::Ref<GC::Cell> dispatch_list_of_actions(InputState&, Vector<ActionObject>, HTML::BrowsingContext&, ActionsOptions, OnActionsComplete);
-WEB_API GC::Ref<GC::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState&, String const& input_id, Web::WebDriver::InputSource&, StringView text, Web::HTML::BrowsingContext&, Web::WebDriver::OnActionsComplete);
+// Forgets the input state of the page and the actions that have not finished.
+WEB_API void reset_input(Page&);
+
+}
+
+namespace Web::WebDriver::BiDi {
+
+// https://w3c.github.io/webdriver-bidi/#command-input-performActions
+WEB_API void perform_actions(HTML::Navigable&, JsonValue const& parameters, OnActionsComplete);
+
+// https://w3c.github.io/webdriver-bidi/#command-input-releaseActions
+WEB_API void release_actions(HTML::Navigable&, OnActionsComplete);
 
 }

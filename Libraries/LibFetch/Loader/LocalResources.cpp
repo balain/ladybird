@@ -8,7 +8,6 @@
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibURL/InternalURLs.h>
-#include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
 
@@ -68,10 +67,7 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     auto resource_value = resource.release_value();
 
     if (resource_value->is_directory()) {
-        auto directory_url = URL::Parser::basic_parse(resource_value->file_url());
-        VERIFY(directory_url.has_value());
-
-        auto page = load_file_directory_page(directory_url.release_value());
+        auto page = load_file_directory_page(resource_value->filesystem_path());
         if (page.is_error())
             return ByteString::formatted("{}", page.error());
         auto data = TRY(copy_bytes(page.value().bytes()));
@@ -82,7 +78,7 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     }
 
     auto data = TRY(copy_bytes(resource_value->data()));
-    auto response_headers = response_headers_for_file(url.file_path(), data.size(), resource_value->modified_time());
+    auto response_headers = response_headers_for_resource(url.file_path(), data.size(), resource_value->modified_time());
     return LocalResource {
         .data = move(data),
         .response_headers = move(response_headers),

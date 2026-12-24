@@ -19,16 +19,13 @@
 
 static NonnullRefPtr<WebView::CanonicalSessionHistoryEntry> initial_history_entry()
 {
-    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {})));
+    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {})));
 }
 
-static Web::HTML::NavigationStartRequest start_request_for_testing(Utf16String const& navigation_id)
+static Web::HTML::NavigationStartRequest start_request_for_testing()
 {
     return {
-        .navigable_id = {},
-        .url = URL::about_blank(),
         .document_resource = {},
-        .request_referrer = Web::Fetch::Infrastructure::RequestReferrer::Client,
         .request_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::EmptyString,
         .initiator_origin = URL::Origin::create_opaque(),
         .initiator_base_url = {},
@@ -37,7 +34,6 @@ static Web::HTML::NavigationStartRequest start_request_for_testing(Utf16String c
         .csp_navigation_type = Web::ContentSecurityPolicy::Directives::NavigationType::Other,
         .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
         .user_involvement = Web::HTML::UserNavigationInvolvement::None,
-        .navigation_id = navigation_id,
     };
 }
 
@@ -48,7 +44,7 @@ static WebView::CanonicalNavigation::Start navigation_for_testing(Utf16String na
         .url = URL::about_blank(),
         .navigation_id = navigation_id,
         .sequence_number = sequence_number,
-        .state = WebView::CanonicalNavigation::CheckingIfUnloadingIsCanceled { start_request_for_testing(navigation_id), {} },
+        .state = WebView::CanonicalNavigation::CheckingIfUnloadingIsCanceled { start_request_for_testing(), {} },
         .history_entry = move(history_entry),
     };
 }
@@ -60,10 +56,16 @@ static URL::Origin origin_for(StringView url)
 
 TEST_CASE(a_navigations_history_entry_starts_with_default_state_and_its_own_key_and_id)
 {
-    auto first = Web::HTML::create_navigation_population_request(start_request_for_testing("navigation"_utf16), { 1, 1 }, {});
-    auto second = Web::HTML::create_navigation_population_request(start_request_for_testing("navigation"_utf16), { 1, 2 }, {});
+    Web::HTML::CrossProcessId navigable_id { 1, 3 };
+    auto url = URL::Parser::basic_parse("https://example.com/page"sv).release_value();
+    auto first = Web::HTML::create_navigation_population_request(navigable_id, url, "navigation"_utf16, start_request_for_testing(), { 1, 1 }, {});
+    auto second = Web::HTML::create_navigation_population_request(navigable_id, url, "navigation"_utf16, start_request_for_testing(), { 1, 2 }, {});
     for (auto const* request : { &first, &second }) {
+        EXPECT(request->navigable_id == navigable_id);
+        EXPECT(request->navigation_id == "navigation"_utf16);
         auto const& entry = request->history_entry;
+        EXPECT(entry.url == url);
+        EXPECT(entry.document_state.request_referrer == Web::Fetch::Infrastructure::RequestReferrer::Client);
         EXPECT(entry.classic_history_api_state == Web::HTML::storage_serialization_record_for_null());
         EXPECT(entry.navigation_api_state == Web::HTML::storage_serialization_record_for_undefined());
         EXPECT(entry.directive_state_id == entry.document_state.id);
@@ -129,7 +131,7 @@ TEST_CASE(child_browsing_context_is_not_in_the_group)
     auto group = top_level_browsing_context->group();
     VERIFY(group);
 
-    Web::HTML::ReplicatedContainerState embedder {};
+    WebView::CanonicalNavigableContainer embedder { .node_document = top_level.document, .element = {}, .reported_node_document_policy_container = {} };
     auto child_browsing_context = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(top_level.document.ptr(), embedder, *group, {}, {}).browsing_context;
 
     EXPECT_EQ(child_browsing_context->group(), nullptr);
@@ -167,26 +169,28 @@ TEST_CASE(removing_a_browsing_context_clears_its_group)
 TEST_CASE(target_snapshot_params_take_the_popup_or_container_sandboxing_flags)
 {
     WebView::CanonicalTraversable traversable { {}, initial_history_entry() };
-    auto top_level = WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({});
+    auto top_level = WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({}, {}, {}, Web::HTML::SandboxingFlagSet::SandboxedPlugins);
     traversable.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, top_level.document)));
     auto popup_flags = Web::HTML::SandboxingFlagSet::SandboxedNavigation | Web::HTML::SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts;
     top_level.browsing_context->set_popup_sandboxing_flag_set(popup_flags);
     EXPECT(traversable.snapshot_target_snapshot_params().sandboxing_flags == popup_flags);
 
-    Web::HTML::ReplicatedContainerState embedder {
-        .is_in_document_tree = true,
-        .iframe_sandboxing_flag_set = Web::HTML::SandboxingFlagSet::SandboxedForms,
-        .document_active_sandboxing_flag_set = Web::HTML::SandboxingFlagSet::SandboxedPlugins,
-        .local_name = "iframe"_utf16_fly_string,
-        .iframe_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::NoReferrer,
+    WebView::CanonicalNavigableContainer embedder {
+        .node_document = top_level.document,
+        .element = {
+            .is_in_document_tree = true,
+            .iframe_sandboxing_flag_set = Web::HTML::SandboxingFlagSet::SandboxedForms,
+            .local_name = "iframe"_utf16_fly_string,
+            .iframe_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::NoReferrer,
+        },
+        .reported_node_document_policy_container = {},
     };
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(top_level.document.ptr(), embedder, *top_level.browsing_context->group(), {}, {}).document;
-    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, top_level.document));
+    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, embedder));
     frame.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, frame_document)));
     frame.set_hosted_state({
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = embedder,
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     });
@@ -194,6 +198,19 @@ TEST_CASE(target_snapshot_params_take_the_popup_or_container_sandboxing_flags)
     auto frame_params = frame.snapshot_target_snapshot_params();
     EXPECT(frame_params.sandboxing_flags == (Web::HTML::SandboxingFlagSet::SandboxedForms | Web::HTML::SandboxingFlagSet::SandboxedPlugins));
     EXPECT(frame_params.iframe_element_referrer_policy == Web::ReferrerPolicy::ReferrerPolicy::NoReferrer);
+
+    // The flags that the page reports of the container's node document are not taken from it.
+    auto reported_state = embedder.replicated_state();
+    reported_state.element.iframe_sandboxing_flag_set = {};
+    reported_state.element.iframe_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::Origin;
+    reported_state.document.active_sandboxing_flag_set = {};
+    frame.update_container_state(move(reported_state));
+    frame.update_hosted_state({ .active_document_is_fully_active = true, .compositor_context_id = {} });
+
+    frame_params = frame.snapshot_target_snapshot_params();
+    EXPECT(frame_params.sandboxing_flags == Web::HTML::SandboxingFlagSet::SandboxedPlugins);
+    EXPECT(frame_params.iframe_element_referrer_policy == Web::ReferrerPolicy::ReferrerPolicy::Origin);
+    EXPECT(frame.replicated_state()->container.element.iframe_referrer_policy == Web::ReferrerPolicy::ReferrerPolicy::Origin);
 }
 
 TEST_CASE(initial_documents_take_the_container_policy_that_the_container_holder_reports)
@@ -202,10 +219,14 @@ TEST_CASE(initial_documents_take_the_container_policy_that_the_container_holder_
     auto top_level_origin = origin_for("https://top.example/"sv);
     top_level.document->set_origin_for_testing(top_level_origin);
 
-    Web::HTML::ReplicatedContainerState embedder {
-        .is_in_document_tree = true,
-        .local_name = "iframe"_utf16_fly_string,
-        .container_policy = Web::PermissionsPolicy::parse_policy_directive("microphone 'none'"sv, top_level_origin, top_level_origin),
+    WebView::CanonicalNavigableContainer embedder {
+        .node_document = top_level.document,
+        .element = {
+            .is_in_document_tree = true,
+            .local_name = "iframe"_utf16_fly_string,
+            .container_policy = Web::PermissionsPolicy::parse_policy_directive("microphone 'none'"sv, top_level_origin, top_level_origin),
+        },
+        .reported_node_document_policy_container = {},
     };
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(top_level.document.ptr(), embedder, *top_level.browsing_context->group(), {}, {}).document;
 
@@ -303,7 +324,6 @@ TEST_CASE(response_browsing_context_is_activated_only_at_commit)
     Web::HTML::HostedNavigableState committed_state {
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = {},
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
@@ -351,15 +371,14 @@ TEST_CASE(child_navigation_under_a_document_that_switched_groups_uses_its_group)
     Web::HTML::HostedNavigableState committed_state {
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = {},
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
     traversable.did_commit_navigation(*WebView::CanonicalSessionHistoryEntry::create(destination_document_state), {}, move(committed_state), 1, navigation_id, {});
 
-    Web::HTML::ReplicatedContainerState embedder {};
+    WebView::CanonicalNavigableContainer embedder { .node_document = destination_document, .element = {}, .reported_node_document_policy_container = {} };
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(destination_document.ptr(), embedder, *destination_group, {}, {}).document;
-    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, destination_document));
+    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, move(embedder)));
     frame.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, frame_document)));
 
     auto frame_url = URL::Parser::basic_parse("https://example.org/"sv).release_value();
@@ -435,7 +454,6 @@ TEST_CASE(document_claimed_by_a_history_job_outlives_a_newer_navigation)
     Web::HTML::HostedNavigableState committed_state {
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = {},
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
@@ -460,7 +478,6 @@ TEST_CASE(populated_document_replaces_tracked_load_when_document_state_is_reused
     Web::HTML::HostedNavigableState committed_state {
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = {},
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     };
@@ -478,7 +495,6 @@ TEST_CASE(same_document_traversal_commits_only_navigations_admitted_before_it)
         return Web::HTML::HostedNavigableState {
             .active_document_is_fully_active = true,
             .is_closing = false,
-            .container = {},
             .delays_the_load_event_of_its_container = false,
             .compositor_context_id = {},
         };

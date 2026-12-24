@@ -9,7 +9,6 @@
 
 #include <AK/Badge.h>
 #include <AK/Function.h>
-#include <AK/HashMap.h>
 #include <AK/IterationDecision.h>
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
@@ -22,10 +21,8 @@
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WindowEventHandlers.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/HTML/UserActivationConsumption.h>
-#include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::HTML {
@@ -50,9 +47,7 @@ WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&
 
 namespace Web::HTML {
 
-class WEB_API AK_COMPACT_EMPTY_BASES Window final
-    : public DOM::EventTarget
-    , public WindowOrWorkerGlobalScopeMixin {
+class WEB_API Window final : public DOM::EventTarget {
     WEB_WRAPPABLE(Window, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(Window);
 
@@ -63,17 +58,15 @@ public:
 
     ~Window();
 
+    GC::Ref<GC::ForeignCell> state() const { return m_state; }
+
     EnvironmentSettingsObject& relevant_settings_object() const;
     void set_environment_settings_object(Badge<WindowEnvironmentSettingsObject>, WindowEnvironmentSettingsObject&);
 
     // ^DOM::EventTarget
-    virtual bool dispatch_event(DOM::Event&) override;
+    bool dispatch_event_with_legacy_target_override(DOM::Event&);
 
-    // ^WindowOrWorkerGlobalScopeMixin
-    virtual DOM::EventTarget& this_impl() override { return *this; }
-    virtual DOM::EventTarget const& this_impl() const override { return *this; }
-
-    virtual Optional<URL::Origin> extract_an_origin() const override { return window_or_worker_global_scope_extract_an_origin(); }
+    virtual Optional<URL::Origin> extract_an_origin() const override;
 
     Page& page();
     Page const& page() const;
@@ -90,24 +83,16 @@ public:
 
     GC::Ptr<LocalNavigable> navigable() const;
 
-    WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> window_open_steps(Utf16View url, Utf16View target, Utf16View features);
+    // The targetNavigable of the window open steps, or null if they choose none or throw.
+    static GC::Ptr<Navigable> open_window(Utf16String const& url, Utf16String const& target, Utf16String const& features);
 
-    struct OpenedWindow {
-        GC::Ptr<Navigable> navigable;
-        TokenizedFeature::NoOpener no_opener { TokenizedFeature::NoOpener::No };
-        WindowType window_type { WindowType::ExistingOrNone };
-    };
-    WebIDL::ExceptionOr<OpenedWindow> window_open_steps_internal(Utf16View url, Utf16View target, Utf16View features);
-
-    DOM::Event* current_event(Bindings::WrapperWorld const&) const;
-    void set_current_event(Bindings::WrapperWorld&, DOM::Event* event);
-
-    void query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeatureValue>) const;
+    CSS::Parser::ValueParserFFI::MediaFeatureEnvironment media_feature_environment() const;
 
     void fire_a_page_transition_event(Utf16FlyString const& event_name, bool persisted);
 
-    WebIDL::ExceptionOr<GC::Ref<Storage>> local_storage();
-    WebIDL::ExceptionOr<GC::Ref<Storage>> session_storage();
+    // Null if the getter of the attribute throws.
+    GC::Ptr<Storage> local_storage();
+    GC::Ptr<Storage> session_storage();
 
     // https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
     bool has_sticky_activation() const;
@@ -120,79 +105,32 @@ public:
 
     // JS API functions
     GC::Ref<WindowProxy> window() const;
-    GC::Ref<WindowProxy> self() const;
-    GC::Ref<DOM::Document const> document() const;
-    Utf16String name() const;
-    void set_name(Utf16View);
-    void close();
-    bool closed() const;
-    [[nodiscard]] GC::Ref<Location> location();
-    GC::Ref<History> history() const;
-    GC::Ref<Navigation> navigation();
-    bool origin_agent_cluster() const;
-    void stop();
+    GC::Ref<Navigation> navigation() const;
     void focus();
-    void blur();
 
-    GC::Ref<WindowProxy> frames() const;
-    u32 length();
-    GC::Ptr<WindowProxy const> top() const;
-    GC::Ptr<WindowProxy> opener() const;
-    GC::Ptr<WindowProxy const> parent() const;
-    GC::Ptr<DOM::Element const> frame_element() const;
-    WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> open(Optional<Utf16String> const& url, Optional<Utf16String> const& target, Optional<Utf16String> const& features);
-
-    [[nodiscard]] GC::Ref<Navigator> navigator();
-    GC::Ptr<Navigator> navigator_if_created() const { return m_navigator; }
+    GC::Ptr<MediaCapture::MediaDevices> media_devices_if_created() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-    DOM::RustFFI::CloseWatcherManagerField& close_watcher_manager() { return m_close_watcher_manager; }
-
-    void print();
+    DOM::RustFFI::CloseWatcherManager& close_watcher_manager() const;
 
     void queue_posted_message(SerializedTransferRecord, Variant<Utf16String, URL::Origin> const& target_origin, URL::Origin const& source_origin, GC::Ptr<WindowProxy> source);
 
-    Variant<GC::Ref<DOM::Event>, Empty> event(Bindings::WrapperWorld const&) const;
-
-    [[nodiscard]] GC::Ref<CSS::CSSStyleProperties> get_computed_style(DOM::Element&, Optional<Utf16String> const& pseudo_element) const;
-
-    WebIDL::ExceptionOr<GC::Ref<CSS::MediaQueryList>> match_media(Utf16View query);
-    [[nodiscard]] GC::Ptr<CSS::VisualViewport> visual_viewport();
-
-    void update_layout_that_sizes_viewport();
     i32 inner_width() const;
     i32 inner_height() const;
 
-    double scroll_x() const;
-    double scroll_y() const;
-
-    i32 screen_x() const;
-    i32 screen_y() const;
-    i32 outer_width() const;
-    i32 outer_height() const;
     double device_pixel_ratio() const;
 
     // Adds the steps to run with the timestamp when this next runs its animation frame callbacks.
     void add_animation_frame_steps(GC::Ref<GC::Function<void(double)>>);
 
-    GC::Ptr<Selection::Selection> get_selection() const;
-
-    [[nodiscard]] GC::Ref<CustomElementRegistry> custom_elements();
-
-    HighResolutionTime::DOMHighResTimeStamp last_activation_timestamp() const { return m_last_activation_timestamp; }
-    void set_last_activation_timestamp(HighResolutionTime::DOMHighResTimeStamp timestamp) { m_last_activation_timestamp = timestamp; }
-
     void notify_about_user_activation();
-    static void run_activation_notification_steps(DOM::Document&);
+    enum class NotifyPageClient : u8 {
+        No,
+        Yes,
+    };
+    static void run_activation_notification_steps(DOM::Document&, NotifyPageClient = NotifyPageClient::Yes);
     void consume_user_activation();
 
-    void set_has_history_action_activation(bool value) { m_has_history_action_activation = value; }
-    void set_has_sticky_activation(bool value) { m_has_sticky_activation = value; }
-
     void consume_history_action_user_activation();
-
-    // The system clipboard data that the paste event this window is dispatching pastes, if it pastes the clipboard.
-    Vector<Clipboard::SystemClipboardItem> const* system_clipboard_data_being_pasted() const { return m_system_clipboard_data_being_pasted; }
-    void set_system_clipboard_data_being_pasted(Vector<Clipboard::SystemClipboardItem> const* data) { m_system_clipboard_data_being_pasted = data; }
 
     // Steps 4 and 5 of both consumptions for the windows a page hosts. The UI process runs this in every page of the
     // tab, since the navigables of top's active document span its pages.
@@ -203,58 +141,19 @@ public:
     static void set_internals_object_exposed(bool);
     static bool is_internals_object_exposed();
 
-    [[nodiscard]] GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> document_tree_child_navigable_target_name_property_set();
-
-    [[nodiscard]] Vector<Utf16FlyString> supported_property_names() const override;
-    [[nodiscard]] virtual bool is_supported_property_name(Utf16FlyString const&) const override;
-
-    bool find(Utf16View string);
-
     static void for_each_active(Function<IterationDecision(Window&)> callback);
-
-    // https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
-    bool has_dispatched_scroll_event() const { return m_has_dispatched_scroll_event; }
-    void set_has_dispatched_scroll_event() { m_has_dispatched_scroll_event = true; }
 
 private:
     Window();
 
     virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
 
     // https://html.spec.whatwg.org/multipage/window-object.html#concept-document-window
     GC::Ptr<DOM::Document> m_associated_document;
     GC::Ptr<WindowEnvironmentSettingsObject> m_environment_settings_object;
 
-    GC::Ptr<DOM::Event> m_current_event;
-    // AD-HOC: The current event of each world other than the main one, as script of a world sees an event only while a
-    //         listener of its own world runs. At least one other browser keeps the current event for each world too.
-    HashMap<GC::Ref<Bindings::WrapperWorld>, GC::Ref<DOM::Event>> m_current_event_of_other_worlds;
-
-    GC::Ptr<Navigator> m_navigator;
-    GC::Ptr<Location> m_location;
-    DOM::RustFFI::CloseWatcherManagerField m_close_watcher_manager {};
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigation-api
-    GC::Ptr<Navigation> m_navigation;
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
-    HighResolutionTime::DOMHighResTimeStamp m_last_activation_timestamp { AK::Infinity<double> };
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#has-history-action-activation
-    bool m_has_history_action_activation { false };
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#has-sticky-activation
-    bool m_has_sticky_activation { false };
-
-    Vector<Clipboard::SystemClipboardItem> const* m_system_clipboard_data_being_pasted { nullptr };
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
-    // When the Window object is created, the attribute must be set to the empty string. It does not do anything else.
-
-    // https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
-    // Each Window has has dispatched scroll event, a boolean which is initially set to false.
-    bool m_has_dispatched_scroll_event { false };
+    // The Window of Bindings/Rust/src/html/window.rs.
+    GC::Ref<GC::ForeignCell> m_state;
 };
 
 }

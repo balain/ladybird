@@ -188,7 +188,6 @@ impl<'a> Node<'a> {
         self.class_id().is_a(NodeClassId::ShadowRoot)
     }
 
-    /// The data of a CharacterData node, which DOM::CharacterData keeps in its core.
     /// https://dom.spec.whatwg.org/#concept-cd-data
     #[inline(always)]
     pub fn data(self) -> &'a StringField {
@@ -199,7 +198,7 @@ impl<'a> Node<'a> {
                 | NodeType::PROCESSING_INSTRUCTION_NODE
                 | NodeType::COMMENT_NODE
         ));
-        // SAFETY: Every CharacterData node starts with a CharacterDataPrefix, which CharacterData.cpp asserts.
+        // SAFETY: Every CharacterData node starts with a CharacterDataPrefix.
         unsafe { prefix_of::<CharacterDataPrefix, _>(self.cell) }.core.data()
     }
 
@@ -229,8 +228,7 @@ impl<'a> Node<'a> {
     /// https://dom.spec.whatwg.org/#concept-documentfragment-host
     #[inline(always)]
     pub fn host(self) -> Option<Node<'a>> {
-        // NB: An element starts with its node, which DocumentFragment::set_host() verifies, so the core names the host
-        //     as a node.
+        // NB: An element starts with its node, so the core names the host as a node.
         self.follow(self.fragment_core().host())
     }
 
@@ -241,19 +239,24 @@ impl<'a> Node<'a> {
         self.fragment_core().style_engine_tree_scope()
     }
 
-    /// The core of the node's node document.
+    /// The node's node document.
     /// https://dom.spec.whatwg.org/#concept-node-document
     #[inline(always)]
+    pub fn document(self) -> Node<'a> {
+        // SAFETY: A node the DOM keeps alive keeps its node document alive.
+        unsafe { Self::decode(self.core().document()) }
+    }
+
+    #[inline(always)]
     pub fn document_core(self) -> &'a DocumentCore {
-        // SAFETY: A node the DOM keeps alive keeps its node document alive, and every document starts with a
-        //         DocumentPrefix, which Document.cpp asserts.
-        unsafe { &prefix_of::<DocumentPrefix, _>(Self::decode(self.core().document()).cell).core }
+        // SAFETY: Every document starts with a DocumentPrefix, which Document.cpp asserts.
+        unsafe { &prefix_of::<DocumentPrefix, _>(self.document().cell).core }
     }
 
     #[inline(always)]
     fn fragment_core(self) -> &'a DocumentFragmentCore {
         assert!(self.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE);
-        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp asserts.
+        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix.
         &unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.cell) }.core
     }
 

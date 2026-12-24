@@ -8,98 +8,113 @@
  */
 
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSNestedDeclarations.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
-#include <LibWeb/CSS/FontFaceState.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Layout/RenderDocument.h>
-#include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::CSS {
 
-NonnullRefPtr<StyleSheetState> StyleSheetState::create(RustRuleList rules, GC::Ptr<DOM::Document> document, RustMediaList media, Optional<::URL::URL> location, Optional<ReferrerPolicy::ReferrerPolicy> fetched_referrer_policy, StyleSheetImport const* import)
-{
-    return adopt_ref(*new StyleSheetState(move(rules), document, move(media), move(location), fetched_referrer_policy, import));
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
+extern "C" {
+void* web_css_style_sheet_create(Parser::ValueParserFFI::NativeStyleSheet const* sheet);
+void web_css_style_sheet_set_owners(void* sheet, void* parent_style_sheet, void* owner_rule);
 }
 
-WebIDL::ExceptionOr<NonnullRefPtr<StyleSheetState>> StyleSheetState::create_constructed(DOM::Document const& associated_document, CSSStyleSheetOptions const& options)
-{
-    // 1. Construct a new CSSStyleSheet object sheet.
-    auto media = options.media.has<GC::Ref<MediaList>>() ? options.media.get<GC::Ref<MediaList>>()->share_native_list() : RustMediaList {};
-    auto sheet = create(RustRuleList {}, const_cast<DOM::Document*>(&associated_document), move(media), {});
+// NB: What the implementation of the sheets in Rust asks of the C++ code of LibWeb.
+extern "C" {
+void* web_css_create_constructed_style_sheet(void* document, Parser::ValueParserFFI::MediaList const* media, FlatPtr const* base_url);
+size_t web_css_sheet_state_external_memory_size(void const* companion);
+bool web_css_sheet_state_location(void const* companion, size_t* location);
+Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void const* companion, FlatPtr rule);
+Parser::ValueParserFFI::NativeRuleList const* web_css_sheet_state_parse_rules(void const* companion, FlatPtr text);
+void* web_css_sheet_state_import_rule(void const* companion, u64 identity);
+void* web_css_sheet_state_cssom_sheet(void const* companion);
+}
 
+static StyleSheetState const& state_from_companion(void const* companion)
+{
+    return *static_cast<StyleSheetState const*>(companion);
+}
+
+// Steps 1 to 3, 11 and 12 of https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet
+void* web_css_create_constructed_style_sheet(void* document_cell, Parser::ValueParserFFI::MediaList const* media, FlatPtr const* base_url)
+{
+    auto& document = *static_cast<DOM::Document*>(static_cast<GC::Cell*>(document_cell));
+
+    // 1. Construct a new CSSStyleSheet object sheet.
     // 2. Set sheet’s location to the base URL of the associated Document for the current principal global object.
-    sheet->set_location(associated_document.base_url());
+    auto sheet = StyleSheetState::create(RustRuleList {}, &document, RustMediaList { Parser::ValueParserFFI::rust_media_list_retain(media) }, document.base_url());
 
     // 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
-    if (options.base_url.has_value()) {
-        Optional<::URL::URL> sheet_location_url;
-        if (sheet->location().has_value())
-            sheet_location_url = sheet->location().release_value();
-
+    if (base_url) {
         // AD-HOC: This isn't explicitly mentioned in the specification, but multiple modern browsers do this.
-        auto url = DOMURL::parse(options.base_url->utf16_view(), sheet_location_url);
+        auto base_url_text = Utf16String::from_raw(*base_url);
+        auto url = DOMURL::parse(base_url_text.utf16_view(), sheet->location());
         if (!url.has_value())
-            return WebIDL::NotAllowedError::create("Constructed style sheets must have a valid base URL"_utf16);
+            return nullptr;
 
         sheet->set_base_url(url);
     }
 
-    // 4. Set sheet’s parent CSS style sheet to null.
-    sheet->set_parent_css_style_sheet(nullptr);
-
-    // 5. Set sheet’s owner node to null.
-    sheet->set_owner_node(nullptr);
-
-    // 6. Set sheet’s owner CSS rule to null.
-    sheet->set_owner_import(nullptr);
-
-    // 7. Set sheet’s title to the empty string.
-    sheet->set_title({});
-
-    // 8. Unset sheet’s alternate flag.
-    sheet->set_alternate(false);
-
-    // 9. Set sheet’s origin-clean flag.
-    sheet->set_origin_clean(true);
-
-    // 10. Set sheet’s constructed flag.
-    sheet->set_constructed(true);
-
     // 11. Set sheet’s Constructor document to the associated Document for the current global object.
-    sheet->set_constructor_document(&associated_document);
+    sheet->set_constructor_document(&document);
 
-    // 12. If the media attribute of options is a string, create a MediaList object from the string and assign it as sheet’s media.
-    //     Otherwise, serialize a media query list from the attribute and then create a MediaList object from the resulting string and set it as sheet’s media.
-    if (options.media.has<Utf16String>()) {
-        sheet->set_media(options.media.get<Utf16String>());
-    }
+    return &sheet->cssom_sheet();
+}
 
-    // 13. If the disabled attribute of options is true, set sheet’s disabled flag.
-    if (options.disabled)
-        sheet->set_disabled(true);
+size_t web_css_sheet_state_external_memory_size(void const* companion)
+{
+    return state_from_companion(companion).external_memory_size();
+}
 
-    // 14. Return sheet
-    return sheet;
+bool web_css_sheet_state_location(void const* companion, size_t* location)
+{
+    auto href = state_from_companion(companion).href_for_bindings();
+    if (!href.has_value())
+        return false;
+    *location = href.release_value().into_raw();
+    return true;
+}
+
+Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void const* companion, FlatPtr rule)
+{
+    auto text = Utf16String::adopt_raw(rule);
+    auto parsed_rule = state_from_companion(companion).parse_rule(text.utf16_view());
+    if (!parsed_rule.has_value())
+        return nullptr;
+    return Parser::ValueParserFFI::rust_rule_retain(parsed_rule->handle());
+}
+
+Parser::ValueParserFFI::NativeRuleList const* web_css_sheet_state_parse_rules(void const* companion, FlatPtr text)
+{
+    auto source = Utf16String::adopt_raw(text);
+    return Parser::ValueParserFFI::rust_rule_list_retain(state_from_companion(companion).parse_rules(source.utf16_view()).handle());
+}
+
+void* web_css_sheet_state_import_rule(void const* companion, u64 identity)
+{
+    return &state_from_companion(companion).import_for_rule(identity)->cssom_rule();
+}
+
+void* web_css_sheet_state_cssom_sheet(void const* companion)
+{
+    return &state_from_companion(companion).cssom_sheet();
+}
+
+NonnullRefPtr<StyleSheetState> StyleSheetState::create(RustRuleList rules, GC::Ptr<DOM::Document> document, RustMediaList media, Optional<::URL::URL> location, Optional<ReferrerPolicy::ReferrerPolicy> fetched_referrer_policy, StyleSheetImport const* import)
+{
+    return adopt_ref(*new StyleSheetState(move(rules), document, move(media), move(location), fetched_referrer_policy, import));
 }
 
 StyleSheetState::StyleSheetState(RustRuleList rules, GC::Ptr<DOM::Document> document, RustMediaList media, Optional<::URL::URL> location, Optional<ReferrerPolicy::ReferrerPolicy> fetched_referrer_policy, StyleSheetImport const* import)
@@ -120,57 +135,6 @@ StyleSheetState::StyleSheetState(RustRuleList rules, GC::Ptr<DOM::Document> docu
 
 StyleSheetState::~StyleSheetState() = default;
 
-void StyleSheetState::disconnect_font_faces_in_rule(RustRule const& rule)
-{
-    if (rule.type() == RustRule::Type::FontFace) {
-        if (auto face = css_connected_font_face(rule.identity()))
-            face->disconnect_from_css_rule();
-    }
-    // NB: A rule is disconnected before it leaves this sheet, so the sheet still declares its feature values.
-    if (rule.type() == RustRule::Type::FontFeatureValues || rule.type() == RustRule::Type::FontPaletteValues)
-        forget_font_feature_values();
-    if (auto* children = Parser::ValueParserFFI::rust_rule_children(rule.handle()))
-        disconnect_font_faces_in_rules(children);
-}
-
-void StyleSheetState::disconnect_font_faces_in_rules(Parser::ValueParserFFI::NativeRuleList const* rules)
-{
-    Parser::ValueParserFFI::rust_rule_list_visit_font_rules(rules, this, [](void const* context, Parser::ValueParserFFI::NativeRuleView const* view) {
-        auto const& sheet = *static_cast<StyleSheetState const*>(context);
-        RustRuleView rule { *view };
-        if (rule.type() == RustRule::Type::FontFace) {
-            if (auto face = sheet.css_connected_font_face(rule.identity()))
-                face->disconnect_from_css_rule();
-        }
-        if (rule.type() == RustRule::Type::FontFeatureValues || rule.type() == RustRule::Type::FontPaletteValues) {
-            if (auto document = sheet.owning_document())
-                document->font_computer().forget_font_feature_values_declared_by(rule);
-        }
-    });
-}
-
-// An @font-feature-values rule reaches the elements of every tree scope that owns its sheet, where an @font-face rule
-// only reaches the document's font source. So whoever owns the sheet, what was built from its feature values is
-// forgotten when the sheet comes, goes or changes.
-void StyleSheetState::forget_font_feature_values()
-{
-    if (auto document = owning_document())
-        document->font_computer().forget_font_feature_values_declared_in(*this);
-}
-
-void StyleSheetState::set_rules(RustRuleList rules)
-{
-    // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
-    // If a @font-face rule is removed from the document, its corresponding FontFace object is no longer CSS-connected.
-    // The connection is not restorable by any means (but adding the @font-face back to the stylesheet will create a
-    // brand new FontFace object which is CSS-connected).
-    disconnect_font_faces_in_rules(m_native_sheet.rules().handle());
-    if (m_rules)
-        m_rules->set_rules({}, rules, m_parsing_document);
-    else
-        m_native_sheet.rules().replace(rules);
-}
-
 Optional<Utf16String> StyleSheetState::source_text() const
 {
     bool has_text = false;
@@ -180,26 +144,19 @@ Optional<Utf16String> StyleSheetState::source_text() const
     return text;
 }
 
-CSSRuleList const& StyleSheetState::rules() const
-{
-    if (!m_rules) {
-        auto& sheet = const_cast<StyleSheetState&>(*this);
-        m_rules = CSSRuleList::create(m_native_sheet.rules(), m_parsing_document);
-        m_rules->set_parent_style_sheet(&sheet);
-    }
-    return *m_rules;
-}
-
-GC::Ptr<CSSRule> StyleSheetState::owner_rule()
-{
-    return m_owner_import ? &m_owner_import->cssom_rule() : nullptr;
-}
-
 void StyleSheetState::set_owner_import(RefPtr<StyleSheetImport> import)
 {
     m_owner_import = import;
-    if (m_cssom_sheet)
-        m_cssom_sheet->update_owner_chain();
+    update_owner_chain();
+}
+
+void StyleSheetState::update_owner_chain()
+{
+    if (!m_cssom_sheet)
+        return;
+    auto* parent = parent_style_sheet();
+    auto* import = owner_import();
+    web_css_style_sheet_set_owners(&*m_cssom_sheet, parent ? &parent->cssom_sheet() : nullptr, import ? &import->cssom_rule() : nullptr);
 }
 
 StyleSheetImport* StyleSheetState::import_for_rule(u64 identity) const
@@ -217,18 +174,15 @@ void StyleSheetState::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_cssom_sheet.ptr());
     auto& engine = m_native_sheet.engine();
     visitor.visit(engine.owner_node);
-    visitor.visit(m_media.ptr());
-    visitor.visit(m_rules.ptr());
     visitor.visit(m_parsing_document);
     visitor.visit(engine.constructor_document);
     for (auto const& import : m_imports)
         import.value->visit_edges(visitor);
     for (auto const& owner : owning_documents_or_shadow_roots())
         visitor.visit(owner);
-    // NB: Weak back-references and font-face connections are traced by their owners.
+    // NB: Weak back-references are traced by their owners.
     visitor.ignore(m_parent_style_sheet);
     visitor.ignore(m_owner_import);
-    visitor.ignore(m_css_connected_font_faces);
     // NB: These imports are aliases of entries in m_imports, traced above.
     visitor.ignore(m_import_rules);
     // Critical subresources are non-owning aliases of the imports traced above.
@@ -239,9 +193,6 @@ size_t StyleSheetState::external_memory_size() const
 {
     size_t size = sizeof(*this);
     size = JS::saturating_add_external_memory_size(size, JS::utf16_string_external_memory_size(title()));
-    if (!m_rules)
-        size = JS::saturating_add_external_memory_size(size, m_native_sheet.rules().external_memory_size());
-    size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_css_connected_font_faces));
     size = JS::saturating_add_external_memory_size(size, JS::vector_external_memory_size(m_import_rules));
     size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_imports));
     size = JS::saturating_add_external_memory_size(size, StyleEngineFFI::rust_style_sheet_owners_external_memory_size(m_native_sheet.handle()));
@@ -249,15 +200,16 @@ size_t StyleSheetState::external_memory_size() const
     return size;
 }
 
-// https://www.w3.org/TR/cssom/#dom-cssstylesheet-insertrule
-WebIDL::ExceptionOr<unsigned> StyleSheetState::insert_rule(Utf16View rule, unsigned index)
+bool StyleSheetState::insert_rule(Utf16View rule, unsigned index)
 {
     auto parsed_rule = parse_rule(rule);
     if (!parsed_rule.has_value())
-        return WebIDL::SyntaxError::create("Unable to parse CSS rule."_utf16);
-    auto result = TRY(CSSRuleList::insert_a_css_rule(m_native_sheet.rules(), *parsed_rule, index, CSSRuleList::Nested::No));
+        return false;
+    auto result = Parser::ValueParserFFI::rust_rule_list_insert_css_rule(m_native_sheet.rules().handle(), index, parsed_rule->handle(), false);
+    if (result != Parser::ValueParserFFI::RuleInsertionResult::Success)
+        return false;
     StyleEngineFFI::rust_sheet_rule_inserted(m_native_sheet.handle(), parsed_rule->handle());
-    return result;
+    return true;
 }
 
 Optional<RustRule> StyleSheetState::parse_rule(Utf16View rule) const
@@ -265,61 +217,9 @@ Optional<RustRule> StyleSheetState::parse_rule(Utf16View rule) const
     return parse_css_rule(make_parsing_params(), rule);
 }
 
-void StyleSheetState::remove_rule(u32 index)
+RustRuleList StyleSheetState::parse_rules(Utf16View text) const
 {
-    auto removed_rule = native_rules().at(index);
-    RefPtr<StyleSheetState> detached_import;
-    if (auto* import = import_for_rule(removed_rule.identity()))
-        detached_import = import->loaded_style_sheet();
-    if (m_rules) {
-        m_rules->remove_a_css_rule_without_validation({}, index);
-    } else {
-        disconnect_font_faces_in_rule(removed_rule);
-        m_native_sheet.rules().remove(index);
-        recalculate_rule_caches();
-    }
-    StyleEngineFFI::rust_sheet_rule_removed(m_native_sheet.handle(), removed_rule.handle(), detached_import ? detached_import->native_sheet().handle() : nullptr);
-}
-
-// https://drafts.csswg.org/cssom/#dom-cssstylesheet-replace
-// NB: The bindings create the promise in the realm of the call, which is that of the world of the caller.
-void StyleSheetState::replace(Utf16String text, GC::Ref<WebIDL::Promise> promise)
-{
-    // NB: The bindings rejected a sheet that is not constructed, or whose modification is disallowed. A constructed
-    //     sheet remembers the document whose realm created it.
-    VERIFY(constructed());
-    VERIFY(!disallow_modification());
-    auto& settings_object = constructor_document()->relevant_settings_object();
-    set_disallow_modification(true);
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(settings_object.heap(), GC::captures(GC::Ref { cssom_sheet() }, settings_object, move(text), GC::Root(promise)), [](auto& sheet, auto& settings_object, auto& text, auto& promise) {
-        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        auto& state = sheet->state();
-
-        // 1. Let rules be the result of running parse a stylesheet’s contents from text.
-        auto rules = CSS::Parser::Parser { state.make_parsing_params() }.parse_as_stylesheet_contents(text);
-        rules.remove_imports();
-        state.set_rules(move(rules));
-        StyleEngineFFI::rust_sheet_rules_replaced(state.native_sheet().handle());
-
-        // 4. Unset sheet’s disallow modification flag.
-        state.set_disallow_modification(false);
-        WebIDL::resolve_promise(*promise, sheet);
-    }));
-}
-
-// https://drafts.csswg.org/cssom/#synchronously-replace-the-rules-of-a-cssstylesheet
-void StyleSheetState::replace_rules(Utf16View text)
-{
-    // 2. Let rules be the result of running parse a stylesheet’s contents from text.
-    auto rules = CSS::Parser::Parser { make_parsing_params() }.parse_as_stylesheet_contents(text);
-
-    // 3. If rules contains one or more @import rules, remove those rules from rules.
-    rules.remove_imports();
-
-    // 4. Set sheet’s CSS rules to rules.
-    set_rules(move(rules));
-
-    StyleEngineFFI::rust_sheet_rules_replaced(m_native_sheet.handle());
+    return Parser::Parser { make_parsing_params() }.parse_as_stylesheet_contents(text);
 }
 
 void StyleSheetState::for_each_effective_rule_data(TraversalOrder order, Function<void(RustRuleView const&, Utf16View)> const& callback) const
@@ -339,25 +239,11 @@ void StyleSheetState::set_disabled(bool disabled)
     StyleEngineFFI::rust_sheet_set_disabled(m_native_sheet.handle(), disabled);
 }
 
-void StyleSheetState::synchronize_fonts_after_disabled_change(GC::Ptr<DOM::Document> document)
-{
-    if (!disabled()) {
-        if (document) {
-            if (has_document_owner())
-                document->font_computer().load_fonts_from_sheet(*this);
-        }
-    } else if (document && has_document_owner()) {
-        document->font_computer().unload_fonts_from_sheet(*this);
-        document->fonts()->synchronize_css_connected_font_order();
-    }
-    forget_font_feature_values();
-}
-
 void StyleSheetState::for_each_owning_style_scope(Function<void(StyleScope const&)> const& callback) const
 {
     for (auto& document_or_shadow_root : owning_documents_or_shadow_roots()) {
         auto style_scope = document_or_shadow_root->is_shadow_root()
-            ? as<DOM::ShadowRoot>(*document_or_shadow_root).style_scope()
+            ? StyleScope { *document_or_shadow_root }
             : document_or_shadow_root->document().style_scope();
 
         callback(style_scope);
@@ -367,40 +253,6 @@ void StyleSheetState::for_each_owning_style_scope(Function<void(StyleScope const
 void StyleSheetState::invalidate_owners()
 {
     StyleEngineFFI::rust_sheet_invalidate_owners(m_native_sheet.handle());
-}
-
-void StyleSheetState::reload_fonts_after_media_query_change()
-{
-    synchronize_fonts_after_rule_change();
-    // Media evaluation covers the native import graph, but CSS-connected FontFace objects
-    // still belong to each loaded sheet's document state.
-    for (auto const& import_rule : m_import_rules) {
-        if (auto* imported = import_rule->loaded_style_sheet())
-            imported->reload_fonts_after_media_query_change();
-    }
-}
-
-// https://drafts.csswg.org/css-font-loading/#document-font-face-set
-// As @font-face rules are added or removed from a stylesheet, or stylesheets containing @font-face rules are added or
-// removed, the corresponding CSS-connected FontFace objects must be added or removed from the document's font source,
-// and maintain this ordering.
-void StyleSheetState::synchronize_fonts_after_rule_change()
-{
-    forget_font_feature_values();
-    if (!has_document_owner())
-        return;
-
-    if (auto document = owning_document())
-        document->font_computer().load_fonts_from_sheet(*this);
-}
-
-bool StyleSheetState::has_document_owner() const
-{
-    for (auto& document_or_shadow_root : owning_documents_or_shadow_roots()) {
-        if (document_or_shadow_root->is_document())
-            return true;
-    }
-    return false;
 }
 
 bool StyleSheetState::has_counter_style_rules() const
@@ -449,50 +301,9 @@ bool StyleSheetState::evaluate_media_queries(DOM::Document const& document, Pars
     return result.any_changed;
 }
 
-Optional<Utf16FlyString> StyleSheetState::default_namespace() const
-{
-    return namespace_uri(u""sv);
-}
-
 RustNamespaceContext StyleSheetState::declared_namespaces() const
 {
     return RustNamespaceContext { Parser::ValueParserFFI::rust_rule_list_namespace_context(native_rules().handle()) };
-}
-
-Optional<Utf16FlyString> StyleSheetState::namespace_uri(Utf16View namespace_prefix) const
-{
-    Optional<Utf16FlyString> uri;
-    for_each_namespace([&](Utf16View prefix, Utf16View namespace_uri) {
-        if (prefix == namespace_prefix)
-            uri = Utf16FlyString::from_utf16(namespace_uri);
-    });
-    return uri;
-}
-
-void StyleSheetState::for_each_namespace(Function<void(Utf16View, Utf16View)> const& callback) const
-{
-    Parser::ValueParserFFI::rust_rule_list_visit_namespaces(native_rules().handle(), &callback, [](void const* context, auto prefix, auto uri) {
-        auto const& callback = *static_cast<Function<void(Utf16View, Utf16View)> const*>(context);
-        callback({ reinterpret_cast<char16_t const*>(prefix.utf16), prefix.length }, { reinterpret_cast<char16_t const*>(uri.utf16), uri.length });
-    });
-}
-
-RefPtr<FontFaceState> StyleSheetState::css_connected_font_face(u64 rule_identity) const
-{
-    if (auto font_face = m_css_connected_font_faces.find(rule_identity); font_face != m_css_connected_font_faces.end())
-        return font_face->value.strong_ref();
-    return nullptr;
-}
-
-void StyleSheetState::set_css_connected_font_face(u64 rule_identity, NonnullRefPtr<FontFaceState> font_face)
-{
-    VERIFY(!m_css_connected_font_faces.contains(rule_identity));
-    m_css_connected_font_faces.set(rule_identity, *font_face);
-}
-
-void StyleSheetState::remove_css_connected_font_face(u64 rule_identity)
-{
-    m_css_connected_font_faces.remove(rule_identity);
 }
 
 void StyleSheetState::recalculate_rule_caches()
@@ -516,8 +327,6 @@ void StyleSheetState::recalculate_rule_caches()
         import_identities.append(identity);
         if (auto previous = previous_imports.find(identity); previous != previous_imports.end())
             m_imports.set(identity, previous->value);
-        else if (auto* wrapper = m_rules ? m_rules->existing_wrapper(identity) : nullptr)
-            m_imports.set(identity, as<CSSImportRule>(*wrapper).import());
         else
             m_imports.set(identity, StyleSheetImport::create(rule, document));
         return true;
@@ -554,6 +363,8 @@ void StyleSheetState::recalculate_rule_caches()
             seen_namespace = true;
             break;
         }
+        case RustRule::Type::LayerStatement:
+            break;
         default:
             // Any other types mean that further @namespace rules are invalid, so we can stop here.
             return false;
@@ -610,8 +421,8 @@ void StyleSheetState::check_if_loading_completed()
         // We're finished loading, so propagate that to our owner.
         if (auto* owner = owner_node(); owner && (owner->is_html_style_element() || owner->is_svg_style_element())) {
             DOM::RustFFI::rust_html_style_element_finished_loading_critical_subresources(owner, state == LoadingState::Error);
-        } else if (auto* link_element = as_if<HTML::HTMLLinkElement>(owner_node())) {
-            link_element->finished_loading_critical_style_subresources(state == LoadingState::Error ? HTML::HTMLLinkElement::AnyFailed::Yes : HTML::HTMLLinkElement::AnyFailed::No);
+        } else if (owner && owner->is_html_link_element()) {
+            DOM::RustFFI::rust_html_link_element_finished_loading_critical_subresources(owner, state == LoadingState::Error);
         } else if (auto* import_rule = owner_import()) {
             import_rule->set_loading_state(state);
         }
@@ -628,22 +439,13 @@ Parser::ParsingParams StyleSheetState::make_parsing_params() const
     return parsing_params;
 }
 
-CSSStyleSheet& StyleSheetState::cssom_sheet() const
+Bindings::RustInterfaceCell& StyleSheetState::cssom_sheet() const
 {
-    if (!m_cssom_sheet)
-        m_cssom_sheet = CSSStyleSheet::create(const_cast<StyleSheetState&>(*this));
-    return *m_cssom_sheet;
-}
-
-GC::Ref<MediaList> StyleSheetState::media() const
-{
-    if (auto* import = owner_import())
-        return import->media();
-    if (!m_media) {
-        m_media = MediaList::create(native_media_list());
-        m_media->set_associated_style_sheet(const_cast<StyleSheetState&>(*this));
+    if (!m_cssom_sheet) {
+        m_cssom_sheet = static_cast<Bindings::RustInterfaceCell*>(web_css_style_sheet_create(m_native_sheet.handle()));
+        const_cast<StyleSheetState&>(*this).update_owner_chain();
     }
-    return *m_media;
+    return *m_cssom_sheet;
 }
 
 void StyleSheetState::set_media(Utf16View text)
@@ -670,11 +472,6 @@ ReadonlySpan<GC::Member<DOM::Node>> StyleSheetState::owning_documents_or_shadow_
 {
     auto const& owners = m_native_sheet.engine().owners;
     return { owners.items, owners.size };
-}
-
-GC::Ptr<DOM::Document const> StyleSheetState::constructor_document() const
-{
-    return static_cast<DOM::Document const*>(m_native_sheet.engine().constructor_document.ptr());
 }
 
 void StyleSheetState::set_constructor_document(GC::Ptr<DOM::Document const> document)
@@ -715,8 +512,7 @@ void StyleSheetState::set_title(Utf16String title)
 void StyleSheetState::set_parent_css_style_sheet(StyleSheetState* parent)
 {
     m_parent_style_sheet = parent;
-    if (m_cssom_sheet)
-        m_cssom_sheet->update_owner_chain();
+    update_owner_chain();
 }
 
 }
@@ -724,13 +520,6 @@ void StyleSheetState::set_parent_css_style_sheet(StyleSheetState* parent)
 namespace Web {
 
 // NB: What the style elements ask of C++, see Rust/src/html/style_element.rs.
-bool DOM::RustFFI::web_html_style_element_inline_behavior_is_blocked_by_csp(DOM::Node* element, size_t source_text)
-{
-    using ContentSecurityPolicy::Directives::Directive;
-    auto source = Utf16String::from_raw(source_text);
-    return ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(as<DOM::Element>(*element), Directive::InlineType::Style, source.utf16_view()) == Directive::Result::Blocked;
-}
-
 void* DOM::RustFFI::web_html_style_element_parse_a_style_sheet(DOM::Node* element, size_t text)
 {
     auto source = Utf16String::from_raw(text);
@@ -741,14 +530,6 @@ void* DOM::RustFFI::web_html_style_element_parse_a_style_sheet(DOM::Node* elemen
 u8 DOM::RustFFI::web_html_style_element_sheet_loading_state(void const* companion)
 {
     return to_underlying(static_cast<CSS::StyleSheetState const*>(companion)->loading_state());
-}
-
-void DOM::RustFFI::web_html_style_element_queue_critical_subresources_task(DOM::Node* node, bool success, u64 generation)
-{
-    auto& element = as<DOM::Element>(*node);
-    element.queue_an_element_task(HTML::Task::Source::Networking, GC::create_function<void()>(GC::Heap::the(), GC::captures(element, success, generation), [](DOM::Element& element, auto& success, auto& generation) {
-        DOM::RustFFI::rust_html_style_element_critical_subresources_task(&element, success, generation);
-    }));
 }
 
 }

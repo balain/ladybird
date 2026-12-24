@@ -22,7 +22,8 @@ pub enum OutputState {
 
 // Returns how many interleaved samples it wrote to the start of the buffer.
 // It runs on one thread at a time, which may be any thread.
-// It may still run while a request to the stream completes, and once more after the stream is suspended or dropped.
+// It is not running once a drain or discard has completed, and isn't called again until the stream is resumed.
+// It may still run once more after the stream is dropped.
 pub type AudioDataRequestCallback = Box<dyn FnMut(&mut [f32], MonotonicTime) -> usize + Send>;
 
 // Called once with whether the request succeeded. The stream calls it on any thread, which may be the thread that made
@@ -102,7 +103,7 @@ pub fn create(
     let shared_callback = Arc::new(Mutex::new(data_request_callback));
 
     // Only the AudioServer opens devices. A process with no server to reach plays into nothing.
-    if !ClientConnection::has_transport_factory() {
+    if !ClientConnection::has_server_connector() {
         let no_server = Error::from_string_literal("No AudioServer to reach");
         fall_back_to_null(
             no_server,
@@ -114,35 +115,33 @@ pub fn create(
         return;
     }
 
-    ClientConnection::acquire_asynchronously(Box::new(move |connection| {
-        let connection = match connection {
-            Ok(connection) => connection,
-            Err(error) => {
-                fall_back_to_null(
-                    error,
-                    initial_output_state,
-                    target_latency_ms,
-                    &shared_callback,
-                    completion,
-                );
-                return;
-            }
-        };
-        connection.create_stream(
-            initial_output_state,
-            target_latency_ms,
-            session,
-            make_data_request_callback(&shared_callback),
-            Box::new(move |stream| match stream {
-                Ok(stream) => completion(Ok(stream)),
-                Err(error) => fall_back_to_null(
-                    error,
-                    initial_output_state,
-                    target_latency_ms,
-                    &shared_callback,
-                    completion,
-                ),
-            }),
-        );
-    }));
+    let connection = match ClientConnection::acquire() {
+        Ok(connection) => connection,
+        Err(error) => {
+            fall_back_to_null(
+                error,
+                initial_output_state,
+                target_latency_ms,
+                &shared_callback,
+                completion,
+            );
+            return;
+        }
+    };
+    connection.create_stream(
+        initial_output_state,
+        target_latency_ms,
+        session,
+        make_data_request_callback(&shared_callback),
+        Box::new(move |stream| match stream {
+            Ok(stream) => completion(Ok(stream)),
+            Err(error) => fall_back_to_null(
+                error,
+                initial_output_state,
+                target_latency_ms,
+                &shared_callback,
+                completion,
+            ),
+        }),
+    );
 }

@@ -20,14 +20,13 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ScalingMode.h>
+#include <LibImageDecoderClient/Client.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/MessagePort.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
-#include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -55,26 +54,6 @@
 
 namespace Web::HTML {
 
-WindowOrWorkerGlobalScopeMixin::~WindowOrWorkerGlobalScopeMixin() = default;
-
-void WindowOrWorkerGlobalScopeMixin::register_permission_status(DOM::EventTarget& status)
-{
-    m_permission_statuses.append(status);
-}
-
-void WindowOrWorkerGlobalScopeMixin::visit_edges(GC::Cell::Visitor& visitor)
-{
-    visitor.visit(m_objects_with_pending_activity);
-
-    // A PermissionStatus with a change listener must stay alive while its global does, so the listener can hear of a
-    // change even when nothing else refers to the status.
-    m_permission_statuses.remove_all_matching([](auto const& status) { return !status; });
-    for (auto const& status : m_permission_statuses) {
-        if (status->has_event_listener(EventNames::change))
-            visitor.visit(*status);
-    }
-}
-
 extern "C" {
 // Defined in Bindings/Rust/src/html/exports.rs.
 void web_rust_event_source_forcibly_close_all(EnvironmentSettingsObject&);
@@ -88,10 +67,10 @@ void web_rust_performance_timeline_add_performance_entry(EnvironmentSettingsObje
 static Compositor::CompositorHost* compositor_host_for(EnvironmentSettingsObject& settings_object)
 {
     Page* page = nullptr;
-    auto& global_scope = global_window_or_worker_global_scope(settings_object);
-    if (auto* window = as_if<Window>(global_scope.this_impl()))
+    auto& global_object = settings_object.global_object_impl();
+    if (auto* window = as_if<Window>(global_object))
         page = &window->page();
-    else if (auto* worker = as_if<WorkerGlobalScope>(global_scope.this_impl()))
+    else if (auto* worker = as_if<WorkerGlobalScope>(global_object))
         page = worker->page();
     if (!page || !page->has_compositor_host())
         return nullptr;
@@ -163,9 +142,6 @@ void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cel
         steps(cell.ptr());
     };
     auto on_successful_decode = [token, cell = GC::Root(*cell), steps, slot](Web::Platform::DecodedImage& result) -> ErrorOr<void> {
-        // NB: Only the first frame is used, so an animation the decoder opened is stopped right away.
-        if (result.session_id != 0)
-            Web::Platform::ImageCodecPlugin::the().stop_animation_decode(result.session_id);
         if (Core::StatsLog::the())
             end_rendering_pending_operation(token);
         slot->decoded = true;
@@ -174,49 +150,58 @@ void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cel
         steps(cell.ptr());
         return {};
     };
-    (void)Web::Platform::ImageCodecPlugin::the().decode_image({ data, size }, {}, move(on_successful_decode), move(on_failed_decode));
+    (void)Web::Platform::ImageCodecPlugin::the().decode_image(ImageDecoderClient::share_encoded_data({ data, size }), {}, move(on_successful_decode), move(on_failed_decode));
 }
 
-void WindowOrWorkerGlobalScopeMixin::queue_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
+void queue_performance_entry(EnvironmentSettingsObject& global_settings_object, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
 {
-    web_rust_performance_timeline_queue_performance_entry(relevant_settings_object(*this), new_entry.ptr());
+    web_rust_performance_timeline_queue_performance_entry(global_settings_object, new_entry.ptr());
 }
 
-void WindowOrWorkerGlobalScopeMixin::add_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull check_if_performance_buffer_is_full)
+void add_performance_entry(EnvironmentSettingsObject& global_settings_object, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull check_if_performance_buffer_is_full)
 {
-    web_rust_performance_timeline_add_performance_entry(relevant_settings_object(*this), new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
+    web_rust_performance_timeline_add_performance_entry(global_settings_object, new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
 }
 
-void WindowOrWorkerGlobalScopeMixin::forcibly_close_all_event_sources()
+void forcibly_close_all_event_sources(EnvironmentSettingsObject& global_settings_object)
 {
-    web_rust_event_source_forcibly_close_all(relevant_settings_object(*this));
+    web_rust_event_source_forcibly_close_all(global_settings_object);
 }
 
-void WindowOrWorkerGlobalScopeMixin::close_all_idb_connections()
+void close_all_idb_connections(EnvironmentSettingsObject& global_settings_object)
 {
-    web_rust_indexed_db_close_all_connections(relevant_settings_object(*this));
+    web_rust_indexed_db_close_all_connections(global_settings_object);
 }
 
-void WindowOrWorkerGlobalScopeMixin::set_has_pending_activity(DOM::EventTarget& object, bool has_pending_activity)
-{
-    if (has_pending_activity)
-        m_objects_with_pending_activity.set(object);
-    else
-        m_objects_with_pending_activity.remove(object);
+extern "C" {
+// Defined in Bindings/Rust/src/html/window_or_worker_global_scope.rs.
+void web_html_set_has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget&, bool has_pending_activity);
+bool web_html_has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget const&);
+void web_html_clear_objects_with_pending_activity(EnvironmentSettingsObject&);
 }
 
-bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const& object) const
+void set_has_pending_activity(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget& event_target, bool has_pending_activity)
 {
-    return m_objects_with_pending_activity.contains(const_cast<DOM::EventTarget&>(object));
+    web_html_set_has_pending_activity(global_settings_object, event_target, has_pending_activity);
+}
+
+bool has_pending_activity(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget const& event_target)
+{
+    return web_html_has_pending_activity(global_settings_object, event_target);
+}
+
+void clear_objects_with_pending_activity(EnvironmentSettingsObject& global_settings_object)
+{
+    web_html_clear_objects_with_pending_activity(global_settings_object);
 }
 
 // Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
 extern "C" bool web_web_socket_make_disappear_all(EnvironmentSettingsObject&);
 
-WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
+AffectedAnyWebSockets make_disappear_all_web_sockets(EnvironmentSettingsObject& global_settings_object)
 {
     // NB: The WebSockets of the realm are in Rust, which makes them disappear.
-    if (web_web_socket_make_disappear_all(relevant_settings_object(*this)))
+    if (web_web_socket_make_disappear_all(global_settings_object))
         return AffectedAnyWebSockets::Yes;
     return AffectedAnyWebSockets::No;
 }
@@ -224,15 +209,15 @@ WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeM
 // Defined in Bindings/Rust/src/html/timers.rs.
 extern "C" void web_html_clear_map_of_active_timers(EnvironmentSettingsObject&);
 
-void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()
+void clear_map_of_active_timers(EnvironmentSettingsObject& global_settings_object)
 {
-    web_html_clear_map_of_active_timers(relevant_settings_object(*this));
+    web_html_clear_map_of_active_timers(global_settings_object);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope-mixin:extract-an-origin
-Optional<URL::Origin> WindowOrWorkerGlobalScopeMixin::window_or_worker_global_scope_extract_an_origin() const
+Optional<URL::Origin> window_or_worker_global_scope_extract_an_origin(EnvironmentSettingsObject const& relevant_settings_object)
 {
-    auto relevant_origin = relevant_settings_object(*this).origin();
+    auto relevant_origin = relevant_settings_object.origin();
 
     // 1. If this's relevant settings object's origin is not same origin-domain with the entry settings object's origin, then return null.
     if (!relevant_origin.is_same_origin_domain(entry_settings_object().origin()))
@@ -244,12 +229,12 @@ Optional<URL::Origin> WindowOrWorkerGlobalScopeMixin::window_or_worker_global_sc
 
 static bool s_experimental_interfaces_exposed = false;
 
-void WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(bool exposed)
+void set_experimental_interfaces_exposed(bool exposed)
 {
     s_experimental_interfaces_exposed = exposed;
 }
 
-bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interfaces()
+bool expose_experimental_interfaces()
 {
     return s_experimental_interfaces_exposed;
 }
@@ -257,7 +242,7 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interfaces()
 // A site-compatibility rule can expose a gated interface or member to the documents and workers it matches, without
 // exposing it to the web at large. The rule is keyed by the environment's top-level site and its own, so it holds for
 // the lifetime of that global, the same way the global switch does.
-bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSettingsObject const& settings, StringView name)
+bool expose_experimental_interface(EnvironmentSettingsObject const& settings, StringView name)
 {
     if (s_experimental_interfaces_exposed)
         return true;
@@ -316,14 +301,6 @@ u8 web_html_window_timer_document_state(Window& window, double* wake_up_grid_ori
         return relevant_settings_object(document).time_origin();
     }();
     return state;
-}
-
-extern "C" void web_html_window_or_worker_global_scope_register_permission_status(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget* status);
-
-void web_html_window_or_worker_global_scope_register_permission_status(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget* status)
-{
-    if (auto* global_scope = HTML::global_window_or_worker_global_scope_if_any(global_settings_object))
-        global_scope->register_permission_status(*status);
 }
 
 }

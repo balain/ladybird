@@ -15,37 +15,18 @@ MediaServerControllerClient::MediaServerControllerClient(NonnullOwnPtr<IPC::Tran
 
 MediaServerControllerClient::~MediaServerControllerClient() = default;
 
-void MediaServerControllerClient::request_audio_server_connection(u64 request_id)
+void MediaServerControllerClient::request_audio_server_connection(IPC::ChannelEnd<AudioServerEndpoint> client)
 {
-    if (!on_request_audio_server_connection) {
-        async_audio_server_connection_ready(request_id, OptionalNone {});
+    if (!on_request_audio_server_connection)
         return;
-    }
-    auto handle = on_request_audio_server_connection();
-    if (handle.is_error()) {
-        warnln("Unable to connect a MediaServer to the AudioServer: {}", handle.error());
-        async_audio_server_connection_ready(request_id, OptionalNone {});
-        return;
-    }
-    async_audio_server_connection_ready(request_id, handle.release_value());
+    if (auto result = on_request_audio_server_connection(move(client)); result.is_error())
+        warnln("Unable to connect a MediaServer to the AudioServer: {}", result.error());
 }
 
-void MediaServerControllerClient::request_video_decoder_server_connection(u64 request_id)
+void MediaServerControllerClient::request_video_decoder_server_connection(IPC::ChannelEnd<VideoDecoderServerEndpoint> client, IPC::Reply<> reply)
 {
-    if (!on_request_video_decoder_server_connection) {
-        async_video_decoder_server_connection_ready(request_id, OptionalNone {});
-        return;
-    }
-    on_request_video_decoder_server_connection([self = NonnullRefPtr(*this), request_id](ErrorOr<IPC::TransportHandle> handle) {
-        if (!self->is_open())
-            return;
-        if (handle.is_error()) {
-            warnln("Unable to connect a MediaServer to a VideoDecoderServer: {}", handle.error());
-            self->async_video_decoder_server_connection_ready(request_id, OptionalNone {});
-            return;
-        }
-        self->async_video_decoder_server_connection_ready(request_id, handle.release_value());
-    });
+    if (on_request_video_decoder_server_connection)
+        on_request_video_decoder_server_connection(move(client), move(reply));
 }
 
 void MediaServerControllerClient::video_decoder_server_unresponsive()

@@ -16,6 +16,7 @@ use super::layout_node_arena::{OwedImageResources, sync_enrolled_content_for_lay
 use super::node_data::{NodeFlag, NodeSlotId};
 use super::node_facts;
 use super::partial_relayout::FfiPartialRelayoutHostFacts;
+use super::row_reads::RowIdentities;
 use super::tree_builder::{TreeBuildAnswer, TreeBuildJob};
 use super::tree_mutation::{HostWorkDue, OwedHostWork};
 use super::tree_plan::GeneratedImage;
@@ -36,8 +37,6 @@ use crate::stage::MainThread;
 use std::ffi::c_void;
 
 mod main_thread_entries;
-
-pub(crate) use main_thread_entries::MainThreadFfiEntry;
 
 /// Runs `job`, a layout round of `host`'s document, on the document's render state, and answers what the round owes the
 /// host, in `read`.
@@ -164,19 +163,16 @@ fn committed_layout_answers_read(
     host: &DocumentHost,
     read: &BegunRead,
     inherited_from: &[u32],
-    holds: impl FnOnce(&LayoutNodeArena) -> bool,
+    holds: impl FnOnce(&mut LayoutNodeArena) -> bool,
 ) -> bool {
-    let any_marked_to_build_box_again = host.read_marks(|marks| {
-        inherited_from
-            .iter()
-            .any(|&raw| StyleNodeID::from_raw(raw).is_none_or(|node| marks.may_build_box_again(node)))
-    });
-    if any_marked_to_build_box_again {
+    let Some(checked_generation) =
+        host.read_marks(|marks| marks.chain_allows_box_reuse(inherited_from).then(|| marks.generation()))
+    else {
         return false;
-    }
+    };
     host.ask(read, |state| {
         let arena = state.arena_mut();
-        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from) && holds(arena)
+        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from, checked_generation) && holds(arena)
     })
 }
 
@@ -252,6 +248,14 @@ pub struct FfiLayoutUpdateDocumentFacts {
     /// The document holds list owners whose item counters went stale without changing what they
     /// render, which it reconciles with what a layout tree build rebuilt before the tree lays out.
     pub has_stale_list_item_counters: bool,
+}
+
+impl FfiLayoutUpdateDocumentFacts {
+    fn has_pending_layout_tree_changes(&self) -> bool {
+        // A top layer change can arrive while a partial layout is in flight. Its boxes only get
+        // marked for a tree build at the start of the next pass.
+        self.document_needs_layout_tree_build || self.top_layer_work_pending
+    }
 }
 
 /// What the document still has pending when a layout update runs out of its exact bound, as far as the host knows
@@ -449,7 +453,7 @@ impl FfiLayoutUpdateHostCallbacks {
             // A box that replaces its element's contents with a single image owns the provider that answers for it. The
             // image is named by the same style record the box was stamped from, and it loads before the resources the
             // rest of that style asks for.
-            if let Some(image) = owned_image(host, read, row, owed) {
+            if let Some(image) = owned_image(host, read, &identities, row, owed) {
                 (self.attach_generated_image)(self.context, row, core::ptr::from_ref(image).cast());
             }
             (self.attach_style_resources)(self.context, read, row, images);
@@ -458,16 +462,27 @@ impl FfiLayoutUpdateHostCallbacks {
 }
 
 /// The `<image>` of generated content that `row`, a box a tree build came to owe `owed`, shows and owns the provider of,
-/// if any: the single image its content is replaced with, the `<image>` at an index of the content of the pseudo-element
-/// whose style it takes, or the `list-style-image` of the marker whose style it takes.
+/// if any: the single image its content is replaced with, or for a generated image box, the `<image>` at an index of the
+/// content or the `list-style-image` of the pseudo-element's box or marker whose style it inherits. A generated image
+/// box's own style is that of an anonymous box, which names no image.
 fn owned_image<'a>(
     host: &'a DocumentHost,
     read: &BegunRead,
+    identities: &RowIdentities,
     row: NodeSlotId,
     owed: OwedImageResources,
 ) -> Option<&'a StyleValueData> {
-    // SAFETY: The row's style outlives the host's reads of the update.
-    let style = unsafe { host.row_styles_of(row, read).style(row)?.view() };
+    let (source, generated_image) = match owed {
+        OwedImageResources::StyleResources {
+            owns_content_replacement_image: true,
+        } => (row, None),
+        OwedImageResources::StyleResources { .. } => return None,
+        OwedImageResources::GeneratedImage { style_box, image, .. } => (style_box, Some(image)),
+    };
+    // A later build of the update, or a write of the host, may have freed the box.
+    identities.shell_facts(source)?;
+    // SAFETY: The box's style outlives the host's reads of the update.
+    let style = unsafe { host.row_styles_of(source, read).style(source)?.view() };
     let content_items = || match style.content_value()? {
         StyleValueData::Content(payload) => match payload.content.optional_data()? {
             StyleValueData::ValueList { values, .. } => Some(values.as_slice()),
@@ -475,19 +490,10 @@ fn owned_image<'a>(
         },
         _ => None,
     };
-    let image = match owed {
-        OwedImageResources::StyleResources {
-            owns_content_replacement_image: true,
-        } => content_items().filter(|items| items.len() == 1)?[0].optional_data()?,
-        OwedImageResources::StyleResources { .. } => return None,
-        OwedImageResources::GeneratedImage {
-            image: GeneratedImage::Content(index),
-            ..
-        } => content_items()?.get(index as usize)?.optional_data()?,
-        OwedImageResources::GeneratedImage {
-            image: GeneratedImage::ListStyleImage,
-            ..
-        } => handle_value(&style.inherited_list().list_style_image)?,
+    let image = match generated_image {
+        None => content_items().filter(|items| items.len() == 1)?[0].optional_data()?,
+        Some(GeneratedImage::Content(index)) => content_items()?.get(index as usize)?.optional_data()?,
+        Some(GeneratedImage::ListStyleImage) => handle_value(&style.inherited_list().list_style_image)?,
     };
     is_abstract_image(image).then_some(image)
 }
@@ -516,7 +522,7 @@ fn layout_is_up_to_date(arena: &LayoutNodeArena, facts: &FfiLayoutUpdateDocument
     if !facts.document_is_active {
         return true;
     }
-    arena.layout_is_up_to_date(facts.document_needs_layout_tree_build)
+    arena.layout_is_up_to_date(facts.has_pending_layout_tree_changes())
 }
 
 /// Whether the layout of `host`'s document is up to date, as [`layout_is_up_to_date`] answers.
@@ -525,7 +531,7 @@ fn host_layout_is_up_to_date(host: &DocumentHost, read: &BegunRead, facts: &FfiL
         return true;
     }
     if let Some(state) = host.known_arena_facts() {
-        return state.layout_is_up_to_date_unless_built && !facts.document_needs_layout_tree_build;
+        return state.layout_is_up_to_date_unless_built && !facts.has_pending_layout_tree_changes();
     }
     read_arena(host, read, *facts, |arena, facts| layout_is_up_to_date(arena, &facts))
 }
@@ -742,28 +748,26 @@ impl OwedImage {
         if owed.is_empty() {
             return Vec::new();
         }
-        let owed: Vec<_> = owed
-            .iter()
-            // A box a build visits again with the style record it was owed resources for holds them already.
-            .filter(|&(row, owed)| {
-                arena.slot_is_live(row)
-                    && (!matches!(
-                        owed,
-                        OwedImageResources::StyleResources {
-                            owns_content_replacement_image: false
-                        }
-                    ) || arena.owe_style_image_resources_once(row))
-            })
-            .collect();
-        arena.with_style_store(|engine| {
-            owed.into_iter()
-                .map(|(row, owed)| Self {
-                    row,
+        owed.iter()
+            .filter_map(|(row, owed)| {
+                if !arena.slot_is_live(row) {
+                    return None;
+                }
+                // A box a build visits again with the style record it was owed resources for holds them already.
+                if matches!(
                     owed,
-                    images: FfiStyleImageFacts::of(engine, arena.node_style_record(row)),
-                })
-                .collect()
-        })
+                    OwedImageResources::StyleResources {
+                        owns_content_replacement_image: false
+                    }
+                ) && !arena.owe_style_image_resources_once(row)
+                {
+                    return None;
+                }
+                let record = arena.node_style_record(row);
+                let images = arena.with_style_store(|engine| FfiStyleImageFacts::of(engine, record));
+                Some(Self { row, owed, images })
+            })
+            .collect()
     }
 
     /// Whether the box shows the image: one whose provider it owns, or one its style names that the host loads. A box
@@ -1544,6 +1548,10 @@ mod tests {
         let mut tree_build_pending = facts;
         tree_build_pending.document_needs_layout_tree_build = true;
         assert!(!layout_is_up_to_date(&arena, &tree_build_pending));
+
+        let mut top_layer_pending = facts;
+        top_layer_pending.top_layer_work_pending = true;
+        assert!(!layout_is_up_to_date(&arena, &top_layer_pending));
 
         arena.set_needs_full_layout_tree_update(true);
         assert!(!layout_is_up_to_date(&arena, &facts));

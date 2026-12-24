@@ -13,8 +13,11 @@
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/GainMap.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Forward.h>
 #include <LibWeb/Export.h>
+
+class ImageDecoderServerEndpoint;
 
 namespace Web::Platform {
 
@@ -26,11 +29,11 @@ struct Frame {
 struct DecodedImage {
     bool is_animated { false };
     u32 loop_count { 0 };
-    u32 frame_count { 0 };
+    // Only the first of an animated image. Empty for a still image that reached the limit from which its frame is left out.
     Vector<Frame> frames;
+    // The durations of all frames of an animated image.
     Vector<u32> all_durations;
     Gfx::ColorSpace color_space;
-    i64 session_id { 0 };
     Optional<Gfx::GainMap> gain_map {};
     // The size of the image, which its frames have unless it can be decoded at reduced sizes.
     Gfx::IntSize natural_size;
@@ -54,19 +57,17 @@ public:
     virtual ~ImageCodecPlugin();
 
     // An image that can be decoded at reduced sizes is decoded at the smallest one that still covers ideal_size, if
-    // there is one; see Gfx::ImageDecoderPlugin::frame().
-    virtual NonnullRefPtr<Core::Promise<DecodedImage>> decode_image(ReadonlyBytes, Optional<Gfx::IntSize> ideal_size, ESCAPING Function<ErrorOr<void>(DecodedImage&)> on_resolved, ESCAPING Function<void(Error&)> on_rejected) = 0;
+    // there is one; see Gfx::ImageDecoderPlugin::frame(). With a limit, a still image whose frame would take up that many
+    // bytes or more is answered from its header, without its frame.
+    virtual NonnullRefPtr<Core::Promise<DecodedImage>> decode_image(Core::AnonymousBuffer encoded_data, Optional<Gfx::IntSize> ideal_size, ESCAPING Function<ErrorOr<void>(DecodedImage&)> on_resolved, ESCAPING Function<void(Error&)> on_rejected, Optional<u64> still_frame_byte_limit = {}) = 0;
 
-    // Decodes the first frame of an image while the caller waits, for a caller that needs the pixels of an image it
-    // decoded before, either again after discarding them or at a larger size than it has.
-    virtual ErrorOr<DecodedFirstFrame> decode_first_frame_synchronously(ReadonlyBytes, Optional<Gfx::IntSize> ideal_size) = 0;
+    // Decodes the first frame of an image at its full size while the caller waits, for a caller that needs the pixels of an
+    // image it does not have, or not at that size.
+    virtual ErrorOr<DecodedFirstFrame> decode_first_frame_synchronously(Core::AnonymousBuffer encoded_data) = 0;
 
-    virtual void stop_animation_decode(i64 session_id) = 0;
-
-    // Has the decoder take the other end of the channel as a client that can ask for frames of this client's animation
-    // sessions.
-    virtual void connect_frame_client(IPC::TransportHandle) = 0;
-    // Changes when the decoder is replaced, which takes its sessions and frame clients with it.
+    // Has the decoder take the other end of the channel as a further client, which goes along with this one.
+    virtual void connect_frame_client(IPC::ChannelEnd<ImageDecoderServerEndpoint>) = 0;
+    // Changes when the decoder is replaced, which takes its frame clients with it.
     virtual u64 client_generation() const = 0;
 };
 

@@ -27,7 +27,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
@@ -35,8 +34,8 @@
 #include <LibWeb/MixedContent/SettingsObject.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
+#include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
-#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::HTML {
 
@@ -326,13 +325,14 @@ EnvironmentSettingsObject& relevant_settings_object(Window const& window)
 
 EnvironmentSettingsObject& relevant_settings_object(WorkerGlobalScope const& worker_global_scope)
 {
-    return relevant_settings_object(static_cast<WindowOrWorkerGlobalScopeMixin const&>(worker_global_scope));
+    return relevant_settings_object_of_global_scope(worker_global_scope);
 }
 
-EnvironmentSettingsObject& relevant_settings_object(WindowOrWorkerGlobalScopeMixin const& global_scope)
+EnvironmentSettingsObject& relevant_settings_object_of_global_scope(DOM::EventTarget const& global_scope)
 {
+    VERIFY(is<Window>(global_scope) || is<WorkerGlobalScope>(global_scope));
     // NB: The relevant realm of a global is the realm of its wrapper in the main world.
-    return *static_cast<EnvironmentSettingsObject*>(Bindings::web_bindings_main_world_wrapper_settings_object(&global_scope.this_impl()));
+    return *static_cast<EnvironmentSettingsObject*>(Bindings::web_bindings_main_world_wrapper_settings_object(&global_scope));
 }
 
 EnvironmentSettingsObject& relevant_settings_object(DOM::Node const& node)
@@ -347,43 +347,13 @@ Window& relevant_window(DOM::Node const& node)
     return as<Window>(*node.document().relevant_global_event_target());
 }
 
-WindowOrWorkerGlobalScopeMixin& global_window_or_worker_global_scope(EnvironmentSettingsObject& settings_object)
-{
-    auto* global_scope = global_window_or_worker_global_scope_if_any(settings_object);
-    VERIFY(global_scope);
-    return *global_scope;
-}
-
-WindowOrWorkerGlobalScopeMixin* global_window_or_worker_global_scope_if_any(EnvironmentSettingsObject& settings_object)
-{
-    auto& global = settings_object.global_object_impl();
-    if (auto* window = as_if<Window>(global))
-        return window;
-    return as_if<WorkerGlobalScope>(global);
-}
-
-WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Node const& node)
-{
-    return relevant_window_or_worker_global_scope(*node.document().relevant_global_event_target());
-}
-
-WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::EventTarget const& event_target)
-{
-    if (auto* window = as_if<Window>(const_cast<DOM::EventTarget*>(&event_target)))
-        return *window;
-
-    auto* worker_global_scope = as_if<WorkerGlobalScope>(const_cast<DOM::EventTarget*>(&event_target));
-    VERIFY(worker_global_scope);
-    return *worker_global_scope;
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#entry-settings-object
 EnvironmentSettingsObject& entry_settings_object()
 {
     return *static_cast<EnvironmentSettingsObject*>(web_html_entry_settings_object());
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#secure-context
+// https://whatpr.org/html/13110/webappapis.html#secure-context
 bool is_secure_context(Environment const& environment)
 {
     // 1. If environment is an environment settings object, then:
@@ -400,7 +370,7 @@ bool is_secure_context(Environment const& environment)
 
             // 1. If global's owner set[0]'s relevant settings object is a secure context, then return true.
             // NOTE: We only need to check the 0th item since they will necessarily all be consistent.
-            if (worker->owner_set().at(0).visit([](auto const& owner) { return owner.relevant_settings_object_is_secure_context; }))
+            if (worker->owner_is_secure_context(0))
                 return true;
 
             // 2. Return false.
@@ -413,16 +383,8 @@ bool is_secure_context(Environment const& environment)
             return true;
     }
 
-    // 2. If environment's top-level creation URL's scheme is "data", then return false.
-    if (environment.top_level_creation_url.value().scheme() == "data"sv)
-        return false;
-
-    // 3. If the result of Is url potentially trustworthy? given environment's top-level creation URL is "Potentially Trustworthy", then return true.
-    if (SecureContexts::is_url_potentially_trustworthy(environment.top_level_creation_url.value()) == SecureContexts::Trustworthiness::PotentiallyTrustworthy)
-        return true;
-
-    // 4. Return false.
-    return false;
+    // NB: LibWebCommon runs the remaining steps, which the UI process also needs.
+    return is_secure_context(environment.top_level_creation_url.value(), environment.top_level_origin);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#non-secure-context
@@ -452,6 +414,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
             return SerializedWindow {
                 .associated_document {
                     .url = window->associated_document().url(),
+                    .fallback_base_url = window->associated_document().fallback_base_url(),
                     .site_for_cookies = window->associated_document().site_for_cookies(),
                     .relevant_settings_object_is_secure_context = relevant_settings_object_is_secure_context,
                     .relevant_settings_object_policy_container = move(relevant_settings_object_policy_container),
@@ -485,6 +448,29 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
         .agent_cluster_cross_origin_isolation_mode = agent_cluster_cross_origin_isolation_mode(),
         .time_origin = this->time_origin(),
         .global = move(serialized_global),
+    };
+}
+
+HostedEnvironmentSettings EnvironmentSettingsObject::settings_for_the_hub()
+{
+    auto global = [this]() -> Variant<HostedEnvironmentSettings::Window, HostedEnvironmentSettings::Worker> {
+        if (auto const* window = as_if<Window>(global_object_impl()))
+            return HostedEnvironmentSettings::Window { .document_url = window->associated_document().url() };
+        auto const* dedicated_worker_global_scope = as_if<DedicatedWorkerGlobalScope>(global_object_impl());
+        return HostedEnvironmentSettings::Worker {
+            .agent_cluster_cross_origin_isolation_mode = agent_cluster_cross_origin_isolation_mode(),
+            .is_supported_animation_frame_provider = dedicated_worker_global_scope && dedicated_worker_global_scope->is_supported(),
+        };
+    }();
+
+    return HostedEnvironmentSettings {
+        .id = this->id,
+        .api_base_url = api_base_url(),
+        .policy_container = policy_container()->serialize(),
+        .cross_origin_isolated_capability = cross_origin_isolated_capability(),
+        .agent_cluster_id = agent_cluster_id(),
+        .time_origin = this->time_origin(),
+        .global = move(global),
     };
 }
 

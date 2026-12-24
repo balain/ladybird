@@ -129,6 +129,9 @@ template<>
 ErrorOr<void> encode(Encoder&, URL::Origin const&);
 
 template<>
+ErrorOr<void> encode(Encoder&, URL::Origin::Tuple const&);
+
+template<>
 ErrorOr<void> encode(Encoder&, URL::Host const&);
 
 template<>
@@ -207,6 +210,12 @@ ErrorOr<void> encode(Encoder& encoder, T const& optional)
         TRY(encoder.encode(optional.value()));
 
     return {};
+}
+
+template<Concepts::ChannelEnd T>
+ErrorOr<void> encode(Encoder& encoder, T const& end)
+{
+    return encoder.encode(end.handle());
 }
 
 template<Concepts::Variant T>

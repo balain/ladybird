@@ -10,12 +10,12 @@
 use crate::css::css_pixels::CssPixels;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
-use crate::css::style::scope_sheets::with_document_length_resolution_context;
-use crate::css::style_compute::{FfiLengthResolutionContext, absolutize_length};
+use crate::css::style_compute::absolutize_length;
 use crate::css::style_value::StyleValueData;
 use crate::dom::bindings::main_thread_and_node as bindings_main_thread_and_node;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_steps::ChildrenChangeKind;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -24,7 +24,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::microsyntaxes::code_units;
-use crate::html::presentational_hints::{attribute, equals_ignoring_case, in_quirks_mode};
+use crate::html::presentational_hints::{attribute, in_quirks_mode};
 use crate::html::speculative_html_parser::document_url;
 use crate::layout::svg_formatting_context::{
     FfiSvgLengthValue, FfiSvgViewBox, SVG_LENGTH_KIND_LENGTH, SvgAttributeFacts,
@@ -37,10 +37,8 @@ use crate::svg::view_box::view_box_attribute;
 use ak::Utf16StringUnits;
 use core::cell::Cell;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The active SVG view of an svg element, its fallback view box for when it is used as an image, and its current
-/// translate, which the rarer extras of the element hold once it has had any of them.
+/// translate, which the SVG extras of the element hold once it has had any of them.
 pub(crate) struct ActiveSvgView {
     /// The view element of the active SVG view, if a view element gives it.
     pub(crate) view_element: NodeMember,
@@ -88,29 +86,13 @@ fn active_view_box_of_svg_view(main_thread: &MainThread<'_>, svg: NodeRef) -> Op
 }
 
 /// The length that `length` resolves to in pixels where nothing but the document gives it a context.
-fn document_length_to_px(document: NodeRef, (value, unit): (f64, u8)) -> Option<f64> {
-    let mut px = None;
-    with_document_length_resolution_context(document, &mut |context| {
-        px = context
-            .map(|context| {
-                // https://drafts.csswg.org/css-conditional-5/#container-lengths
-                // If no eligible query container is available, then use the small viewport size for that axis.
-                // NB: Nothing in the document is a query container for the svg element, whose parent is the document.
-                let context = FfiLengthResolutionContext {
-                    has_container_width_basis: true,
-                    container_width_basis: context.viewport_width,
-                    container_width_basis_depends_on_viewport_metrics: true,
-                    has_container_height_basis: true,
-                    container_height_basis: context.viewport_height,
-                    container_height_basis_depends_on_viewport_metrics: true,
-                    ..*context
-                };
-                absolutize_length(value, usize::from(unit), &context)
-            })
-            .filter(|length| length.handled)
-            .map(|length| CssPixels::nearest_value_for(length.px).to_double());
-    });
-    px
+fn document_length_to_px(main_thread: &mut MainThread<'_>, document: NodeRef, (value, unit): (f64, u8)) -> Option<f64> {
+    // NB: Nothing in the document is a query container for the svg element, whose parent is the document.
+    let context = crate::css::style_compute::length_context_of_document(main_thread, document);
+    let length = absolutize_length(value, usize::from(unit), &context);
+    length
+        .handled
+        .then(|| CssPixels::nearest_value_for(length.px).to_double())
 }
 
 // AD-HOC: This creates a fallback viewBox for SVGs used as images.
@@ -135,17 +117,17 @@ pub(crate) fn attribute_change_steps(
 ) {
     // NB: The fallback view box is resolved in the length context the document has as the width or height changes.
     let local_name = name.local_name().units();
-    if equals_ignoring_case(local_name, "width") || equals_ignoring_case(local_name, "height") {
+    if local_name.eq_ignore_ascii_case("width") || local_name.eq_ignore_ascii_case("height") {
         update_fallback_view_box_for_svg_as_image(main_thread, svg);
     }
 }
 
-fn fallback_view_box_for_svg_as_image(main_thread: &MainThread<'_>, svg: NodeRef) -> Option<FfiSvgViewBox> {
+fn fallback_view_box_for_svg_as_image(main_thread: &mut MainThread<'_>, svg: NodeRef) -> Option<FfiSvgViewBox> {
     let element = as_element(main_thread, svg);
-    let width = length_attribute(element, ak::fly_string_raw!("width"), property_id::WIDTH)
-        .and_then(|length| document_length_to_px(svg.document(), length))?;
-    let height = length_attribute(element, ak::fly_string_raw!("height"), property_id::HEIGHT)
-        .and_then(|length| document_length_to_px(svg.document(), length))?;
+    let width = length_attribute(element, ak::fly_string_raw!("width"), property_id::WIDTH);
+    let height = length_attribute(element, ak::fly_string_raw!("height"), property_id::HEIGHT);
+    let width = document_length_to_px(main_thread, svg.document(), width?)?;
+    let height = document_length_to_px(main_thread, svg.document(), height?)?;
     (width > 0.0 && height > 0.0).then_some(FfiSvgViewBox {
         min_x: 0.0,
         min_y: 0.0,
@@ -220,22 +202,26 @@ pub(crate) fn write_viewport_facts(main_thread: &MainThread<'_>, element: NodeRe
         })
     };
     let svg = as_element(main_thread, element);
-    facts.natural_width = to_ffi_length(length_attribute(svg, ak::fly_string_raw!("width"), property_id::WIDTH));
-    facts.natural_height = to_ffi_length(length_attribute(
+    facts.rarer_mut().natural_width =
+        to_ffi_length(length_attribute(svg, ak::fly_string_raw!("width"), property_id::WIDTH));
+    facts.rarer_mut().natural_height = to_ffi_length(length_attribute(
         svg,
         ak::fly_string_raw!("height"),
         property_id::HEIGHT,
     ));
     if let Some((numerator, denominator)) = view_box_natural_aspect_ratio(main_thread, element) {
-        facts.has_view_box_aspect_ratio = true;
-        facts.view_box_aspect_ratio_numerator = numerator;
-        facts.view_box_aspect_ratio_denominator = denominator;
+        facts.rarer_mut().has_view_box_aspect_ratio = true;
+        facts.rarer_mut().view_box_aspect_ratio_numerator = numerator;
+        facts.rarer_mut().view_box_aspect_ratio_denominator = denominator;
     }
     if let Some(active_view_box) = active_view_box(main_thread, element) {
-        facts.has_active_view_box = true;
-        facts.active_view_box = active_view_box;
+        facts.rarer_mut().has_active_view_box = true;
+        facts.rarer_mut().active_view_box = active_view_box;
     }
-    if let Some(view) = svg_svg_state(element) {
+    if let Some(view) = svg_svg_state(element)
+        && view.current_translate.get() != (0.0, 0.0)
+    {
+        let facts = facts.rarer_mut();
         (facts.current_translate_x, facts.current_translate_y) = view.current_translate.get();
     }
 }
@@ -305,6 +291,7 @@ pub(crate) fn children_changed_steps(
     svg: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     // FIXME: Add support for the other types of SVG fragment identifier, and for the preserveAspectRatio, transform
     //        and zoomAndPan of a view specification.
@@ -334,14 +321,9 @@ pub(crate) fn children_changed_steps(
 
 /// Writes the view box of the svg element `svg` that its active SVG view, or else its ‘viewBox’, gives into
 /// `view_box`, and answers whether it has one.
-///
-/// # Safety
-///
-/// The element must be a live svg element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_active_view_box(svg: &NodeCell, view_box: &mut FfiSvgViewBox) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, svg) = unsafe { main_thread_and_node(svg) };
+pub extern "C" fn rust_svg_active_view_box(svg: EntryNode<'_>, view_box: &mut FfiSvgViewBox) -> bool {
+    let (main_thread, svg) = svg.enter();
     let Some(active_view_box) = active_view_box(&main_thread, svg) else {
         return false;
     };

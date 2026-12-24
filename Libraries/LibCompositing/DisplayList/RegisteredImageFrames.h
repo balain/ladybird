@@ -32,20 +32,29 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     explicit RegisteredImageFrame(Gfx::DecodedImageFrame);
+    explicit RegisteredImageFrame(EncodedImageResource);
 
-    Gfx::DecodedImageFrame const& frame() const { return m_frame; }
+    // None for a still image that has no pixels at the time.
+    Optional<Gfx::DecodedImageFrame> const& frame() const { return m_frame; }
+    // The size of the image in its own pixels, which display lists name parts of it in. The frame may hold a reduction.
+    Gfx::IntSize natural_size() const { return m_natural_size; }
+    // The bytes of the file of an encoded image.
+    Core::AnonymousBuffer const& encoded_data() const { return m_encoded_data; }
     // Whether force-dark should invert this image, drawn as an image or as a background fill.
     bool should_force_dark(bool as_fill = false) const;
 
-    // Shows other pixels under the id the display lists keep drawing, as an animated image moves to its next frame.
-    void replace_pixels(Gfx::DecodedImageFrame);
+    // Shows other pixels, or none, under the id the display lists keep drawing, as an animated image moves to its next
+    // frame, or a still image is decoded.
+    void replace_pixels(Optional<Gfx::DecodedImageFrame>);
     // A stamp for the pixels that replaced the ones the frame had before, or none for a frame that still has the
     // pixels it was registered with. No two replacements share a stamp, so an equal stamp always means the same
     // pixels.
     Optional<u64> generation_of_replaced_pixels() const { return m_generation_of_replaced_pixels; }
 
 private:
-    Gfx::DecodedImageFrame m_frame;
+    Optional<Gfx::DecodedImageFrame> m_frame;
+    Gfx::IntSize m_natural_size;
+    Core::AnonymousBuffer m_encoded_data;
     mutable Optional<ImageForceDarkVerdict> m_force_dark_verdict;
     Optional<u64> m_generation_of_replaced_pixels;
 };
@@ -53,6 +62,7 @@ private:
 class COMPOSITING_API RegisteredImageFrames {
 public:
     void register_image_frame(DisplayListImageFrameResource);
+    void register_encoded_image(EncodedImageResource);
     void unregister_image_frame(ImageFrameResourceId);
 
     RefPtr<RegisteredImageFrame> image_frame(ImageFrameResourceId) const;

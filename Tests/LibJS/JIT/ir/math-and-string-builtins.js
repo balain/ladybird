@@ -89,7 +89,7 @@ console.log(floorPlusAbs(-2.5), floorOf(-2.5), characters("abc", 1), characters(
 
 function absAndSqrt(n) {
     const i = n | 0;
-    return Math.abs(i) + Math.sqrt(i) + Math.ceil(i * 0.5) + Math.round(i * 0.25);
+    return Math.abs(i) + Math.sqrt(i) + Math.ceil(i * 0.5) + Math.round(i * 0.25) + Math.trunc(i * 0.75);
 }
 jit.prepare(absAndSqrt);
 for (let i = 0; i < 10; ++i) absAndSqrt(i - 5);
@@ -103,8 +103,82 @@ jit.compile(absAndSqrt);
 // CHECK-NEXT: Float64Sqrt ([[DOUBLE]])
 // CHECK: Float64Ceil
 // CHECK: Float64Round
+// CHECK: Float64Trunc
 
 console.log(absAndSqrt(-9), absAndSqrt(16));
+
+// The sign of an int32 is the int32 clamped to -1 and 1.
+
+function signs(n, x) {
+    return Math.sign(n | 0) + Math.sign(x * 0.5);
+}
+jit.prepare(signs);
+for (let i = 0; i < 10; ++i) signs(i - 5, i - 4.5);
+jit.compile(signs);
+
+// CHECK-FUNCTION: signs
+// CHECK-PASS: graph building
+// CHECK: [[AT_MOST_ONE:v[0-9]+]]:int32 = Int32Min ({{v[0-9]+}}, #i32:1)
+// CHECK-NEXT: Int32Max ([[AT_MOST_ONE]], #i32:-1)
+// CHECK: Float64Sign
+
+console.log(signs(-7, 0.5), signs(0, -0), signs(3, NaN));
+
+// Math.clz32 counts the leading zero bits of ToInt32 of the number, whose bits
+// are those of its ToUint32.
+
+function leadingZeros(n, x) {
+    return Math.clz32(n | 0) + Math.clz32(x * 0.5);
+}
+jit.prepare(leadingZeros);
+for (let i = 0; i < 10; ++i) leadingZeros(i - 5, i + 0.5);
+jit.compile(leadingZeros);
+
+// CHECK-FUNCTION: leadingZeros
+// CHECK-PASS: dead code elimination
+// CHECK: [[N:v[0-9]+]]:int32 = CheckInt32
+// CHECK: Int32CountLeadingZeros ([[N]])
+// CHECK: [[PRODUCT:v[0-9]+]]:float64 = Float64Mul
+// CHECK-NEXT: [[X:v[0-9]+]]:int32 = Float64ToInt32 ([[PRODUCT]])
+// CHECK-NEXT: Int32CountLeadingZeros ([[X]])
+
+console.log(leadingZeros(-1, 3e9), leadingZeros(0, -0.5));
+
+// Math.fround rounds a double to a float and back, and an int32 as its double.
+
+function floats(n, x) {
+    return Math.fround(n | 0) + Math.fround(x * 0.1);
+}
+jit.prepare(floats);
+for (let i = 0; i < 10; ++i) floats(i - 5, i + 0.5);
+jit.compile(floats);
+
+// CHECK-FUNCTION: floats
+// CHECK-PASS: dead code elimination
+// CHECK: [[N:v[0-9]+]]:float64 = Int32ToFloat64
+// CHECK-NEXT: Float64Fround ([[N]])
+// CHECK: [[PRODUCT:v[0-9]+]]:float64 = Float64Mul
+// CHECK-NEXT: Float64Fround ([[PRODUCT]])
+
+console.log(floats(16777217, 0.1), floats(-1, 1e300));
+
+// Math.f16round rounds a double to a half and back, and an int32 as its double.
+
+function halves(n, x) {
+    return Math.f16round(n | 0) + Math.f16round(x * 0.1);
+}
+jit.prepare(halves);
+for (let i = 0; i < 10; ++i) halves(i - 5, i + 0.5);
+jit.compile(halves);
+
+// CHECK-FUNCTION: halves
+// CHECK-PASS: dead code elimination
+// CHECK: [[N:v[0-9]+]]:float64 = Int32ToFloat64
+// CHECK-NEXT: Float64F16round ([[N]])
+// CHECK: [[PRODUCT:v[0-9]+]]:float64 = Float64Mul
+// CHECK-NEXT: Float64F16round ([[PRODUCT]])
+
+console.log(halves(2049, 0.1), halves(-1, 1e300));
 
 // Math.exp, log, sin, cos, tan and pow of numbers call the runtime's functions
 // of doubles, which only compute: the code after them keeps what it knew, and
@@ -146,6 +220,74 @@ jit.compile(trigonometry);
 // CHECK-NOT: CallSlowPath
 
 console.log(bias(0.25, [0.5, 0.75]), trigonometry(0.5), trigonometry(2));
+
+// So do the other functions of Math that compute with numbers.
+
+function others(x, y) {
+    return (
+        Math.acos(x) +
+        Math.asin(x) +
+        Math.atan(x) +
+        Math.acosh(x) +
+        Math.asinh(x) +
+        Math.atanh(x) +
+        Math.cosh(x) +
+        Math.sinh(x) +
+        Math.tanh(x) +
+        Math.cbrt(x) +
+        Math.expm1(x) +
+        Math.log1p(x) +
+        Math.log10(x) +
+        Math.log2(x) +
+        Math.atan2(x, y)
+    );
+}
+jit.prepare(others);
+for (let i = 0; i < 10; ++i) others(i * 0.05, i + 1.5);
+jit.compile(others);
+
+// CHECK-FUNCTION: others
+// CHECK-PASS: dead code elimination
+// CHECK: CallFloat64Acos
+// CHECK: CallFloat64Asin
+// CHECK: CallFloat64Atan
+// CHECK: CallFloat64Acosh
+// CHECK: CallFloat64Asinh
+// CHECK: CallFloat64Atanh
+// CHECK: CallFloat64Cosh
+// CHECK: CallFloat64Sinh
+// CHECK: CallFloat64Tanh
+// CHECK: CallFloat64Cbrt
+// CHECK: CallFloat64Expm1
+// CHECK: CallFloat64Log1p
+// CHECK: CallFloat64Log10
+// CHECK: CallFloat64Log2
+// CHECK: CallFloat64Atan2
+// CHECK-NOT: CallSlowPath
+
+console.log(others(0.5, 2));
+
+// Math.hypot of two, three and four numbers calls the runtime's function of
+// that many doubles; a call of loop invariant numbers moves out of the loop.
+
+function lengths(x, y, n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) sum += Math.hypot(x, y) + Math.hypot(x, y, i) + Math.hypot(x, y, x, i);
+    return sum;
+}
+jit.prepare(lengths);
+for (let i = 0; i < 10; ++i) lengths(i * 0.5, 3, 2);
+jit.compile(lengths);
+
+// CHECK-FUNCTION: lengths
+// CHECK-PASS: loop invariant code motion
+// CHECK: CallFloat64Hypot2
+// CHECK: Jump
+// CHECK: CallFloat64Hypot3
+// CHECK: CallFloat64Hypot4
+// CHECK-NOT: CallSlowPath
+
+console.log(lengths(3, 4, 3));
 
 // Calls that name the builtins otherwise are built from the callee that their
 // feedback saw.

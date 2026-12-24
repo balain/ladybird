@@ -6,6 +6,8 @@
 
 use libgc_api::Trace;
 
+use core::ops::ControlFlow;
+
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -19,6 +21,7 @@ use crate::runtime::abstract_operations::{
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
+use crate::runtime::descriptor_array::PropertyMetadata;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
@@ -28,6 +31,7 @@ use crate::runtime::native_function::{NativeFunction, define_native_function_cla
 use crate::runtime::object::{
     CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions,
 };
+use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::{from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::PropertyKey;
@@ -50,6 +54,23 @@ define_native_function_class!(
 
 pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
 pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::keys);
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::values);
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::entries);
+pub(crate) static HAS_OWN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::has_own);
+pub(crate) static GET_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_prototype_of);
+pub(crate) static CREATE_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::object_create);
+pub(crate) static IS_EXTENSIBLE_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is_extensible);
+pub(crate) static IS_FROZEN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is_frozen);
+pub(crate) static IS_SEALED_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is_sealed);
+pub(crate) static ASSIGN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::assign);
+pub(crate) static DEFINE_PROPERTY_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::define_property);
+pub(crate) static GET_OWN_PROPERTY_NAMES_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_own_property_names);
+pub(crate) static GET_OWN_PROPERTY_SYMBOLS_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_own_property_symbols);
+pub(crate) static GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_own_property_descriptor);
 
 impl ObjectConstructor {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ObjectConstructor> {
@@ -79,51 +100,31 @@ impl ObjectConstructor {
         let define_native_function = |property_key: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, property_key, function, length, attr, None);
         };
-        define_native_function(
-            &names.defineProperty,
-            raw_native!(ObjectConstructor::define_property),
-            3,
-        );
+        define_native_function(&names.defineProperty, DEFINE_PROPERTY_FUNCTION, 3);
         define_native_function(
             &names.defineProperties,
             raw_native!(ObjectConstructor::define_properties),
             2,
         );
         define_native_function(&names.is, IS_FUNCTION, 2);
-        define_native_function(
-            &names.getOwnPropertyDescriptor,
-            raw_native!(ObjectConstructor::get_own_property_descriptor),
-            2,
-        );
+        define_native_function(&names.getOwnPropertyDescriptor, GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION, 2);
         define_native_function(
             &names.getOwnPropertyDescriptors,
             raw_native!(ObjectConstructor::get_own_property_descriptors),
             1,
         );
-        define_native_function(
-            &names.getOwnPropertyNames,
-            raw_native!(ObjectConstructor::get_own_property_names),
-            1,
-        );
-        define_native_function(
-            &names.getOwnPropertySymbols,
-            raw_native!(ObjectConstructor::get_own_property_symbols),
-            1,
-        );
-        define_native_function(
-            &names.getPrototypeOf,
-            raw_native!(ObjectConstructor::get_prototype_of),
-            1,
-        );
+        define_native_function(&names.getOwnPropertyNames, GET_OWN_PROPERTY_NAMES_FUNCTION, 1);
+        define_native_function(&names.getOwnPropertySymbols, GET_OWN_PROPERTY_SYMBOLS_FUNCTION, 1);
+        define_native_function(&names.getPrototypeOf, GET_PROTOTYPE_OF_FUNCTION, 1);
         define_native_function(&names.groupBy, raw_native!(ObjectConstructor::group_by), 2);
         define_native_function(
             &names.setPrototypeOf,
             raw_native!(ObjectConstructor::set_prototype_of),
             2,
         );
-        define_native_function(&names.isExtensible, raw_native!(ObjectConstructor::is_extensible), 1);
-        define_native_function(&names.isFrozen, raw_native!(ObjectConstructor::is_frozen), 1);
-        define_native_function(&names.isSealed, raw_native!(ObjectConstructor::is_sealed), 1);
+        define_native_function(&names.isExtensible, IS_EXTENSIBLE_FUNCTION, 1);
+        define_native_function(&names.isFrozen, IS_FROZEN_FUNCTION, 1);
+        define_native_function(&names.isSealed, IS_SEALED_FUNCTION, 1);
         define_native_function(
             &names.preventExtensions,
             raw_native!(ObjectConstructor::prevent_extensions),
@@ -133,11 +134,11 @@ impl ObjectConstructor {
         define_native_function(&names.fromEntries, raw_native!(ObjectConstructor::from_entries), 1);
         define_native_function(&names.seal, raw_native!(ObjectConstructor::seal), 1);
         define_native_function(&names.keys, KEYS_FUNCTION, 1);
-        define_native_function(&names.values, raw_native!(ObjectConstructor::values), 1);
-        define_native_function(&names.entries, raw_native!(ObjectConstructor::entries), 1);
-        define_native_function(&names.create, raw_native!(ObjectConstructor::object_create), 2);
-        define_native_function(&names.hasOwn, raw_native!(ObjectConstructor::has_own), 2);
-        define_native_function(&names.assign, raw_native!(ObjectConstructor::assign), 2);
+        define_native_function(&names.values, VALUES_FUNCTION, 1);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 1);
+        define_native_function(&names.create, CREATE_FUNCTION, 2);
+        define_native_function(&names.hasOwn, HAS_OWN_FUNCTION, 2);
+        define_native_function(&names.assign, ASSIGN_FUNCTION, 2);
 
         object.define_direct_property(
             vm,
@@ -198,8 +199,8 @@ impl ObjectConstructor {
             // i. Let from be ! ToObject(nextSource).
             let from = next_source.to_object(vm).must();
 
-            // OPTIMIZATION: A new ordinary object takes a copy of the properties of an ordinary source directly.
-            if to != from && to.copy_properties_to_new_object(vm, &from, CopyPropertiesWith::Set) {
+            // OPTIMIZATION: An ordinary object takes a copy of the properties of an ordinary source in one go.
+            if to.copy_properties_in_one_go(vm, &from, CopyPropertiesWith::Set) {
                 continue;
             }
 
@@ -313,6 +314,9 @@ impl ObjectConstructor {
         let object = vm.argument(0).to_object(vm)?;
 
         // 2. Let entryList be ? EnumerableOwnProperties(obj, key+value).
+        if let Some(entries) = try_values_from_shape(vm, object, PropertyKind::KeyAndValue) {
+            return Ok(entries);
+        }
         let name_list = object.enumerable_own_property_names(vm, PropertyKind::KeyAndValue)?;
 
         // 3. Return CreateArrayFromList(entryList).
@@ -440,15 +444,15 @@ impl ObjectConstructor {
         let realm = vm.current_realm().expect("a native function runs in a realm");
 
         // 1. Return CreateArrayFromList(? GetOwnPropertyKeys(O, string)).
-        // OPTIMIZATION: The string keys of an object whose own keys are those of its shape are the string keys of the
-        //               shape, which the shape keeps as strings.
-        if vm.argument(0).is_object() && vm.argument(0).as_object().own_property_keys_are_those_of_its_shape() {
-            let object = vm.argument(0).as_object();
-            let array = Array::create(vm, realm, 0, None).must();
-            object
-                .shape()
-                .with_own_string_keys(vm, |keys, _| array.set_packed_indexed_property_elements(keys));
-            return Ok(Value::from_object(array));
+        if vm.argument(0).is_object()
+            && let Some(names) = try_own_property_keys_without_running_code(
+                vm,
+                realm,
+                vm.argument(0).as_object(),
+                OwnPropertyKeyTypes::String,
+            )
+        {
+            return Ok(names);
         }
         let keys = get_own_property_keys(vm, vm.argument(0), GetOwnPropertyKeysType::String)?;
         Ok(Value::from_object(Array::create_from_list(vm, realm, &keys)))
@@ -459,6 +463,16 @@ impl ObjectConstructor {
         let realm = vm.current_realm().expect("a native function runs in a realm");
 
         // 1. Return CreateArrayFromList(? GetOwnPropertyKeys(O, symbol)).
+        if vm.argument(0).is_object()
+            && let Some(symbols) = try_own_property_keys_without_running_code(
+                vm,
+                realm,
+                vm.argument(0).as_object(),
+                OwnPropertyKeyTypes::Symbol,
+            )
+        {
+            return Ok(symbols);
+        }
         let keys = get_own_property_keys(vm, vm.argument(0), GetOwnPropertyKeysType::Symbol)?;
         Ok(Value::from_object(Array::create_from_list(vm, realm, &keys)))
     }
@@ -668,6 +682,9 @@ impl ObjectConstructor {
         let object = vm.argument(0).to_object(vm)?;
 
         // 2. Let valueList be ? EnumerableOwnProperties(obj, value).
+        if let Some(values) = try_values_from_shape(vm, object, PropertyKind::Value) {
+            return Ok(values);
+        }
         let name_list = object.enumerable_own_property_names(vm, PropertyKind::Value)?;
 
         // 3. Return CreateArrayFromList(valueList).
@@ -713,6 +730,172 @@ fn get_own_property_keys(
     Ok(name_list)
 }
 
+/// The types of the own property keys that try_own_property_keys_without_running_code() lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnPropertyKeyTypes {
+    String,
+    Symbol,
+    StringAndSymbol,
+}
+
+/// OPTIMIZATION: The own property keys of an object with the ordinary [[OwnPropertyKeys]] are its array indices in
+///               ascending order, then the string keys and then the symbol keys of its shape, which the shape keeps as
+///               values. Those of an Array have "length" after its array indices. Returns a new array of those of the
+///               types `types`, or None, having done nothing, for other objects. This runs no code, so JIT code calls it
+///               without a native frame.
+#[inline(always)]
+pub(crate) fn try_own_property_keys_without_running_code(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
+    types: OwnPropertyKeyTypes,
+) -> Option<Value> {
+    if !object.has_ordinary_own_property_keys() {
+        // NB: Only Arrays have a magical length, which is the cheaper test of the two.
+        if !(object.has_magical_length_property() && object.is_array_exotic_object()) {
+            return None;
+        }
+        if types != OwnPropertyKeyTypes::Symbol {
+            return Some(own_property_keys_with_index_keys(vm, realm, object, types));
+        }
+    } else if types != OwnPropertyKeyTypes::Symbol && object.indexed_storage_kind() != IndexedStorageKind::None {
+        return Some(own_property_keys_with_index_keys(vm, realm, object, types));
+    }
+    let array = Array::create(vm, realm, 0, None).must();
+    with_own_shape_keys(vm, object, types, |parts| {
+        array.set_packed_indexed_property_elements_from_parts(parts);
+    });
+    Some(Value::from_object(array))
+}
+
+/// As above, for an object with indexed properties or an Array, whose keys come first.
+#[inline(never)]
+fn own_property_keys_with_index_keys(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
+    types: OwnPropertyKeyTypes,
+) -> Value {
+    // NB: Making the index keys allocates, so they are made before the shape lends its keys.
+    let push_index_key = |keys: &MarkedVec<Value>, index: u32| {
+        keys.push(Value::from_string(PrimitiveString::create_from_unsigned_integer(
+            vm,
+            u64::from(index),
+        )));
+    };
+    let keys;
+    if object.indexed_storage_kind() == IndexedStorageKind::Packed {
+        let count = object.indexed_packed_element_count();
+        keys = MarkedVec::with_capacity(vm, count as usize + 1);
+        for index in 0..count {
+            push_index_key(&keys, index);
+        }
+    } else {
+        keys = MarkedVec::new(vm);
+        for index in object.indexed_indices() {
+            push_index_key(&keys, index);
+        }
+    }
+    // NB: The [[OwnPropertyKeys]] of an Array lists "length" after the array indices.
+    if object.has_magical_length_property() && object.is_array_exotic_object() {
+        keys.push(Value::from_string(PrimitiveString::create_from_fly_string(
+            vm,
+            NAMES.length.as_string(),
+        )));
+    }
+    with_own_shape_keys(vm, object, types, |parts| {
+        for part in parts {
+            keys.extend_from_slice(part);
+        }
+    });
+    let array = Array::create(vm, realm, 0, None).must();
+    array.set_packed_indexed_property_elements(&keys.values());
+    Value::from_object(array)
+}
+
+/// Calls `callback` with the keys of the types `types` of the shape of `object`, as lists one after the other. The
+/// callback must not allocate cells.
+#[inline(always)]
+fn with_own_shape_keys<R>(
+    vm: &Vm,
+    object: Gc<Object>,
+    types: OwnPropertyKeyTypes,
+    callback: impl FnOnce(&[&[Value]]) -> R,
+) -> R {
+    object
+        .shape()
+        .with_own_keys(vm, |string_keys, _, symbol_keys| match types {
+            OwnPropertyKeyTypes::String => callback(&[string_keys]),
+            OwnPropertyKeyTypes::Symbol => callback(&[symbol_keys]),
+            OwnPropertyKeyTypes::StringAndSymbol => callback(&[string_keys, symbol_keys]),
+        })
+}
+
+/// The steps of Object.defineProperty(target, key, attributes) and Reflect.defineProperty(target, key, attributes) after
+/// their check that the target is an object, where they run no code and throw nothing other than the TypeError of
+/// Object.defineProperty for a property it cannot define: the key is a string or a symbol, and not an array index,
+/// the fields of the attributes are found without running code (see to_property_descriptor_without_running_code()),
+/// the target has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for()) and no
+/// intrinsic accessors, so they run no code, and the property is no accessor whose functions were not made yet, so
+/// they make none. Returns whether [[DefineOwnProperty]]
+/// defined the property, or None, having done nothing, where the steps need more. This runs no code, so JIT code calls
+/// it without a native frame.
+#[cfg(feature = "jit")]
+pub(crate) fn try_define_property_without_running_code(
+    vm: &Vm,
+    target: Gc<Object>,
+    key: Value,
+    attributes: Value,
+) -> Option<bool> {
+    // NB: Properties that wait for their values, and intrinsic accessors, make their values when [[GetOwnProperty]]
+    //     reads them.
+    if !(key.is_string() || key.is_symbol()) || !attributes.is_object() || target.has_intrinsic_accessors() {
+        return None;
+    }
+    // NB: ToPropertyKey of a string or a symbol runs no code.
+    let key = key.to_property_key(vm).ok().filter(|key| !key.is_number())?;
+    if !target.has_ordinary_own_property_methods_for(&key) {
+        return None;
+    }
+    let mut descriptor =
+        crate::runtime::property_descriptor::to_property_descriptor_without_running_code(&attributes.as_object())?;
+    // NB: The storage of the target decides what its [[GetOwnProperty]] gives for the key. Making the functions of a
+    //     native accessor is left to the builtin.
+    let current = target.ordinary_get_own_property_making_nothing(vm, &key)?;
+    // NB: The ordinary [[IsExtensible]] and [[DefineOwnProperty]] never throw, and ValidateAndApplyPropertyDescriptor
+    //     changes nothing where it returns false.
+    Some(
+        target
+            .internal_define_own_property(vm, &key, &mut descriptor, Some(&current))
+            .must(),
+    )
+}
+
+/// Object.getOwnPropertyDescriptor(object, key) for an object, where the steps run no code and make no shape: the key
+/// is no object, the object has the ordinary internal methods for the key (see has_ordinary_own_property_methods_for())
+/// and no intrinsic accessors, the property is no accessor whose functions were not made yet, and the current realm has
+/// made the shape of the descriptor object (see from_property_descriptor_with_premade_shape()). None otherwise, having
+/// done nothing. JIT code calls this without a native frame.
+#[cfg(feature = "jit")]
+pub(crate) fn try_own_property_descriptor_without_running_code(
+    vm: &Vm,
+    object: Gc<Object>,
+    key: Value,
+) -> Option<Value> {
+    if key.is_object() || object.has_intrinsic_accessors() {
+        return None;
+    }
+    // NB: ToPropertyKey of a primitive runs no code.
+    let key = key.to_property_key(vm).ok()?;
+    if !object.has_ordinary_own_property_methods_for(&key) {
+        return None;
+    }
+    // NB: The storage of the object decides what its [[GetOwnProperty]] gives for the key. Making the functions of a
+    //     native accessor is left to the builtin.
+    let descriptor = object.ordinary_get_own_property_making_nothing(vm, &key)?;
+    crate::runtime::property_descriptor::from_property_descriptor_with_premade_shape(vm, &descriptor)
+}
+
 /// Returns a fresh array of enumerable string keys when the shape supplies all own keys.
 /// This path can also run without a native frame in JIT code since it never calls user code.
 pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> Option<Value> {
@@ -720,8 +903,62 @@ pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>)
         return None;
     }
     let array = Array::create(vm, realm, 0, None).must();
-    object.shape().with_own_string_keys(vm, |_, enumerable_keys| {
+    object.shape().with_own_keys(vm, |_, enumerable_keys, _| {
         array.set_packed_indexed_property_elements(enumerable_keys);
     });
     Some(Value::from_object(array))
+}
+
+/// Returns a fresh array of the enumerable string-keyed values (for `PropertyKind::Value`) or of [key, value] entries
+/// (for `PropertyKind::KeyAndValue`) when the shape supplies all own keys and the storage their values, none of which is
+/// an accessor, so that Get of each of them reads its slot. Returns None, having done nothing, otherwise. This path can
+/// also run without a native frame in JIT code since it never calls user code.
+// NB: Inlined, so that the builtins that try it first decline at the cheapest tests without a call.
+#[inline]
+pub(crate) fn try_values_from_shape(vm: &Vm, object: Gc<Object>, kind: PropertyKind) -> Option<Value> {
+    // NB: Only data properties are read without running code. Cheapest tests first: arrays and other objects with
+    //     indexed properties fail the first, and objects with an accessor in a slot or a dictionary shape the second,
+    //     as for the bulk copy of Object.assign.
+    if object.indexed_storage_kind() != IndexedStorageKind::None || object.named_properties_may_have_accessor() {
+        return None;
+    }
+    values_from_shape(vm, object, kind)
+}
+
+#[inline(never)]
+fn values_from_shape(vm: &Vm, object: Gc<Object>, kind: PropertyKind) -> Option<Value> {
+    debug_assert!(kind != PropertyKind::Key);
+    if !object.own_property_values_are_in_storage() {
+        return None;
+    }
+    let shape = object.shape();
+    let realm = vm.current_realm().expect("a native function runs in a realm");
+    let is_enumerable_string_key = |property_key: &PropertyKey, metadata: PropertyMetadata| {
+        property_key.is_string() && metadata.attributes.is_enumerable()
+    };
+
+    // NB: Room for the values, and for Object.entries also for the keys after them.
+    let capacity = shape.property_count() as usize * if kind == PropertyKind::KeyAndValue { 2 } else { 1 };
+    let values = MarkedVec::with_capacity(vm, capacity);
+    shape.for_each_property_in_insertion_order(|property_key, metadata| {
+        if is_enumerable_string_key(property_key, metadata) {
+            values.push(object.get_direct(metadata.offset));
+        }
+        ControlFlow::Continue(())
+    });
+    if kind == PropertyKind::KeyAndValue {
+        // NB: The shape keeps its enumerable string keys in the same order. Its callback must not allocate cells, so
+        //     copy the keys out first, after the values in the same list, which the collector visits and which has
+        //     room for them, and make the entries after it returns.
+        let count = values.len();
+        shape.with_own_keys(vm, |_, enumerable_keys, _| values.extend_from_slice(enumerable_keys));
+        assert_eq!(values.len(), 2 * count, "there is a value for every enumerable key");
+        for index in 0..count {
+            let key = values.get(count + index).expect("the keys follow the values");
+            let value = values.get(index).expect("the index is within the values");
+            values.set(index, Value::from_object(Array::create_from(vm, realm, &[key, value])));
+        }
+        values.resize(count, Value::UNDEFINED);
+    }
+    Some(Value::from_object(Array::create_from_list(vm, realm, &values)))
 }

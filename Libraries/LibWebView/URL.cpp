@@ -6,6 +6,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
+#include <AK/AnyOf.h>
+#include <AK/Array.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
 #include <AK/IPv4Address.h>
@@ -13,14 +16,20 @@
 #include <AK/LexicalPath.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
+#include <AK/Utf8View.h>
 #include <LibCore/MimeData.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
+#include <LibUnicode/CharacterTypes.h>
+#include <LibUnicode/IDNA.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/ExternalURLHandler.h>
+#include <LibWebView/HostDisplay.h>
+#include <LibWebView/RequestServerManager.h>
 #include <LibWebView/URL.h>
 
 namespace WebView {
@@ -110,6 +119,58 @@ static bool is_abbreviated_ipv4_hostname(StringView text)
     return parts.size() != 4 || any_of(parts, [](auto part) { return part.is_empty(); });
 }
 
+Optional<String> single_label_hostname(StringView input)
+{
+    if (input.is_empty() || input.contains('.') || input.starts_with('-') || input.ends_with('-'))
+        return {};
+    constexpr Unicode::IDNA::ToAsciiOptions options {
+        .check_hyphens = Unicode::IDNA::CheckHyphens::No,
+        .use_std3_ascii_rules = Unicode::IDNA::UseStd3AsciiRules::Yes,
+    };
+    auto ascii = Unicode::IDNA::to_ascii(Utf8View { input }, options);
+    if (ascii.is_error() || ascii.value().contains('.') || ascii.value().starts_with('-') || ascii.value().ends_with('-'))
+        return {};
+    auto host = URL::Parser::parse_host(ascii.value());
+    if (!host.has_value() || !host->is_domain())
+        return {};
+    return ascii.release_value();
+}
+
+Optional<URL::URL> single_word_search_url(StringView input)
+{
+    auto hostname = single_label_hostname(input);
+    if (!hostname.has_value())
+        return {};
+    return URL::Parser::basic_parse(MUST(String::formatted("http://{}/", *hostname)));
+}
+
+void check_single_word_search(StringView input, BrowsingSession& session, Function<void(URL::URL)> on_resolved)
+{
+    auto url = single_word_search_url(input);
+    if (!url.has_value())
+        return;
+
+    auto instance = Application::request_server_manager().browser_instance(session);
+    if (instance.is_error() || !instance.value()->ui_client().is_open())
+        return;
+
+    ByteString host = url->serialized_host();
+    instance.value()->ui_client().probe_host(host, [url = url.release_value(), on_resolved = move(on_resolved)](Vector<ByteString> addresses, ByteString) mutable {
+        if (!addresses.is_empty())
+            on_resolved(move(url));
+    });
+}
+
+static bool has_single_label_host_and_path(StringView input)
+{
+    auto slash = input.find('/');
+    if (!slash.has_value() || any_of(input, [](auto ch) { return is_ascii_space(ch); }))
+        return false;
+    if (!input.ends_with('/') && !input.contains('?') && !input.contains('#'))
+        return false;
+    return single_label_hostname(input.substring_view(0, *slash)).has_value();
+}
+
 static Optional<URL::URL> file_url_for_existing_path(StringView path)
 {
     if (!FileSystem::exists(path))
@@ -140,6 +201,7 @@ ClassifiedUserInput classify_user_input_ignoring_local_files(StringView location
 
     bool https_scheme_was_guessed = false;
     bool input_has_explicit_port = false;
+    bool single_label_host_with_path = false;
     ByteString schemeless_location;
 
     auto url = URL::create_with_url_or_path(location);
@@ -200,8 +262,11 @@ ClassifiedUserInput classify_user_input_ignoring_local_files(StringView location
             if (!public_suffix.has_value() || *public_suffix == domain) {
                 if (append_tld == AppendTLD::Yes)
                     url->set_host(URL::Host { MUST(String::formatted("{}.com", domain)) });
-                else if (https_scheme_was_guessed && !host->is_loopback_or_localhost() && !input_has_explicit_port)
-                    return {};
+                else if (https_scheme_was_guessed && !host->is_loopback_or_localhost() && !input_has_explicit_port) {
+                    if (!has_single_label_host_and_path(location))
+                        return {};
+                    single_label_host_with_path = true;
+                }
             }
         }
     }
@@ -210,7 +275,7 @@ ClassifiedUserInput classify_user_input_ignoring_local_files(StringView location
     //         https can't reasonably work. Reparsing the input keeps intact a port that's default for one scheme but
     //         not the other. An AppendTLD::Yes rewrite above never produces a host for which this branch is taken — so,
     //         the rewrite can't be lost by reparsing.
-    if (https_scheme_was_guessed && url->host().has_value() && should_guess_http_scheme_for_host(*url->host()))
+    if (https_scheme_was_guessed && url->host().has_value() && (single_label_host_with_path || should_guess_http_scheme_for_host(*url->host())))
         url = URL::create_with_url_or_path(ByteString::formatted("http://{}", schemeless_location));
 
     return { UserInputClassification::InternalURL, move(url) };
@@ -240,6 +305,21 @@ bool location_looks_like_url(StringView location, AppendTLD append_tld)
         return false;
     }
     VERIFY_NOT_REACHED();
+}
+
+static bool is_scheme(StringView text)
+{
+    return !text.is_empty() && is_ascii_alpha(text[0]) && all_of(text, [](char character) {
+        return is_ascii_alphanumeric(character) || first_is_one_of(character, '+', '-', '.');
+    });
+}
+
+StringView address_text_without_scheme(StringView text)
+{
+    auto scheme_end = text.find("://"sv);
+    if (!scheme_end.has_value() || !is_scheme(text.substring_view(0, *scheme_end)))
+        return text;
+    return text.substring_view(*scheme_end + 3);
 }
 
 Optional<URL::URL> url_from_text(StringView text)
@@ -272,32 +352,37 @@ bool autocomplete_url_can_complete(StringView query, StringView suggestion)
             && form.starts_with(query, CaseSensitivity::CaseInsensitive);
     };
 
-    auto serialized_suggestion = suggestion_url->serialize();
-    if (can_complete_form(serialized_suggestion))
-        return true;
+    auto can_complete_address = [&](StringView address) {
+        if (can_complete_form(address))
+            return true;
 
-    if (!suggestion_url->scheme().is_one_of("http"sv, "https"sv))
+        if (!suggestion_url->scheme().is_one_of("http"sv, "https"sv))
+            return false;
+
+        auto scheme_end = address.find("://"sv);
+        VERIFY(scheme_end.has_value());
+        auto without_scheme = address.substring_view(*scheme_end + 3);
+        if (can_complete_form(without_scheme))
+            return true;
+
+        if (without_scheme.starts_with("www."sv, CaseSensitivity::CaseInsensitive)) {
+            if (can_complete_form(without_scheme.substring_view(4)))
+                return true;
+
+            StringBuilder without_www;
+            without_www.append(address.substring_view(0, *scheme_end + 3));
+            without_www.append(without_scheme.substring_view(4));
+            if (can_complete_form(without_www.string_view()))
+                return true;
+        }
+
         return false;
+    };
 
-    auto serialized_suggestion_view = serialized_suggestion.bytes_as_string_view();
-    auto scheme_end = serialized_suggestion_view.find("://"sv);
-    VERIFY(scheme_end.has_value());
-    auto without_scheme = serialized_suggestion_view.substring_view(*scheme_end + 3);
-    if (can_complete_form(without_scheme))
-        return true;
-
-    if (without_scheme.starts_with("www."sv, CaseSensitivity::CaseInsensitive)) {
-        if (can_complete_form(without_scheme.substring_view(4)))
-            return true;
-
-        StringBuilder without_www;
-        without_www.append(serialized_suggestion_view.substring_view(0, *scheme_end + 3));
-        without_www.append(without_scheme.substring_view(4));
-        if (can_complete_form(without_www.string_view()))
-            return true;
-    }
-
-    return false;
+    auto serialized_suggestion = suggestion_url->serialize();
+    auto decoded_suggestion = url_for_editing(*suggestion_url);
+    return (decoded_suggestion != serialized_suggestion && can_complete_address(decoded_suggestion))
+        || can_complete_address(serialized_suggestion);
 }
 
 Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls)
@@ -320,10 +405,8 @@ Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls)
     return sanitized_urls;
 }
 
-String authority_for_display(URL::URL const& url)
+static void append_authority(StringBuilder& builder, URL::URL const& url, StringView host)
 {
-    StringBuilder builder;
-
     if (!url.username().is_empty() || !url.password().is_empty()) {
         builder.append(url.username());
         if (!url.password().is_empty()) {
@@ -333,13 +416,143 @@ String authority_for_display(URL::URL const& url)
         builder.append('@');
     }
 
-    auto host_view = url.serialized_host();
-    if (host_view.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
-        host_view = host_view.substring_view(4);
-    builder.append(host_view);
+    builder.append(host);
 
     if (url.port().has_value())
         builder.appendff(":{}", *url.port());
+}
+
+String authority_for_display(URL::URL const& url)
+{
+    auto host = host_for_display(*url.host());
+    auto host_view = host.bytes_as_string_view();
+    if (host_view.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
+        host_view = host_view.substring_view(4);
+
+    StringBuilder builder;
+    append_authority(builder, url, host_view);
+    return MUST(builder.to_string());
+}
+
+static Optional<u8> percent_encoded_byte_at(StringView input, size_t offset)
+{
+    if (offset + 2 >= input.length() || input[offset] != '%')
+        return {};
+    if (!is_ascii_hex_digit(input[offset + 1]) || !is_ascii_hex_digit(input[offset + 2]))
+        return {};
+    return static_cast<u8>((parse_ascii_hex_digit(input[offset + 1]) << 4) | parse_ascii_hex_digit(input[offset + 2]));
+}
+
+static bool is_safe_to_display_decoded(u32 code_point)
+{
+    static auto const other = Unicode::general_category_from_string("C"sv).value();
+
+    // These are blank, or could pass for part of the browser's interface.
+    if (first_is_one_of(code_point, 0x2800u, 0xFFFCu, 0x1F6E1u) || (code_point >= 0x1F50F && code_point <= 0x1F513))
+        return false;
+
+    return !Unicode::code_point_has_general_category(code_point, other)
+        && !Unicode::code_point_has_white_space_property(code_point)
+        && !Unicode::code_point_has_default_ignorable_code_point_property(code_point);
+}
+
+static bool append_decoded_code_point_for_display(StringBuilder& builder, StringView input, size_t& offset)
+{
+    Array<u8, 4> bytes;
+    size_t byte_count = 0;
+    for (; byte_count < bytes.size(); ++byte_count) {
+        auto byte = percent_encoded_byte_at(input, offset + byte_count * 3);
+        if (!byte.has_value())
+            break;
+        bytes[byte_count] = *byte;
+    }
+    if (byte_count == 0)
+        return false;
+
+    Utf8View encoded_text { StringView { bytes.span().trim(byte_count) } };
+    auto code_point_length = encoded_text.begin().underlying_code_point_length_in_bytes();
+    auto code_point = encoded_text.substring_view(0, code_point_length);
+    if (code_point_length == 1 || !code_point.validate(AllowLonelySurrogates::No) || !is_safe_to_display_decoded(*code_point.begin()))
+        return false;
+
+    builder.append(code_point.as_string());
+    offset += code_point_length * 3;
+    return true;
+}
+
+static void append_decoded_for_display(StringBuilder& builder, StringView input)
+{
+    for (size_t offset = 0; offset < input.length();) {
+        if (append_decoded_code_point_for_display(builder, input, offset))
+            continue;
+        builder.append(input[offset]);
+        ++offset;
+    }
+}
+
+static void append_query_and_fragment_for_display(StringBuilder& builder, URL::URL const& url)
+{
+    if (url.query().has_value()) {
+        builder.append('?');
+        append_decoded_for_display(builder, *url.query());
+    }
+
+    if (url.fragment().has_value()) {
+        builder.append('#');
+        append_decoded_for_display(builder, *url.fragment());
+    }
+}
+
+static bool starts_with_right_to_left_text(StringView text)
+{
+    for (auto code_point : Utf8View { text }) {
+        switch (Unicode::bidirectional_class(code_point)) {
+        case Unicode::BidiClass::LeftToRight:
+            return false;
+        case Unicode::BidiClass::RightToLeft:
+        case Unicode::BidiClass::RightToLeftArabic:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+static bool ends_with_right_to_left_text(StringView text)
+{
+    auto ends_with_right_to_left_text = false;
+    for (auto code_point : Utf8View { text }) {
+        switch (Unicode::bidirectional_class(code_point)) {
+        case Unicode::BidiClass::LeftToRight:
+            ends_with_right_to_left_text = false;
+            break;
+        case Unicode::BidiClass::RightToLeft:
+        case Unicode::BidiClass::RightToLeftArabic:
+            ends_with_right_to_left_text = true;
+            break;
+        default:
+            break;
+        }
+    }
+    return ends_with_right_to_left_text;
+}
+
+static String path_query_and_fragment_for_display(URL::URL const& url, StringView authority)
+{
+    StringBuilder builder;
+    append_decoded_for_display(builder, url.serialize_path());
+    append_query_and_fragment_for_display(builder, url);
+
+    // Right-to-left text on both sides of the slash after the host would be drawn as one run, with the path first.
+    if (ends_with_right_to_left_text(authority) && starts_with_right_to_left_text(builder.string_view())) {
+        builder.clear();
+        builder.append(url.serialize_path());
+        if (url.query().has_value())
+            builder.appendff("?{}", *url.query());
+        if (url.fragment().has_value())
+            builder.appendff("#{}", *url.fragment());
+    }
 
     return MUST(builder.to_string());
 }
@@ -347,26 +560,105 @@ String authority_for_display(URL::URL const& url)
 String url_for_display(URL::URL const& url)
 {
     if (!url.scheme().is_one_of("http"sv, "https"sv))
+        return url_for_editing(url);
+
+    auto authority = authority_for_display(url);
+
+    StringBuilder builder;
+    builder.append(authority);
+
+    if (url.serialize_path() != "/"sv || url.query().has_value() || url.fragment().has_value())
+        builder.append(path_query_and_fragment_for_display(url, authority));
+
+    // The scheme keeps an address that would start with right-to-left text laid out from left to right.
+    if (starts_with_right_to_left_text(builder.string_view()))
+        return url_for_editing(url);
+
+    return MUST(builder.to_string());
+}
+
+String url_for_editing(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("file"sv, "http"sv, "https"sv))
+        return url.serialize();
+
+    StringBuilder authority;
+    append_authority(authority, url, host_for_display(*url.host()));
+
+    StringBuilder builder;
+    builder.append(url.scheme());
+    builder.append("://"sv);
+    builder.append(authority.string_view());
+    builder.append(path_query_and_fragment_for_display(url, authority.string_view()));
+    return MUST(builder.to_string());
+}
+
+String url_for_matching(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("file"sv, "http"sv, "https"sv))
         return url.serialize();
 
     StringBuilder builder;
-    builder.append(authority_for_display(url));
-
-    auto path = url.serialize_path();
-    if (path != "/"sv || url.query().has_value() || url.fragment().has_value())
-        builder.append(path);
-
-    if (url.query().has_value()) {
-        builder.append('?');
-        builder.append(*url.query());
-    }
-
-    if (url.fragment().has_value()) {
-        builder.append('#');
-        builder.append(*url.fragment());
-    }
-
+    builder.append(url.scheme());
+    builder.append("://"sv);
+    append_authority(builder, url, host_for_display(*url.host()));
+    append_decoded_for_display(builder, url.serialize_path());
+    append_query_and_fragment_for_display(builder, url);
     return MUST(builder.to_string());
+}
+
+static StringView host_and_port_of_address_text(StringView text)
+{
+    auto authority = address_text_without_scheme(text);
+    authority = authority.substring_view(0, authority.find_any_of("/?#"sv).value_or(authority.length()));
+    return authority.substring_view(authority.find_last('@').map([](auto index) { return index + 1; }).value_or(0));
+}
+
+static size_t offset_in_text(StringView text, StringView part)
+{
+    return static_cast<size_t>(part.characters_without_null_termination() - text.characters_without_null_termination());
+}
+
+String address_text_for_editing(StringView text)
+{
+    auto host_offset = offset_in_text(text, host_and_port_of_address_text(text));
+
+    StringBuilder builder;
+    builder.append(text.substring_view(0, host_offset));
+    append_decoded_for_display(builder, text.substring_view(host_offset));
+    return MUST(builder.to_string());
+}
+
+static Optional<String> address_text_with_host_in_ascii(StringView text)
+{
+    auto host = host_and_port_of_address_text(text);
+    if (auto port_separator = host.find_last(':'); port_separator.has_value() && all_of(host.substring_view(*port_separator + 1), is_ascii_digit))
+        host = host.substring_view(0, *port_separator);
+    if (host.is_ascii() || any_of(host, is_ascii_space))
+        return {};
+
+    auto parsed_host = URL::Parser::parse_host(host);
+    if (!parsed_host.has_value() || !parsed_host->is_domain())
+        return {};
+
+    auto host_offset = offset_in_text(text, host);
+    StringBuilder builder;
+    builder.append(URL::percent_encode(text.substring_view(0, host_offset), URL::PercentEncodeSet::C0Control));
+    builder.append(parsed_host->serialize());
+    builder.append(URL::percent_encode(text.substring_view(host_offset + host.length()), URL::PercentEncodeSet::C0Control));
+    return MUST(builder.to_string());
+}
+
+Vector<String> serialized_forms_of_address_text(StringView text)
+{
+    if (text.is_ascii())
+        return {};
+
+    Vector<String> forms;
+    if (auto form = address_text_with_host_in_ascii(text); form.has_value())
+        forms.append(form.release_value());
+    forms.append(URL::percent_encode(text, URL::PercentEncodeSet::C0Control));
+    return forms;
 }
 
 static URLParts break_internal_url_into_parts(URL::URL const& url, StringView url_string)
@@ -385,6 +677,29 @@ static URLParts break_file_url_into_parts(URL::URL const& url, StringView url_st
     return URLParts { scheme, path, {} };
 }
 
+struct LabelSeparator {
+    size_t offset { 0 };
+    size_t length { 0 };
+};
+
+static Optional<LabelSeparator> last_label_separator(StringView domain)
+{
+    static constexpr auto full_stop = "."sv;
+    static constexpr auto percent_encoded_full_stop = "%2E"sv;
+    static constexpr auto ideographic_full_stop = "\u3002"sv;
+    static constexpr auto fullwidth_full_stop = "\uFF0E"sv;
+    static constexpr auto halfwidth_ideographic_full_stop = "\uFF61"sv;
+
+    for (auto offset = domain.length(); offset-- > 0;) {
+        auto remaining_domain = domain.substring_view(offset);
+        for (auto separator : { full_stop, percent_encoded_full_stop, ideographic_full_stop, fullwidth_full_stop, halfwidth_ideographic_full_stop }) {
+            if (remaining_domain.starts_with(separator, CaseSensitivity::CaseInsensitive))
+                return LabelSeparator { offset, separator.length() };
+        }
+    }
+    return {};
+}
+
 static URLParts break_web_url_into_parts(URL::URL const& url, StringView url_string)
 {
     auto scheme = url_string.substring_view(0, url.scheme().length() + "://"sv.length());
@@ -401,14 +716,26 @@ static URLParts break_web_url_into_parts(URL::URL const& url, StringView url_str
     }
 
     auto public_suffix = URL::PublicSuffixData::find_matching_public_suffix(domain, URL::PublicSuffixData::IncludeStarRule::No);
-    if (!public_suffix.has_value() || !domain.ends_with(*public_suffix))
+    if (!public_suffix.has_value())
         return { scheme, domain, remainder };
 
-    auto subdomain = domain.substring_view(0, domain.length() - public_suffix->bytes_as_string_view().length());
-    subdomain = subdomain.trim("."sv, TrimMode::Right);
+    // The public suffix is in its ASCII form, which a domain written in Unicode does not end with.
+    auto subdomain = domain;
+    auto public_suffix_label_count = public_suffix->bytes_as_string_view().count('.') + 1;
+    for (size_t i = 0; i < public_suffix_label_count; ++i) {
+        auto separator = last_label_separator(subdomain);
+        subdomain = subdomain.substring_view(0, separator.has_value() ? separator->offset : 0);
+    }
 
-    if (auto index = subdomain.find_last('.'); index.has_value()) {
-        subdomain = subdomain.substring_view(0, *index + 1);
+    auto ends_with_separator = [&] {
+        auto separator = last_label_separator(subdomain);
+        return separator.has_value() && separator->offset + separator->length == subdomain.length();
+    };
+    while (ends_with_separator())
+        subdomain = subdomain.substring_view(0, last_label_separator(subdomain)->offset);
+
+    if (auto separator = last_label_separator(subdomain); separator.has_value()) {
+        subdomain = subdomain.substring_view(0, separator->offset + separator->length);
         domain = domain.substring_view(subdomain.length());
     } else {
         subdomain = {};

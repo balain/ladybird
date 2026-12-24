@@ -20,15 +20,19 @@ use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
+use crate::dom::hooks::InputPicker;
 use crate::dom::hooks::SelectStep;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::html::button::popover_target_attribute_activation_behavior;
 use crate::html::button::popover_target_element;
+use crate::html::data_list_suggestions::show_data_list_suggestions;
+use crate::html::focus::RequestedFocusVisibility;
+use crate::html::focus::ScrollIntoViewOnFocus;
+use crate::html::focus::focus;
 use crate::html::form::reset_form;
 use crate::html::form::submit_form;
 use crate::html::form::user_navigation_involvement;
@@ -37,8 +41,10 @@ use crate::html::form_owner::form_owner;
 use crate::html::input_extras::ensure_input_extras;
 use crate::html::input_shadow_tree::suggestions_source_element;
 use crate::html::input_state::INPUT_FACT_DATA_LIST_SUGGESTIONS;
+use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
 use crate::html::input_state::facts;
 use crate::html::input_state::is_mutable;
+use crate::html::input_state::set_is_open;
 use crate::html::input_state::supports_a_picker;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute;
@@ -50,9 +56,8 @@ use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use core::ffi::c_void;
+use libwebcommon_rust::infra::strings::split_on_commas;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Whether `input`, an input element, has activation behavior.
 pub(crate) fn has_activation_behavior(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
@@ -208,7 +213,7 @@ fn run_input_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRe
             reset_form(main_thread, form);
         }
         _ if event.is_trusted() => {
-            hooks::input_step(main_thread, input, InputStep::ShowDataListSuggestions, false);
+            show_data_list_suggestions(main_thread, input);
         }
         _ => {}
     }
@@ -240,8 +245,49 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
         return;
     }
 
-    // NB: C++ asks the page to show the picker, which steps 5 and 6 do.
-    hooks::input_step(main_thread, input, InputStep::ShowPicker, false);
+    // 5. If element is an input element and element's type attribute is in the File Upload state, then run these steps in parallel:
+    if type_state(input) == INPUT_TYPE_STATE_FILE_UPLOAD {
+        // 1. Optionally, wait until any prior execution of this algorithm has terminated.
+        // FIXME: 2. Let dismissed be the result of WebDriver BiDi file dialog opened with element.
+
+        // 3. If dismissed is false:
+        //    1. Display a prompt to the user requesting that the user specify some files.
+        //       If the multiple attribute is not set on element, there must be no more than one file selected;
+        //       otherwise, any number may be selected.
+        //       Files can be from the filesystem or created on the fly, e.g., a picture taken from a camera connected
+        //       to the user's device.
+        //    2. Wait for the user to have made their selection.
+        // 4. If dismissed is true or if the user dismissed the prompt without changing their selection,
+        //    then queue an element task on the user interaction task source given element to fire an event named cancel at element,
+        //    with the bubbles attribute initialized to true.
+        // 5. Otherwise, update the file selection for element.
+        // NB: The page runs the steps after the prompt once it closes, see HTML::did_select_files().
+        set_is_open(input, true);
+        hooks::show_picker(main_thread, input, InputPicker::File);
+    }
+    // 6. Otherwise, the user agent should show the relevant user interface for selecting a value for element, in the
+    //    way it normally would when the user interacts with the control.
+    //    When showing such a user interface, it must respect the requirements stated in the relevant parts of the
+    //    specification for how element behaves given its type attribute state. (For example, various sections describe
+    //    restrictions on the resulting value string.)
+    //    This step can have side effects, such as closing other pickers that were previously shown by this algorithm.
+    //    (If this closes a file selection picker, then per the above that will lead to firing either input and change
+    //    events, or a cancel event.)
+    else if type_state(input) == INPUT_TYPE_STATE_COLOR {
+        let shows = hooks::show_picker(main_thread, input, InputPicker::Color);
+        set_is_open(input, shows);
+    } else if facts & INPUT_FACT_HAS_DATE_PICKER != 0 {
+        let shows = hooks::show_picker(main_thread, input, InputPicker::Date);
+        set_is_open(input, shows);
+    } else {
+        focus(
+            main_thread,
+            input,
+            ScrollIntoViewOnFocus::Yes,
+            RequestedFocusVisibility::Unspecified,
+        );
+        show_data_list_suggestions(main_thread, input);
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-showpicker
@@ -287,14 +333,9 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
 }
 
 /// Shows the picker of `input`, an input element, if applicable, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_show_the_picker_if_applicable(input: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+pub extern "C" fn rust_html_input_show_the_picker_if_applicable(input: EntryNode<'_>) {
+    let (mut main_thread, input) = input.enter();
     show_the_picker_if_applicable(&mut main_thread, input);
 }
 
@@ -328,9 +369,10 @@ fn for_each_accepted_file_type(
         return;
     };
 
-    // If specified, the attribute must consist of a set of comma-separated tokens, each of which must be an ASCII
-    // case-insensitive match for one of the following:
-    for value in accept.to_utf16().split(|&code_unit| code_unit == u16::from(b',')) {
+    // To obtain the list of tokens from the attribute, the user agent must split the attribute value on commas.
+    for value in split_on_commas(&accept.to_utf16()) {
+        // If specified, the attribute must consist of a set of comma-separated tokens, each of which must be an ASCII
+        // case-insensitive match for one of the following:
         let equals =
             |string: &[u8]| equals_ignoring_ascii_case(Utf16StringUnits::Utf16(value), Utf16StringUnits::Ascii(string));
 
@@ -385,12 +427,11 @@ fn for_each_accepted_file_type(
 /// to call with `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_accepted_file_types(
-    input: &NodeCell,
+    input: EntryNode<'_>,
     context: *mut c_void,
     push: unsafe extern "C" fn(*mut c_void, AcceptedFileType, usize),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
+    let (main_thread, input) = input.enter();
     for_each_accepted_file_type(&main_thread, input, |file_type, value| {
         // SAFETY: Guaranteed by the caller.
         unsafe { push(context, file_type, value.map_or(0, ak::Utf16String::into_raw)) };

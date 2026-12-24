@@ -61,8 +61,6 @@ private:
     static constexpr bool contains_reference = IsLvalueReference<T>;
     using StorageType = Conditional<contains_reference, RawPtr<RemoveReference<T>>, T>;
 
-    static constexpr HeapPartition storage_partition = (IsArithmetic<StorageType> || IsEnum<StorageType>) ? HeapPartition::Buffer : HeapPartition::General;
-
     using VisibleType = RemoveReference<T>;
 
     template<typename U>
@@ -70,7 +68,7 @@ private:
     static constexpr auto want_fast_last_access = requested_fast_last_access == FastLastAccess::Yes;
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(inline_capacity ? HeapPartition::Container : HeapPartition::General);
 
     using ValueType = T;
     Vector()
@@ -859,14 +857,10 @@ public:
     {
         if (m_capacity >= needed_capacity)
             return {};
-        Checked<size_t> new_size_in_bytes = needed_capacity;
-        new_size_in_bytes *= sizeof(StorageType);
-        if (new_size_in_bytes.has_overflow())
-            return Error::from_errno(ENOMEM);
-        auto* new_buffer = static_cast<StorageType*>(kmalloc(storage_partition, new_size_in_bytes.value()));
+        auto* new_buffer = kmalloc_array<StorageType>(needed_capacity);
         if (new_buffer == nullptr)
             return Error::from_errno(ENOMEM);
-        size_t new_capacity = kmalloc_usable_size(new_buffer) / sizeof(StorageType);
+        size_t new_capacity = kmalloc_usable_size(new_buffer, needed_capacity * sizeof(StorageType)) / sizeof(StorageType);
 
         if constexpr (IsTriviallyCopyable<StorageType>) {
             TypedTransfer<StorageType>::copy(new_buffer, data(), m_size);

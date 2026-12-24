@@ -38,8 +38,6 @@ using Layout::RustFFI::DocumentHost;
 // The entries of the table in Rust/src/css/style/boundary.rs, which cbindgen cannot see: a macro expands to them. A
 // test there checks each declaration against its row. An AK Span crosses by value as the table's FfiSpan.
 extern "C" {
-void style_engine_set_highlight_observing_elements(DocumentHost const*, u8 kind, ReadonlySpan<StyleNodeID> nodes);
-void style_engine_set_custom_highlight_observing_elements(DocumentHost const*, ReadonlySpan<StyleNodeID> nodes, ReadonlySpan<StyleAtomID> names);
 void style_engine_set_view_transition_classes(DocumentHost const*, StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
 void style_engine_set_fold_id_and_class_name_case(DocumentHost const*, bool fold);
 void style_engine_mark_relation_only_style_node(DocumentHost const*, StyleNodeID node);
@@ -84,7 +82,6 @@ enum class PseudoElement : u8;
 enum class StyleRecordDependencyFlag : u8;
 
 class CustomPropertyData;
-class FontComputer;
 class StyleComputer;
 class StyleUpdateInputs;
 class RustDeclarationBlock;
@@ -149,10 +146,6 @@ public:
     // Install the record of a style the host made outside the engine, such as a layout node's, which holds every
     // computed group. Nothing holds the record until the caller pins it.
     [[nodiscard]] StyleRecordID install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store);
-    // The record the engine holds for the host for a record identity, or null for one it does not hold. The engine
-    // holds it while it holds the identity, which a base record or an assigned or pinned animation-overlay generation
-    // keeps; an InstalledStyle holds it longer.
-    [[nodiscard]] StyleEngineFFI::Record const* host_record(Layout::BegunRead const& read, StyleRecordID style_record) const;
 
     // Interns one selector-mentioned name and returns its process-global atom, retained by this
     // document.
@@ -172,6 +165,8 @@ public:
     // where the read is C++'s.
     [[nodiscard]] StyleEngineFFI::FfiRecordDemandAnswer answer_record_demand(Layout::BegunRead const& read, StyleNodeID, RecordDemand);
     [[nodiscard]] bool has_starting_style_rules();
+    // Whether the document had @starting-style rules as the last style update gathered its inputs.
+    [[nodiscard]] bool last_style_update_has_starting_style_rules() const { return m_last_style_update_has_starting_style_rules; }
     [[nodiscard]] bool has_size_dependent_starting_style();
     // Whether the environment `identity` names is one the engine resolved.
     [[nodiscard]] bool is_engine_custom_property_environment(Layout::BegunRead const& read, u64 identity) const { return identity && StyleEngineFFI::style_engine_custom_property_environment_is_engine_made(host(), &read, identity); }
@@ -240,7 +235,6 @@ public:
     void note_staged_first_input();
     // The hover moves to `target`, or off the document for none, as the events of a mouse move hover it, once the rest
     // of the recorded input is in place.
-    void record_hover(Optional<StyleNodeID> target);
     void record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const&);
     enum StyleReaction : u8 {
         PublishedStyle = 1 << 0,
@@ -250,11 +244,6 @@ public:
     // A style reaction of one element, for the engine to settle where it can. It names what moved,
     // not who computes the element's style again.
     void record_derived_element_style_input_change(StyleNodeID style_node, u8 reaction, u8 inherited_style_groups = 0);
-    // The elements the host shows the highlight pseudo-element of the kind in, which style updates
-    // style that pseudo-element of. Those that start or stop showing it are restyled.
-    void set_highlight_observing_elements(PseudoElement, ReadonlySpan<StyleNodeID>);
-    // The elements the host shows custom highlights in, with the name of each at the same index in `names`.
-    void set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names);
     // The classes of the elements a view transition captured, each with the view transition name of its element at the
     // same index in `names`. The named view transition pseudo-elements of the document element are restyled.
     void set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
@@ -324,22 +313,13 @@ public:
     }
     void discard_style_update_outputs();
 
-    using MatchedRule = StyleEngineFFI::FfiMatchedRule;
-
-    // Every rule that matches one element, user agent rules included, in the order the cascade
-    // applies them. Returns false when matching could not complete.
-    bool matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>&);
-
     // Give the engine the document's @font-face table and cascade memo, when they moved since it was last given them.
-    void publish_font_faces(FontComputer const&);
+    void publish_font_faces(DOM::Document const&);
 
     // The custom-property environment each element holds is kept here; the element keeps none of its own.
     void set_element_custom_property_data(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const*, IsAnimationOverlay);
     void note_element_custom_property_environments(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const&, IsAnimationOverlay);
     void republish_element_custom_property_environments(Layout::BegunRead const& read, DOM::Document&);
-
-    // Enumerates the engine's counters. Returns false once index is past the last counter.
-    bool counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const;
 
     // The render state that owns the engine, which the document's layout node arena shares.
     [[nodiscard]] Layout::RenderDocument& render_document() { return *m_render_document; }
@@ -362,6 +342,7 @@ private:
     bool m_document_has_function_rules { false };
     Optional<u64> m_starting_style_rules_checked_generation;
     bool m_document_has_starting_style_rules { false };
+    bool m_last_style_update_has_starting_style_rules { false };
     bool m_document_has_size_dependent_starting_style { false };
 
     NonnullRefPtr<Layout::RenderDocument> m_render_document;

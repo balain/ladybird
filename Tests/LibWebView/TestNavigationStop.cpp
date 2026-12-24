@@ -9,18 +9,22 @@
 #include <AK/AnyOf.h>
 #include <AK/LexicalPath.h>
 #include <AK/StringBuilder.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -140,7 +144,7 @@ void press_to_start_external_navigation(Test::PageServer& server, WebView::Headl
 {
     load_page(view, server.url("127.0.0.1"sv, "/page"sv));
     IGNORE_USE_IN_ESCAPING_LAMBDA bool alerted = false;
-    view.on_request_alert = [&](auto const&) { alerted = true; };
+    view.on_request_alert = [&](auto const&, auto const&) { alerted = true; };
     mouse_down(view, { 400, 300 });
     spin_until("the page's alert"sv, [&] { return alerted; });
     view.on_request_alert = nullptr;
@@ -375,6 +379,46 @@ TEST_CASE(a_browser_navigation_before_a_cross_site_handoff_continues_after_it)
     EXPECT_EQ(view->traversable().session_history().current_step(), step_of_a + 1);
 }
 
+TEST_CASE(a_navigation_waiting_for_a_handoff_keeps_its_revoked_blob)
+{
+    TestFixture fixture { "TestBlobNavigationDuringHandoff"sv };
+    Test::PageServer server { [](StringView path) {
+        if (path == "/a"sv)
+            return Test::PageResponse { .body = R"(<script>onpagehide = () => console.log("leaving A");</script>)"sv };
+        return Test::PageResponse { .body = "<title>B</title>"sv };
+    } };
+    auto view = fixture.create_view();
+    load_page(*view, server.url("127.0.0.1"sv, "/a"sv));
+
+    auto& store = *view->session().blob_url_store;
+    auto body = "<title>Blob</title>"sv;
+    auto data = MUST(Core::AnonymousBuffer::create_with_size(body.length()));
+    body.bytes().copy_to(Bytes { data.data<u8>(), data.size() });
+    auto origin = URL::Parser::basic_parse("http://a.test/"sv)->origin();
+    auto [url_in_store, token] = store.add_an_entry({ .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/html"_string, .data = move(data) }, .origin = origin, .environment_policy_container = {} }, origin, WeakPtr<WebView::WebContentClient> {});
+    auto url = URL::Parser::basic_parse(url_in_store.to_utf8()).release_value();
+    url.set_blob_url_entry(URL::BlobURLEntry { .object = URL::BlobURLEntry::Blob { .token = token, .object = nullptr }, .environment = { .origin = origin } });
+
+    // The caller's handle is the last one on the entry, and is dropped once the navigation is waiting.
+    auto handle = WebView::BlobURLHandle::for_url(&store, url);
+    store.remove_entries_added_by({ url_in_store }, WeakPtr<WebView::WebContentClient> {});
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool started = false;
+    view->on_console_message = [&](WebView::ConsoleOutput output) {
+        auto const* log = output.output.get_pointer<WebView::ConsoleLog>();
+        if (started || !log || log->arguments.size() != 1 || !log->arguments[0].is_string() || log->arguments[0].as_string() != "leaving A"sv)
+            return;
+        EXPECT(view->traversable().is_being_handed_over());
+        started = true;
+        view->load(view->traversable().prepare_navigation(url));
+        handle = {};
+    };
+    view->start_sending_console_output(true, false);
+    view->load_from_browser_ui(server.url("localhost"sv, "/b"sv));
+    spin_until("the blob loading"sv, [&] { return view->title() == "Blob"sv; });
+    view->on_console_message = nullptr;
+}
+
 TEST_CASE(a_stop_during_a_cross_site_handoff_cancels_a_waiting_browser_navigation)
 {
     TestFixture fixture { "TestStopDuringHandoff"sv };
@@ -453,4 +497,65 @@ TEST_CASE(a_stop_during_a_cross_site_handoff_cancels_a_browser_navigation_starte
 
     EXPECT_EQ(view->traversable().active_document().creation_url(), b);
     EXPECT_EQ(requests_for_c, 0u);
+}
+
+TEST_CASE(a_browser_navigation_reports_its_final_url_before_committing)
+{
+    TestFixture fixture { "TestBrowserSearch"sv };
+    Test::PageServer server { [](StringView path) {
+        if (path == "/redirect"sv)
+            return Test::PageResponse { .status = "302 Found"sv, .headers = "Location: /results\r\n"sv };
+        return Test::PageResponse { .body = "<title>Results</title>"sv };
+    } };
+    auto results = server.url("127.0.0.1"sv, "/results"sv);
+    auto redirect = server.url("127.0.0.1"sv, "/redirect"sv);
+    for (auto const& initial_url : { results, redirect }) {
+        IGNORE_USE_IN_ESCAPING_LAMBDA Optional<Utf16String> loading;
+        IGNORE_USE_IN_ESCAPING_LAMBDA Vector<URL::URL> displayed_urls;
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool committed = false;
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool finished = false;
+        auto view = fixture.create_view();
+        view->on_load_start = [&] { loading = view->traversable().tracked_load_navigation_id(); };
+        view->on_url_change = [&](auto const& url) {
+            EXPECT(!committed);
+            displayed_urls.append(url);
+        };
+        view->on_top_level_navigation_commit = [&] {
+            EXPECT(loading.has_value());
+            EXPECT_EQ(view->traversable().active_document_load().navigation_id, loading);
+            committed = true;
+        };
+        view->on_load_finish = [&](auto const&) { finished = true; };
+        view->load_from_browser_ui(initial_url);
+        spin_until("the browser navigation finishing"sv, [&] { return finished; });
+        EXPECT(committed);
+        if (initial_url == redirect)
+            EXPECT_EQ(displayed_urls, (Vector { redirect, results }));
+        else
+            EXPECT_EQ(displayed_urls, (Vector { results }));
+    }
+}
+
+TEST_CASE(a_single_word_host_offer_needs_both_the_lookup_and_the_matching_commit)
+{
+    auto host = URL::Parser::basic_parse("http://db/"sv).value();
+    WebView::SingleWordHostLookup lookup;
+    auto first = lookup.start();
+    EXPECT(!lookup.did_resolve(first, host).has_value());
+    EXPECT(!lookup.did_commit(false).has_value());
+    EXPECT_EQ(lookup.did_commit(true), host);
+    EXPECT(!lookup.did_commit(true).has_value());
+
+    auto second = lookup.start();
+    EXPECT(!lookup.did_commit(true).has_value());
+    EXPECT(!lookup.did_resolve(first, host).has_value());
+    EXPECT_EQ(lookup.did_resolve(second, host), host);
+
+    auto third = lookup.start();
+    EXPECT(!lookup.did_resolve(third, host).has_value());
+    lookup.cancel();
+    EXPECT(!lookup.did_commit(true).has_value());
+    EXPECT(!lookup.did_resolve(third, host).has_value());
+    lookup.start();
+    EXPECT(!lookup.did_commit(true).has_value());
 }

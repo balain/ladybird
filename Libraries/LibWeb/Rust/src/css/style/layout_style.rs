@@ -9,6 +9,7 @@
 
 use super::StyleEngine;
 use crate::css::computed_value_types::*;
+use crate::css::css_enums;
 use crate::css::css_enums::{
     display_inside, display_internal, display_outside, flex_direction, justify_content, vertical_align,
 };
@@ -30,6 +31,9 @@ pub(crate) enum AnonymousStyleKind {
     InlineStyleWrapper,
     /// The inline box a writing suggestion's text renders in after the caret.
     WritingSuggestion,
+    /// The inline-block a text is set in as a horizontal-in-vertical composition.
+    TextCombine,
+    GeneratedImage,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +112,7 @@ groups! {
     BorderValues => BORDER,
     InheritedTextValues => INHERITED_TEXT,
     TransformValues => TRANSFORM,
+    FontValues => FONT,
 }
 
 /// A style for layout's own use, which no record holds: a base style's groups, with those an edit
@@ -290,6 +295,68 @@ impl LayoutStyle {
         unsafe { self.payloads.write_group::<T>(T::INDEX, |payload| *payload = value) };
     }
 
+    // https://drafts.csswg.org/css-writing-modes-4/#text-combine-layout
+    // "When combining text as for text-combine-upright: all, the glyphs of the combined text are bidi-isolated and
+    //  composed horizontally (ignoring letter-spacing and any forced line breaks, but using the specified font
+    //  settings), similar to the contents of an inline-block box with a horizontal writing mode and a line-height of
+    //  1em. [...] The effective size of the composition is assumed to be 1em square [...] The UA should center the
+    //  glyphs horizontally and vertically within the measured 1em square."
+    // NB: Line layout compresses the text to 1em, see LineBoxData::compress_to_inline_size().
+    fn make_text_combine(&mut self) {
+        use crate::css::computed_values::StyleBitField;
+        use crate::css::css_enums::{
+            text_align, text_align_last, text_wrap_mode, white_space_collapse, word_break, writing_mode,
+        };
+        self.set_display(FfiDisplay::inline_block());
+        let mut values = self.payloads.inherited_values();
+        // NB: Forced line breaks are ignored, so preserved segment breaks become spaces.
+        let collapse = match values.bits.get(StyleBitField::WhiteSpaceCollapse) {
+            white_space_collapse::PRESERVE | white_space_collapse::BREAK_SPACES => {
+                white_space_collapse::PRESERVE_SPACES
+            }
+            white_space_collapse::PRESERVE_BREAKS => white_space_collapse::COLLAPSE,
+            collapse => collapse,
+        };
+        values.bits = values
+            .bits
+            .with(StyleBitField::WritingMode, writing_mode::HORIZONTAL_TB)
+            .with(StyleBitField::TextAlign, text_align::CENTER)
+            .with(StyleBitField::TextAlignLast, text_align_last::AUTO)
+            .with(StyleBitField::TextWrapMode, text_wrap_mode::NOWRAP)
+            .with(StyleBitField::WhiteSpaceCollapse, collapse)
+            .with(StyleBitField::WordBreak, word_break::KEEP_ALL);
+        if values != self.payloads.inherited_values() {
+            self.changed = true;
+            self.payloads.set_inherited_values(values);
+        }
+        let em = self.group::<FontValues>().font_size;
+        self.edit::<FontValues>(|values| {
+            values.line_height = ComputedStyleValueHandle::length(em.to_double());
+            values.resolved_line_height_used = em;
+        });
+        self.edit::<InheritedTextValues>(|values| {
+            values.letter_spacing = crate::css::css_pixels::CssPixels::default();
+            values.letter_spacing_style_value = ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL);
+            values.word_spacing = crate::css::css_pixels::CssPixels::default();
+            values.word_spacing_style_value = ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL);
+            values.text_indent = ComputedTextIndent {
+                length_percentage: ComputedStyleValueHandle::length(0.0),
+                each_line: false,
+                hanging: false,
+            };
+        });
+        self.edit::<SizingValues>(|values| {
+            values.width = ComputedSize::new(
+                ComputedSizeKind::Length,
+                ComputedStyleValueHandle::length(em.to_double()),
+            );
+            values.height = ComputedSize::new(
+                ComputedSizeKind::Length,
+                ComputedStyleValueHandle::length(em.to_double()),
+            );
+        });
+    }
+
     /// Draws text in its color at half its alpha, i.e. `color-mix(in srgb, currentColor 50%, transparent)`, which
     /// reads as a suggestion in light and dark color schemes alike.
     fn fade_text_color(&mut self) {
@@ -377,6 +444,22 @@ impl LayoutStyle {
             self.changed = true;
             self.payloads.set_reset_bits(reset);
         }
+    }
+
+    /// Takes what an element without a box, whose style is `element`, does to its text beyond what the text inherits:
+    /// its text decoration, which propagates to the text, and its unicode-bidi, which affects the text without a box.
+    fn copy_text_effects_of_boxless_element(&mut self, engine: &StyleEngine, element: u64) {
+        use crate::css::computed_values::StyleBitField;
+        let element = engine
+            .style_record_payloads(element)
+            .expect("the style of an element without a box must be live");
+        self.payloads.share_group(
+            element,
+            crate::css::computed_values::StyleGroupIndex::new(group_index::TEXT_RESET),
+        );
+        let bidi = element.reset_bits().get(StyleBitField::UnicodeBidi);
+        self.set_reset_bits(self.payloads.reset_bits().with(StyleBitField::UnicodeBidi, bidi));
+        self.changed = true;
     }
 
     /// The style's reset bits, with the codes of `source`'s position, float and clear.
@@ -555,11 +638,15 @@ impl LayoutStyle {
         kind: AnonymousStyleKind,
         overrides: AnonymousStyleOverrides,
     ) -> Self {
-        let mut style = if kind == AnonymousStyleKind::InlineStyleWrapper {
-            Self::from_record(engine, parent)
-        } else {
-            Self::inherited(engine, parent)
-        };
+        let mut style = Self::inherited(engine, parent);
+        // NB: These can stand in for an element without a box, whose restyle finds what to repaint by comparing the
+        //     longhands of their old and new records.
+        if matches!(
+            kind,
+            AnonymousStyleKind::InlineStyleWrapper | AnonymousStyleKind::TextCombine
+        ) {
+            style.longhand_source = Some(parent);
+        }
         let block_flow = FfiDisplay::outside_and_inside(display_outside::BLOCK, display_inside::FLOW, false);
         match kind {
             AnonymousStyleKind::Wrapper | AnonymousStyleKind::ButtonContentBox => style.set_display(block_flow),
@@ -633,9 +720,33 @@ impl LayoutStyle {
                     target.scroll_padding = source.scroll_padding.clone();
                 });
             }
-            AnonymousStyleKind::InlineStyleWrapper | AnonymousStyleKind::WritingSuggestion => style.set_display(
-                FfiDisplay::outside_and_inside(display_outside::INLINE, display_inside::FLOW, false),
-            ),
+            AnonymousStyleKind::InlineStyleWrapper => {
+                style.set_display(FfiDisplay::outside_and_inside(
+                    display_outside::INLINE,
+                    display_inside::FLOW,
+                    false,
+                ));
+                style.copy_text_effects_of_boxless_element(engine, parent);
+            }
+            AnonymousStyleKind::WritingSuggestion | AnonymousStyleKind::GeneratedImage => {
+                style.set_display(FfiDisplay::outside_and_inside(
+                    display_outside::INLINE,
+                    display_inside::FLOW,
+                    false,
+                ));
+            }
+            AnonymousStyleKind::TextCombine => {
+                style.make_text_combine();
+                // NB: The box of an element paints its decorations across the compositions in it. An element without
+                //     one has nothing else to paint them.
+                if Self::from_record(engine, parent)
+                    .group::<BoxValues>()
+                    .display
+                    .is_contents()
+                {
+                    style.copy_text_effects_of_boxless_element(engine, parent);
+                }
+            }
         }
         if kind == AnonymousStyleKind::WritingSuggestion {
             style.fade_text_color();

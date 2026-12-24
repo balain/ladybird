@@ -6,6 +6,7 @@
 
 use crate::scan;
 use ak::Utf16View;
+use liballocator::Vector;
 use std::ops::Range;
 
 /// A string of code units, in either of the two forms the engine's own strings have: one byte per code unit while
@@ -16,8 +17,8 @@ use std::ops::Range;
 /// Both forms are indexed by code unit, so offsets into a string stay the same when that happens.
 #[derive(Clone, Debug)]
 pub enum CodeUnits {
-    Latin1(Vec<u8>),
-    Utf16(Vec<u16>),
+    Latin1(Vector<u8>),
+    Utf16(Vector<u16>),
 }
 
 /// Where a run of code units is in the input.
@@ -55,21 +56,6 @@ impl From<Utf16View<'_>> for RustFfiHtmlUtf16View {
     }
 }
 
-#[cfg(test)]
-impl RustFfiHtmlUtf16View {
-    /// What a test's stand-in for the host was handed, as text.
-    pub(crate) fn to_test_string(self) -> String {
-        let code_units = if self.length == 0 {
-            Vec::new()
-        } else if !self.latin1.is_null() {
-            Utf16View::Latin1(unsafe { ak::slice_from_raw_parts(self.latin1, self.length) }).to_utf16()
-        } else {
-            unsafe { ak::slice_from_raw_parts(self.utf16, self.length) }.to_vec()
-        };
-        String::from_utf16(&code_units).unwrap()
-    }
-}
-
 /// Whether any code unit is something other than the ASCII whitespace the tree builder ignores for "frameset-ok".
 pub fn contains_non_whitespace(view: Utf16View<'_>) -> bool {
     match view {
@@ -80,28 +66,16 @@ pub fn contains_non_whitespace(view: Utf16View<'_>) -> bool {
 
 impl Default for CodeUnits {
     fn default() -> Self {
-        Self::Latin1(Vec::new())
+        Self::Latin1(Vector::new())
     }
 }
 
 impl From<Utf16View<'_>> for CodeUnits {
     fn from(view: Utf16View<'_>) -> Self {
         match view {
-            Utf16View::Latin1(code_units) => Self::Latin1(code_units.to_vec()),
-            Utf16View::Utf16(code_units) => Self::Utf16(code_units.to_vec()),
+            Utf16View::Latin1(code_units) => Self::Latin1(code_units.into()),
+            Utf16View::Utf16(code_units) => Self::Utf16(code_units.into()),
         }
-    }
-}
-
-impl From<Vec<u8>> for CodeUnits {
-    fn from(code_units: Vec<u8>) -> Self {
-        Self::Latin1(code_units)
-    }
-}
-
-impl From<Vec<u16>> for CodeUnits {
-    fn from(code_units: Vec<u16>) -> Self {
-        Self::Utf16(code_units)
     }
 }
 
@@ -155,25 +129,33 @@ impl CodeUnits {
     }
 
     pub fn insert(&mut self, offset: usize, code_units: Utf16View<'_>) {
+        // NB: Input given as UTF-16, such as a string that a script writes, mostly has only code units that fit in a
+        //     byte, and then stays at a byte each.
+        let fits_in_bytes = |code_units: &[u16]| code_units.iter().all(|&code_unit| code_unit <= 0xFF);
         if self.is_empty() {
             *self = match code_units {
-                Utf16View::Latin1(code_units) => Self::Latin1(code_units.to_vec()),
-                Utf16View::Utf16(code_units) => Self::Utf16(code_units.to_vec()),
+                Utf16View::Utf16(code_units) if fits_in_bytes(code_units) => {
+                    Self::Latin1(code_units.iter().map(|&code_unit| code_unit as u8).collect())
+                }
+                _ => Self::from(code_units),
             };
             return;
         }
         match (&mut *self, code_units) {
             (Self::Latin1(input), Utf16View::Latin1(code_units)) => {
-                input.splice(offset..offset, code_units.iter().copied());
+                input.insert_many(offset, code_units.iter().copied());
+            }
+            (Self::Latin1(input), Utf16View::Utf16(code_units)) if fits_in_bytes(code_units) => {
+                input.insert_many(offset, code_units.iter().map(|&code_unit| code_unit as u8));
             }
             (Self::Utf16(input), Utf16View::Latin1(code_units)) => {
-                input.splice(offset..offset, code_units.iter().copied().map(u16::from));
+                input.insert_many(offset, code_units.iter().copied().map(u16::from));
             }
             (Self::Utf16(input), Utf16View::Utf16(code_units)) => {
-                input.splice(offset..offset, code_units.iter().copied());
+                input.insert_many(offset, code_units.iter().copied());
             }
             (Self::Latin1(input), Utf16View::Utf16(code_units)) => {
-                let mut widened = Vec::with_capacity(input.len() + code_units.len());
+                let mut widened = Vector::with_capacity(input.len() + code_units.len());
                 widened.extend(input[..offset].iter().copied().map(u16::from));
                 widened.extend_from_slice(code_units);
                 widened.extend(input[offset..].iter().copied().map(u16::from));
@@ -187,7 +169,7 @@ impl CodeUnits {
     }
 
     pub const fn new() -> Self {
-        Self::Latin1(Vec::new())
+        Self::Latin1(Vector::new())
     }
 
     pub fn as_slice(&self) -> Utf16View<'_> {
@@ -246,7 +228,7 @@ impl CodeUnits {
                 string.extend(code_units.iter().map(|&code_unit| code_unit as u8));
             }
             (Self::Latin1(string), Utf16View::Utf16(code_units)) => {
-                let mut widened = Vec::with_capacity(string.len() + code_units.len());
+                let mut widened = Vector::with_capacity(string.len() + code_units.len());
                 widened.extend(string.iter().copied().map(u16::from));
                 widened.extend_from_slice(code_units);
                 *self = Self::Utf16(widened);
@@ -326,6 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn utf16_input_stays_narrow_when_every_code_unit_fits() {
+        let mut input = CodeUnits::default();
+        input.append(Utf16View::Utf16(&[0x41, 0xff]));
+        assert!(matches!(input, CodeUnits::Latin1(_)));
+        input.insert(1, Utf16View::Utf16(&[0xe9]));
+        assert!(matches!(input, CodeUnits::Latin1(_)));
+        assert_eq!(input.to_utf16(), [0x41, 0xe9, 0xff]);
+        input.insert(2, Utf16View::Utf16(&[0x100]));
+        assert!(matches!(input, CodeUnits::Utf16(_)));
+        assert_eq!(input.to_utf16(), [0x41, 0xe9, 0x100, 0xff]);
+    }
+
+    #[test]
     fn wide_code_units_widen_the_input_in_place() {
         let mut input = CodeUnits::default();
         input.append(Utf16View::Latin1(b"<p>caf\xe9</p>"));
@@ -359,8 +354,8 @@ mod tests {
 
     #[test]
     fn strings_compare_by_code_unit_whatever_form_they_are_in() {
-        let narrow = CodeUnits::from(b"caf\xe9".to_vec());
-        let wide = CodeUnits::from(code_units("caf\u{e9}"));
+        let narrow = CodeUnits::from(Utf16View::Latin1(b"caf\xe9"));
+        let wide = CodeUnits::from(Utf16View::Utf16(&code_units("caf\u{e9}")));
         assert_eq!(narrow, wide);
         assert_eq!(narrow, "caf\u{e9}");
         assert_ne!(narrow, "cafe");
@@ -369,7 +364,7 @@ mod tests {
 
     #[test]
     fn empty_input_takes_the_form_of_what_it_is_given() {
-        let mut input = CodeUnits::from(Vec::<u16>::new());
+        let mut input = CodeUnits::from(Utf16View::Utf16(&[]));
         input.append(Utf16View::Latin1(b"abc"));
         assert!(matches!(input, CodeUnits::Latin1(_)));
     }

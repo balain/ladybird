@@ -17,6 +17,10 @@
 //     pub(crate), so refining it exposes nothing.
 #![allow(refining_impl_trait)]
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -362,6 +366,12 @@ pub(crate) mod notifications_api;
     not(web_idl_bindings),
     allow(dead_code, reason = "only the generated bindings use the interfaces")
 )]
+pub(crate) mod page;
+#[cfg(not(test))]
+#[cfg_attr(
+    not(web_idl_bindings),
+    allow(dead_code, reason = "only the generated bindings use the interfaces")
+)]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "the bindings call every attribute and operation as one that can throw"
@@ -668,6 +678,11 @@ mod webgl_wire_model;
 //     static library.
 #[cfg(not(test))]
 extern crate libweb_rust;
+
+// NB: Only C++ calls into the client of the ScreenCaptureServer. Linking the crate keeps its extern "C" functions in the
+//     static library.
+#[cfg(not(test))]
+extern crate libscreencapture_rust;
 
 #[cfg(all(not(test), preparsed_ua_stylesheets))]
 #[allow(clippy::all, dead_code, unused_imports)]

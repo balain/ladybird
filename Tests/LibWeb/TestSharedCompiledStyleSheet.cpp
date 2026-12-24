@@ -9,9 +9,10 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
-#include <LibWeb/HTML/HTMLDocument.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Namespace.h>
@@ -19,14 +20,13 @@
 
 static GC::Ref<Web::DOM::Document> create_document()
 {
-    static Web::Platform::FontPlugin font_plugin { false };
     static bool font_plugin_installed = false;
     if (!font_plugin_installed) {
-        Web::Platform::FontPlugin::install(font_plugin);
+        Web::Platform::FontPlugin::install(false);
         font_plugin_installed = true;
     }
     auto* window = &Web::Bindings::create_a_window_for_testing();
-    auto document = Web::HTML::HTMLDocument::create(window->relevant_settings_object().page(), *window);
+    auto document = Web::DOM::Document::create(window->relevant_settings_object().page(), *window);
     document->set_document_type(Web::DOM::Document::Type::HTML);
     document->set_window(*window);
     window->set_associated_document(document);
@@ -92,9 +92,9 @@ TEST_CASE(shared_sheet_contents_are_released_after_the_last_detachment)
     auto document = create_document();
     auto second = append_style(document, "div { color: red; }"_utf16);
     auto sheet_id = last_sheet(document->style_scope()).style_engine_sheet_id();
-    auto host = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
+    auto host = MUST(Web::DOM::create_element(*document, "meter"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->document_element()->append_child(host));
-    auto shadow = MUST(host->attach_shadow({ .mode = Web::Bindings::ShadowRootMode::Open }));
+    auto shadow = host->shadow_root();
     auto third = append_style(document, "div { color: red; }"_utf16, shadow.ptr());
     EXPECT(last_sheet(shadow->style_scope()).shares_compiled_style_sheet());
     EXPECT_EQ(last_sheet(shadow->style_scope()).style_engine_sheet_id(), sheet_id);
@@ -114,7 +114,7 @@ TEST_CASE(shared_sheet_contents_are_released_after_copy_on_write)
     auto second = append_style(document, "div { color: blue; }"_utf16);
     auto& sheet = last_sheet(document->style_scope());
     auto sheet_id = sheet.style_engine_sheet_id();
-    MUST(sheet.insert_rule("span { color: red; }"_utf16, 0));
+    EXPECT(sheet.insert_rule("span { color: red; }"_utf16, 0));
     // The edited sheet no longer shares, and the shared sheet of the original text is kept like any detached one.
     EXPECT(!sheet.shares_compiled_style_sheet());
     EXPECT_NE(sheet.style_engine_sheet_id(), sheet_id);
@@ -132,9 +132,9 @@ TEST_CASE(first_instance_uses_shared_compiled_contents)
     EXPECT(first_sheet.shares_compiled_style_sheet());
     auto sheet_id = first_sheet.style_engine_sheet_id();
 
-    auto host = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
+    auto host = MUST(Web::DOM::create_element(*document, "meter"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->document_element()->append_child(host));
-    auto shadow = MUST(host->attach_shadow({ .mode = Web::Bindings::ShadowRootMode::Open }));
+    auto shadow = host->shadow_root();
     auto second = append_style(document, "div { color: green; }"_utf16, shadow.ptr());
     auto& second_sheet = *sheets_of(shadow->style_scope()).first();
     EXPECT(second_sheet.shares_compiled_style_sheet());
@@ -168,7 +168,7 @@ TEST_CASE(occurrences_share_across_media_and_disabled_changes)
     second_sheet.set_media("screen"_utf16);
     EXPECT_EQ(first_sheet.style_engine_sheet_id(), sheet_id);
     EXPECT_EQ(second_sheet.style_engine_sheet_id(), sheet_id);
-    MUST(first_sheet.insert_rule("span { color: red; }"_utf16, 0));
+    EXPECT(first_sheet.insert_rule("span { color: red; }"_utf16, 0));
     EXPECT(!first_sheet.shares_compiled_style_sheet());
     EXPECT(second_sheet.shares_compiled_style_sheet());
     EXPECT_EQ(second_sheet.style_engine_sheet_id(), sheet_id);

@@ -18,6 +18,7 @@ use libgfx_rust::{AffineTransform, FloatPoint};
 
 use super::context::multiply_transforms;
 use super::drawing_state::DrawingState;
+use crate::css::font_face::resolve_pending_face;
 use crate::html::canvas_rendering_context2d::{CanvasTextAlign, CanvasTextBaseline};
 
 /// A run of the text that one font of the cascade shapes.
@@ -91,7 +92,11 @@ pub(crate) fn shape_text(
 
     let (first_code_point, first_length) = code_point_at(text, 0);
     let mut last_font = fonts
-        .live_font_for_code_point(first_code_point, presentation_at(0, first_code_point, first_length))
+        .live_font_for_code_point(
+            first_code_point,
+            presentation_at(0, first_code_point, first_length),
+            &resolve_pending_face,
+        )
         .into_owned();
     let mut run_start = 0;
     let mut previous_code_point = first_code_point;
@@ -121,7 +126,7 @@ pub(crate) fn shape_text(
             .as_ref()
             .is_some_and(|line| line.level_at(index) != line.level_at(run_start));
         if level_changed || !stays_in_run {
-            let font = fonts.live_font_for_code_point(code_point, presentation);
+            let font = fonts.live_font_for_code_point(code_point, presentation, &resolve_pending_face);
             if level_changed || *font != last_font {
                 add_run(run_start, index, &last_font);
                 last_font = font.into_owned();
@@ -165,9 +170,9 @@ pub(crate) fn path_of_runs(runs: &[ShapedRun]) -> Path {
 /// as tall as the font size, and it's divided at the baseline in the same proportion as the font's ascent and descent.
 pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
     let facts = font.facts();
-    let font_height = facts.ascent + facts.descent;
+    let font_height = facts.metrics.ascent + facts.metrics.descent;
     let ascent = if font_height > 0.0 {
-        facts.pixel_size * facts.ascent / font_height
+        facts.pixel_size * facts.metrics.ascent / font_height
     } else {
         facts.pixel_size / 2.0
     };
@@ -177,8 +182,8 @@ pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
 /// The distance from the alphabetic baseline down to the baseline that textBaseline names, in the metrics of the
 /// first font of the cascade, https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textbaseline
 pub(crate) fn baseline_offset(text_baseline: CanvasTextBaseline, first_font: &FontHandle) -> f32 {
-    let ascent = first_font.facts().ascent;
-    let descent = first_font.facts().descent;
+    let ascent = first_font.facts().metrics.ascent;
+    let descent = first_font.facts().metrics.descent;
     let (em_ascent, em_descent) = em_square_ascent_and_descent(first_font);
     match text_baseline {
         // "The top of the em square"

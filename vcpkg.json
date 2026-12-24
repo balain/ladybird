@@ -100,19 +100,12 @@
     {
       "name": "libwebp",
       "features": [
-        "anim",
         "libwebpmux",
         "simd"
       ]
     },
     "libyuv",
     "llvm-libc",
-    {
-      "name": "mimalloc",
-      "features": [
-        "secure"
-      ]
-    },
     "openssl",
     "pdfjs",
     {
@@ -191,7 +184,6 @@
       "name": "sdl3",
       "default-features": false
     },
-    "simdjson",
     "simdutf",
     {
       "name": "skia",
@@ -236,12 +228,6 @@
       ]
     },
     "sqlite3",
-    {
-      "name": "tiff",
-      "features": [
-        "zstd"
-      ]
-    },
     {
       "name": "vulkan",
       "platform": "linux | bsd | android"
@@ -418,10 +404,6 @@
       "$comment": "md4c 0.6.0 is incompatible with the pinned Qt 6.10.0 Markdown importer."
     },
     {
-      "name": "mimalloc",
-      "version": "2.2.7#5"
-    },
-    {
       "name": "nghttp2",
       "version": "1.71.0#0"
     },
@@ -454,10 +436,6 @@
       "version": "3.4.20#0"
     },
     {
-      "name": "simdjson",
-      "version": "5.1.1#0"
-    },
-    {
       "name": "simdutf",
       "version": "9.5.0#0"
     },
@@ -472,10 +450,6 @@
     {
       "name": "sqlite3",
       "version": "3.54.1#0"
-    },
-    {
-      "name": "tiff",
-      "version": "4.7.2#0"
     },
     {
       "name": "vcpkg-tool-meson",

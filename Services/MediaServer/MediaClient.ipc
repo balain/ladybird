@@ -6,13 +6,8 @@
 
 endpoint MediaClient
 {
-    file_media_support_reported(u64 request_id, Media::MediaSupportInfo info) =|
-    decoder_capabilities_reported(u64 request_id, Optional<Media::DecoderCapabilities> capabilities) =|
-    audio_data_decoded(u64 request_id, u32 sample_rate, u32 channel_count, u64 frame_count, Core::AnonymousBuffer planar_samples) =|
-    audio_data_decode_failed(u64 request_id, Media::DecoderError error) =|
-    // The data of the frames follows their order in the buffer. There are no frames if the media has no video track
-    // that can be read.
-    video_frames_demuxed(u64 request_id, Media::CodecID codec_id, Vector<u64> frame_sizes, Vector<AK::Duration> frame_durations, Vector<bool> frame_keyframe_flags, Core::AnonymousBuffer frame_data) =|
+    // The first message, sent once the server has taken up the client.
+    server_started() =|
 
     media_stream_data_requested(u64 stream_id, Optional<u64> offset) =|
 
@@ -22,7 +17,6 @@ endpoint MediaClient
     playback_session_media_stream_source_failed(u64 session_id, u64 stream_id, Media::DecoderError error) =|
     playback_session_duration_changed(u64 session_id, AK::Duration duration) =|
     playback_session_debug_info_reported(u64 session_id, Media::PlaybackDebugInfo info) =|
-    playback_session_seek_decided(u64 session_id, u64 seek_request_id, Media::SeekDecision decision) =|
     playback_session_state_changed(u64 session_id, u64 applied_seek_request_id, Media::PlaybackState state, bool is_playing, Media::AvailableData available_data, bool playback_state_is_settled, AK::Duration current_time) =|
     playback_session_media_stream_scan_state_changed(u64 session_id, u64 stream_id, Media::DemuxerScanState scan_state) =|
     playback_session_error(u64 session_id, Media::DecoderError error) =|
@@ -34,10 +28,12 @@ endpoint MediaClient
     // The video that the source is given can't be decoded until it includes a keyframe.
     playback_session_live_source_keyframe_needed(u64 session_id, u64 source_id) =|
 
+    audio_encoder_refused(u64 encoder_id) =|
+
+    // An encoder sends its frames in order. It may drop a picture to meet its bitrate.
+    video_encoder_frame_encoded(u64 encoder_id, bool is_keyframe, MonotonicTime captured_at, ByteBuffer data) =|
+
     source_buffer_duration_received(u64 session_id, u64 source_buffer_id, double duration) =|
     source_buffer_first_initialization_segment_received(u64 session_id, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Vector<Media::Track> text_tracks) =|
     source_buffer_coded_frames_processed(u64 session_id, u64 source_buffer_id, AK::Duration group_end_timestamp) =|
-    source_buffer_append_completed(u64 session_id, u64 source_buffer_id, u64 append_generation, Media::MediaSourceExtensions::PublishedState state) =|
-    source_buffer_append_failed(u64 session_id, u64 source_buffer_id, u64 append_generation, Media::MediaSourceExtensions::PublishedState state) =|
-    source_buffer_removal_completed(u64 session_id, u64 source_buffer_id, Media::MediaSourceExtensions::PublishedState state) =|
 }

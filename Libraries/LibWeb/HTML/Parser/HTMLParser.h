@@ -46,8 +46,7 @@ HTMLParser* rust_html_active_parser(DOM::Document const&);
 
 extern "C" {
 void web_html_parser_did_run(DOM::Document&);
-void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool parsing_fragment, bool has_disabled_attribute);
-void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
+void web_html_parser_did_create_media_element(HTMLMediaElement&);
 }
 
 // An HTML parser, which Rust/src/html/parser.rs lays out and allocates.
@@ -80,8 +79,6 @@ public:
     // subset.
     static bool try_parse_document_fast(DOM::Document&, Utf16View);
 
-    bool streaming_body_is_exhausted() const;
-
     void set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots);
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parser-sanitizer-configuration
@@ -102,8 +99,6 @@ public:
 
 private:
     friend void web_html_parser_did_run(DOM::Document&);
-    friend void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool, bool);
-    friend void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
 
     // The badge that the functions above that set up the C++ state of nodes for the parser show.
     static Badge<HTMLParser> badge() { return {}; }

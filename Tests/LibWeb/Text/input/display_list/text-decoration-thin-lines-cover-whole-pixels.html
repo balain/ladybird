@@ -11,8 +11,16 @@
 <p><span style="text-decoration: underline double">double</span></p>
 <p><span style="text-decoration: underline dotted">dotted</span></p>
 <p><span style="text-decoration: underline dashed">dashed</span></p>
+<p><span style="font-size: 16px; text-decoration: underline auto">solid</span></p>
+<p><span style="font-size: 16px; text-decoration: underline double auto">double</span></p>
+<p><span style="text-decoration: underline wavy">wavy</span></p>
 <script>
     test(() => {
-        println(internals.dumpDisplayList());
+        const displayList = internals.dumpDisplayList();
+        internals.setDevicePixelRatio(0.4);
+        const scaledDownDisplayList = internals.dumpDisplayList();
+        internals.setDevicePixelRatio(1);
+        println(displayList);
+        println(scaledDownDisplayList);
     });
 </script>

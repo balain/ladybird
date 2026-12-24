@@ -248,3 +248,43 @@ test("a non-ASCII code unit cannot match an ASCII class through its low byte", (
         }
     }
 });
+
+test("an ASCII class selects the first matching lane across all high nibbles", () => {
+    const member = /[\x01\x11!1AQaq]/;
+    const nonMember = /[^\x01\x11!1AQaq]/;
+    for (let i = 0; i < 16; ++i) {
+        const unit = String.fromCharCode(16 * i + 1);
+        const text = "0".repeat(i) + unit + "A".repeat(17);
+        expect(member.exec(text).index).toBe(i < 8 ? i : i + 1);
+        const complement = "a".repeat(i) + unit + "\u0101".repeat(17);
+        expect(nonMember.exec(complement).index).toBe(i < 8 ? i + 1 : i);
+    }
+});
+
+test("a single character class updates legacy properties only on success", () => {
+    const pattern = /[,;]/;
+    /(old)/.exec("old");
+    expect(pattern.test("nothing")).toBeFalse();
+    expect(RegExp.$1).toBe("old");
+    expect(pattern.test("🦉;after")).toBeTrue();
+    expect(pattern.test("nothing")).toBeFalse();
+    expect(RegExp.$1).toBe("");
+    expect(RegExp.lastMatch).toBe(";");
+    expect(RegExp.leftContext).toBe("🦉");
+    expect(RegExp.rightContext).toBe("after");
+    expect(pattern.exec("x,y").index).toBe(1);
+
+    expect(/[,;]/y.exec("x,y")).toBeNull();
+    expect(/[^,;]/u.exec("🐝")[0]).toBe("🐝");
+    expect(/(x)?[,;]/.exec(";")[1]).toBeUndefined();
+    expect(/(x)?[,;]/.exec("x;")[1]).toBe("x");
+});
+
+test("a global character class searches from lastIndex in code units", () => {
+    const pattern = /[,;]/g;
+    pattern.lastIndex = 1;
+    expect(pattern.exec(",🦉;").index).toBe(3);
+    expect(pattern.lastIndex).toBe(4);
+    expect(pattern.test(",🦉;")).toBeFalse();
+    expect(pattern.lastIndex).toBe(0);
+});

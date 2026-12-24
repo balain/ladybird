@@ -127,10 +127,10 @@ impl ReplacedContentStyle {
         let (average_advance, maximum_advance) = match input {
             ReplacedContentInput::Input {
                 is_text_entry: true, ..
-            } => style
-                .font()
-                .first_available_font()
-                .map_or((0.0, 0.0), |font| font.facts().character_advances),
+            } => style.font().first_available_font().map_or((0.0, 0.0), |font| {
+                let metrics = &font.facts().metrics;
+                (metrics.average_character_advance, metrics.maximum_character_advance)
+            }),
             _ => (0.0, 0.0),
         };
         Self {
@@ -595,14 +595,12 @@ pub(crate) fn node_can_position_leading_abspos_children(data: &impl NodeShape) -
 
 /// The tree builder can leave inline-level abspos boxes before the first block.
 /// Their markers still form the first line for static positioning and propagation.
-pub(super) fn node_is_leading_static_position_marker(
-    parent: &impl NodeShape,
-    style: Option<ComputedValuesView<'_>>,
-) -> bool {
-    style.is_some_and(|style| {
-        style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
-    }) && !has_flag(parent, NodeFlag::ChildrenAreInline)
-        && node_can_position_leading_abspos_children(parent)
+pub(super) fn node_positions_leading_static_markers(parent: &impl NodeShape) -> bool {
+    !has_flag(parent, NodeFlag::ChildrenAreInline) && node_can_position_leading_abspos_children(parent)
+}
+
+pub(super) fn style_is_inline_level_abspos(style: ComputedValuesView<'_>) -> bool {
+    style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
 }
 
 pub(crate) fn node_can_have_children(data: &impl NodeShape) -> bool {
@@ -841,6 +839,17 @@ pub(crate) fn has_element_fact(data: &NodeData, fact: ElementFact) -> bool {
     data.element_facts.get() & fact as u8 != 0
 }
 
+/// Whether an anonymous box in `style`, whose parent has `parent_style`, is that of a horizontal-in-vertical composition.
+/// Every other anonymous box has the writing mode of its parent.
+// NB: The parent's text-combine-upright doesn't tell: the composition can be of the text of an element without a box.
+pub(crate) fn anonymous_box_holds_composition(
+    style: crate::layout::ComputedValuesView<'_>,
+    parent_style: crate::layout::ComputedValuesView<'_>,
+) -> bool {
+    use crate::css::css_enums::writing_mode;
+    style.writing_mode() == writing_mode::HORIZONTAL_TB && parent_style.writing_mode() != writing_mode::HORIZONTAL_TB
+}
+
 /// The flags a row of `kind` is built with, from its node's published construction facts.
 pub(crate) fn construction_flags(kind: NodeKind, is_anonymous: bool, construction_facts: u32) -> u32 {
     use crate::css::style::bridge::element_construction_fact as fact;
@@ -950,6 +959,13 @@ pub(crate) fn kind_is_text(kind: NodeKind) -> bool {
 pub(crate) fn kind_and_style_make_scroll_container(kind: NodeKind, style: Option<ComputedValuesView<'_>>) -> bool {
     if kind == NodeKind::Viewport {
         return true;
+    }
+    // https://drafts.csswg.org/css-overflow-3/#overflow-control
+    // Applies to: block containers, flex containers, grid containers
+    // NB: A replaced box only clips its content where its overflow is not visible, as if it were clip. This matches
+    //     other engines. See https://github.com/w3c/csswg-drafts/issues/7435.
+    if kind_is_replaced_box(kind) {
+        return false;
     }
     style.is_some_and(style_makes_scroll_container)
 }
@@ -1088,12 +1104,24 @@ impl<'pass> NodeFacts<'pass> {
         }
     }
 
+    pub(super) fn node(&self) -> Node {
+        self.node
+    }
+
     pub(super) fn data(&self) -> &'pass NodeData {
         self.data
     }
 
     pub(super) fn style_view(&self) -> Option<ComputedValuesView<'pass>> {
         self.style
+    }
+
+    pub(super) fn insets_use_anchor_functions(&self) -> bool {
+        // The row describes the installed style. A position option can supply different insets.
+        if self.pass.lays_out_with_position_option() {
+            return self.style.is_some_and(style_insets_use_anchor_functions);
+        }
+        has_flag(self.data(), NodeFlag::InsetsUseAnchorFunctions)
     }
 
     /// The writing mode of the box's parent box, which it lays out its contents in if it has another one.
@@ -1132,6 +1160,16 @@ impl<'pass> NodeFacts<'pass> {
     #[inline]
     fn may_have_replaced_content_facts(&self) -> bool {
         node_may_have_replaced_content_facts(self.data()) || self.pass.has_replaced_content_facts(self.node)
+    }
+
+    /// Replaced content facts cover natural sizes, size containment and compressible controls
+    /// other than selects. A select can also reserve room for its chevron. A preferred aspect
+    /// ratio can transfer a size or a limit from the block axis.
+    pub(crate) fn content_inline_sizes_follow_measurement(&self) -> bool {
+        !self.may_have_replaced_content_facts()
+            && !self.is_select_box()
+            && !self.is_drop_down_select_box()
+            && !self.style().box_values().aspect_ratio.has_preferred_ratio
     }
 
     #[inline]
@@ -1178,6 +1216,17 @@ impl<'pass> NodeFacts<'pass> {
             && style_has_inline_size_containment(style)
         {
             apply_inline_size_containment(&mut facts, style);
+        }
+        // NB: A last remembered size the box is sized by replaces its natural size the way an explicit intrinsic inner
+        //     size does, but it lives with the element instead of its style.
+        if self.data().kind.get() != NodeKind::SVGImageBox {
+            let (width, height) = self.physical_last_remembered_size_in_use();
+            if width.is_some() || height.is_some() {
+                let size = &mut facts.auto_content_size;
+                size.width = width.or(size.width);
+                size.height = height.or(size.height);
+                size.aspect_ratio = None;
+            }
         }
         facts
     }
@@ -1399,8 +1448,8 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     pub(super) fn is_leading_static_position_marker(&self) -> bool {
-        self.parent_data()
-            .is_some_and(|parent| node_is_leading_static_position_marker(parent, self.style))
+        self.style.is_some_and(style_is_inline_level_abspos)
+            && self.parent_data().is_some_and(node_positions_leading_static_markers)
     }
 
     pub(crate) fn is_fixed_position(&self) -> bool {
@@ -1455,10 +1504,12 @@ impl<'pass> NodeFacts<'pass> {
             return false;
         }
         let data = self.data();
-        let Some(parent) = self.parent_data() else {
+        let parent = data.parent.get();
+        if parent.is_invalid() {
             return false;
-        };
-        let parent_is_inline_flow = self.parent_computed_values_view_if_styled().is_some_and(|style| {
+        }
+        let (parent, parent_style) = self.pass.row_and_style(parent);
+        let parent_is_inline_flow = parent_style.is_some_and(|style| {
             let display = style.display();
             display.is_inline_outside() && display.is_flow_inside()
         });
@@ -1544,8 +1595,12 @@ impl<'pass> NodeFacts<'pass> {
         has_flag(self.data(), NodeFlag::Anonymous)
     }
 
+    pub(crate) fn is_anonymous_box(&self) -> bool {
+        self.is_anonymous() && !self.is_generated_for_pseudo_element()
+    }
+
     pub(crate) fn is_anchor_candidate(&self) -> bool {
-        self.pass.arena().node_is_anchor_candidate(self.node)
+        self.pass.arena().node_is_anchor_candidate(self.node, self.data())
     }
 
     pub(crate) fn can_have_children(&self) -> bool {
@@ -1732,17 +1787,85 @@ impl<'pass> NodeFacts<'pass> {
             && !(self.data().kind.get() == NodeKind::TextInputBox && self.replaced_content().is_sized_by_its_fields)
     }
 
+    /// https://drafts.csswg.org/css-sizing-4/#explicit-intrinsic-inner-size
+    /// The explicit intrinsic inner width of the box in the frame, if it has one.
+    pub(crate) fn explicit_intrinsic_inner_width(&self) -> Option<CssPixels> {
+        let (width, height) = self.physical_explicit_intrinsic_inner_size();
+        if self.pass.frame.is_transposed() { height } else { width }
+    }
+
+    /// https://drafts.csswg.org/css-sizing-4/#explicit-intrinsic-inner-size
+    /// The explicit intrinsic inner height of the box in the frame, if it has one.
+    pub(crate) fn explicit_intrinsic_inner_height(&self) -> Option<CssPixels> {
+        let (width, height) = self.physical_explicit_intrinsic_inner_size();
+        if self.pass.frame.is_transposed() { width } else { height }
+    }
+
+    /// The explicit intrinsic inner width and height of the box, if it has them.
+    fn physical_explicit_intrinsic_inner_size(&self) -> (Option<CssPixels>, Option<CssPixels>) {
+        let Some(style) = node_style_view(self.data()) else {
+            return (None, None);
+        };
+        let width = style
+            .contain_intrinsic_width_has_length()
+            .then(|| CssPixels::nearest_value_for(style.contain_intrinsic_width_px()));
+        let height = style
+            .contain_intrinsic_height_has_length()
+            .then(|| CssPixels::nearest_value_for(style.contain_intrinsic_height_px()));
+        let (remembered_width, remembered_height) = self.physical_last_remembered_size_in_use();
+        (remembered_width.or(width), remembered_height.or(height))
+    }
+
+    /// The width and height of the last remembered size of the box's element that stand for its explicit intrinsic
+    /// inner size.
+    fn physical_last_remembered_size_in_use(&self) -> (Option<CssPixels>, Option<CssPixels>) {
+        let Some(style) = node_style_view(self.data()) else {
+            return (None, None);
+        };
+        let (width_has_auto, height_has_auto) = (
+            style.contain_intrinsic_width_has_auto(),
+            style.contain_intrinsic_height_has_auto(),
+        );
+        // https://drafts.csswg.org/css-sizing-4/#valdef-contain-intrinsic-width-auto-none
+        // "If the element has a last remembered size and is currently skipping its contents, its explicit intrinsic
+        //  inner size in the corresponding axis is the last remembered size in that axis."
+        if !(width_has_auto || height_has_auto)
+            || self.data().generated_for.get() != 0
+            || style.content_visibility() != crate::css::css_enums::content_visibility::HIDDEN
+            || !style_has_size_containment(style)
+        {
+            return (None, None);
+        }
+        let arena = self.pass.arena();
+        let Some(remembered) = arena
+            .dom_node_style_node(self.node)
+            .and_then(|element| arena.last_remembered_size(element))
+        else {
+            return (None, None);
+        };
+        // NB: The last remembered size is logical, in the element's own writing mode.
+        let (width, height) = if style.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB {
+            (remembered.inline_size, remembered.block_size)
+        } else {
+            (remembered.block_size, remembered.inline_size)
+        };
+        (width.filter(|_| width_has_auto), height.filter(|_| height_has_auto))
+    }
+
     /// Whether containment sizes the box's inline axis from an explicit intrinsic inner size.
     fn has_explicit_contained_inline_size(&self) -> bool {
-        node_style_view(self.data()).is_some_and(|style| {
-            let is_horizontal = style.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB;
-            (style_has_size_containment(style) || style_has_inline_size_containment(style))
-                && if is_horizontal {
-                    style.contain_intrinsic_width_has_length()
-                } else {
-                    style.contain_intrinsic_height_has_length()
-                }
-        })
+        let Some(style) = node_style_view(self.data()) else {
+            return false;
+        };
+        if !style_has_size_containment(style) && !style_has_inline_size_containment(style) {
+            return false;
+        }
+        let (width, height) = self.physical_explicit_intrinsic_inner_size();
+        if style.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB {
+            width.is_some()
+        } else {
+            height.is_some()
+        }
     }
 
     pub(crate) fn node_has_size_containment(&self) -> bool {
@@ -1813,8 +1936,15 @@ impl<'pass> NodeFacts<'pass> {
         self.is_scroll_container()
     }
 
+    /// Whether the overflow values of the box make it a scroll container, as layout sizes it: by its computed overflow,
+    /// which includes a replaced box that only clips its content.
+    /// NB: The automatic minimum size of a flex or grid item depends on the computed overflow, also for a replaced box.
+    ///     This matches other engines.
     pub(crate) fn is_scroll_container(&self) -> bool {
-        kind_and_style_make_scroll_container(self.data().kind.get(), self.computed_values_view_if_styled())
+        self.data().kind.get() == NodeKind::Viewport
+            || self
+                .computed_values_view_if_styled()
+                .is_some_and(style_makes_scroll_container)
     }
 
     pub(crate) fn display(&self) -> crate::layout::FfiDisplay {
@@ -2059,6 +2189,14 @@ mod node_facts_tests {
         };
         let checkbox = super::replaced_content_facts(NodeKind::BlockContainer, primitive_style, checkbox_input);
         assert!(checkbox.default_preferred_width.is_none());
+        for kind in [NodeKind::CheckBox, NodeKind::RadioButton, NodeKind::BlockContainer] {
+            for style in [horizontal_style(), primitive_style] {
+                assert_eq!(
+                    super::replaced_content_facts(kind, style, checkbox_input),
+                    super::replaced_content_facts(kind, style, ReplacedContentInput::None),
+                );
+            }
+        }
     }
 
     #[test]

@@ -51,7 +51,6 @@ use libgc_api::capi::GCHeap;
 use libgc_api::cell::{CELL_KIND_OTHER, CELL_STATE_LIVE};
 use libgc_api::layout::CELL_IDENTITY_HASH_STATE_OFFSET;
 
-use super::attr::AttrCore;
 use super::element_core::ElementCore;
 use super::event_target::EventTargetCore;
 use super::event_target::EventTargetDataField;
@@ -320,30 +319,11 @@ pub struct CharacterDataPrefix {
     pub(super) core: CharacterDataCore,
 }
 
-/// The start of every DOM::Text node, which keeps the rest of its state in the TextCore of its rare data.
+/// The start of every DOM::Text node, which keeps the rest of its state in its extras, see rare_extras.rs.
+#[derive(Trace)]
 #[repr(C)]
 pub struct TextPrefix {
     pub(super) character_data: CharacterDataPrefix,
-}
-
-// SAFETY: Traces the fields of the prefix, and the TextCore in the node's rare data, which lives as long as the node.
-unsafe impl Trace for TextPrefix {
-    #[inline(always)]
-    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
-        self.character_data.trace(visitor);
-        // SAFETY: The prefix is that of a Text node, whose rare data is a DOM::Text::RareData.
-        if let Some(core) = unsafe { self.character_data.node.rare_data.text_core() } {
-            core.trace(visitor);
-        }
-    }
-}
-
-/// The start of every DOM::Attr node.
-#[derive(Trace)]
-#[repr(C)]
-pub struct AttrPrefix {
-    pub(super) node: NodePrefix,
-    pub(super) core: AttrCore,
 }
 
 /// The start of every DOM::DocumentFragment.
@@ -482,7 +462,7 @@ impl NodePrefix {
 }
 
 impl ParentNodePrefix {
-    /// The prefix of a new ParentNode that starts with `node`, as the constructor of DOM::ParentNode makes it.
+    /// The prefix of a new ParentNode that starts with `node`.
     #[inline(always)]
     pub(super) fn new(node: NodePrefix) -> Self {
         Self { node }
@@ -697,12 +677,16 @@ impl HTMLElementPrefix {
             .set(if value { state | mask } else { state & !mask });
     }
 
-    /// HTML::HTMLElement::content_editable_state(), a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
-    /// contenteditable attribute changes, and Rust reads.
+    /// The state of the contenteditable attribute, a CONTENT_EDITABLE_STATE_* number.
     /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
     #[inline(always)]
     pub(crate) fn content_editable_state(&self) -> u8 {
         self.element.html_element_state.get() & HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK
+    }
+
+    pub(crate) fn set_content_editable_state(&self, content_editable_state: u8) {
+        let state = self.element.html_element_state.get() & !HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK;
+        self.element.html_element_state.set(state | content_editable_state);
     }
 
     /// The click in progress flag, which only Rust reads and writes.
@@ -856,15 +840,14 @@ const _: () = assert!(
 const _: () = assert!(size_of::<ParentNodePrefix>() == 96);
 const _: () = assert!(size_of::<CharacterDataPrefix>() == 104 && offset_of!(CharacterDataPrefix, core) == 96);
 const _: () = assert!(size_of::<TextPrefix>() == 104);
-const _: () = assert!(size_of::<AttrPrefix>() == 120 && offset_of!(AttrPrefix, core) == 96);
 const _: () = assert!(
     size_of::<DocumentFragmentPrefix>() == 120
         && offset_of!(DocumentFragmentPrefix, tree_versions) == 96
         && offset_of!(DocumentFragmentPrefix, core) == 112
 );
-const _: () = assert!(size_of::<ShadowRootPrefix>() == 176 && offset_of!(ShadowRootPrefix, core) == 120);
+const _: () = assert!(size_of::<ShadowRootPrefix>() == 216 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 392
+    size_of::<DocumentPrefix>() == 552
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );

@@ -11,8 +11,9 @@ use super::arcs;
 use crate::geometry::FloatPoint;
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
+use liballocator::Vector;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, liballocator::Element)]
 #[repr(u8)]
 pub enum PathVerb {
     Move = 0,
@@ -102,9 +103,9 @@ impl PathElement {
 
 #[derive(Clone, Debug)]
 pub struct PathGeometry {
-    verbs: Vec<PathVerb>,
-    points: Vec<FloatPoint>,
-    conic_weights: Vec<f32>,
+    verbs: Vector<PathVerb>,
+    points: Vector<FloatPoint>,
+    conic_weights: Vector<f32>,
     fill_rule: WindingRule,
     has_only_finite_points: bool,
 
@@ -127,9 +128,9 @@ impl Default for PathGeometry {
 impl PathGeometry {
     pub fn new() -> Self {
         Self {
-            verbs: Vec::new(),
-            points: Vec::new(),
-            conic_weights: Vec::new(),
+            verbs: Vector::new(),
+            points: Vector::new(),
+            conic_weights: Vector::new(),
             fill_rule: WindingRule::Nonzero,
             has_only_finite_points: true,
             has_current_point: false,
@@ -161,6 +162,15 @@ impl PathGeometry {
     /// contains no point. It still remembers its operations, so that drawing can continue from it.
     pub fn has_geometry(&self) -> bool {
         self.has_only_finite_points && !self.verbs.is_empty()
+    }
+
+    /// The verbs, points and conic weights of the contours that the path draws, which are none if it has no geometry.
+    pub fn contours(&self) -> (&[PathVerb], &[FloatPoint], &[f32]) {
+        if self.has_geometry() {
+            (&self.verbs, &self.points, &self.conic_weights)
+        } else {
+            (&[], &[], &[])
+        }
     }
 
     /// Whether the path has no current point.
@@ -301,6 +311,16 @@ impl PathGeometry {
         self.push_point(control);
         self.push_point(point);
         self.conic_weights.push(weight);
+    }
+
+    /// Append two conics with the same non-unit weight to the current contour.
+    pub(super) fn contour_conic_pair(&mut self, points: [FloatPoint; 4], weight: f32) {
+        debug_assert_ne!(weight, 1.0);
+        self.start_contour_for_segment();
+        self.verbs.extend_from_slice(&[PathVerb::Conic; 2]);
+        self.has_only_finite_points &= points.into_iter().all(is_finite_point);
+        self.points.extend_from_slice(&points);
+        self.conic_weights.extend_from_slice(&[weight; 2]);
     }
 
     pub fn contour_cubic_to(&mut self, control1: FloatPoint, control2: FloatPoint, point: FloatPoint) {
@@ -469,9 +489,9 @@ impl PathGeometry {
     /// Makes a path from contours that a decoder checked: each verb has its points and weights, and
     /// every point is finite.
     pub(super) fn from_checked_contours(
-        verbs: Vec<PathVerb>,
-        points: Vec<FloatPoint>,
-        conic_weights: Vec<f32>,
+        verbs: Vector<PathVerb>,
+        points: Vector<FloatPoint>,
+        conic_weights: Vector<f32>,
         fill_rule: WindingRule,
     ) -> Self {
         let mut geometry = Self {

@@ -9,7 +9,6 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
-use core::ptr::NonNull;
 
 use ak::Span;
 use libjs_rust::api::NAMES;
@@ -32,7 +31,13 @@ use crate::dom::custom_event::create_trusted_custom_event;
 use crate::dom::dom_token_list::DOMTokenList;
 use crate::file_api::file_list::FileList;
 use crate::html::html_all_collection::HTMLAllCollection;
+use crate::html::navigable::CppBrowsingContext;
 use crate::infra::json::utf16_string_of_utf8;
+use crate::webdriver::commands::active_document;
+use crate::webdriver::element_references::{
+    SHADOW_ROOT_IDENTIFIER, WEB_ELEMENT_IDENTIFIER, get_a_known_element, get_a_known_shadow_root, is_detached,
+    is_stale, reference_object,
+};
 
 /// The JSON value that C++ builds as this appends its parts, a WebDriver::JSONBuilder in
 /// Libraries/LibWeb/WebDriver/JSON.cpp, which C++ lends for the call.
@@ -77,6 +82,43 @@ pub(crate) enum ErrorCode {
     UnknownError,
     UnsupportedOperation,
     InvalidSelector,
+    NoSuchElement,
+    NoSuchNode,
+    NoSuchShadowRoot,
+    StaleElementReference,
+    DetachedShadowRoot,
+    NoSuchWindow,
+    ElementNotInteractable,
+    MoveTargetOutOfBounds,
+    UnknownCommand,
+    ElementClickIntercepted,
+    InvalidElementState,
+    ScriptTimeoutError,
+}
+
+/// An error of an algorithm, https://w3c.github.io/webdriver/#dfn-error
+pub(crate) struct WebDriverError {
+    code: ErrorCode,
+    message: String,
+}
+
+impl WebDriverError {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Fills the slot, which C++ takes the error from.
+    pub(crate) fn set_in(&self, slot: &ErrorSlot) {
+        // SAFETY: The slot is live for the call.
+        unsafe { web_webdriver_set_error(slot, self.code, Span::new(self.message.as_bytes())) };
+    }
 }
 
 /// The kinds of WebDriver::JSONNode, in Libraries/LibWeb/WebDriver/JSON.cpp.
@@ -114,45 +156,9 @@ unsafe extern "C" {
         string: Span<'_, u8>,
     );
     pub(crate) fn web_webdriver_set_error(error: &ErrorSlot, code: ErrorCode, message: Span<'_, u8>);
-    fn web_webdriver_json_append_element_reference(
-        builder: &JsonBuilder,
-        error: &ErrorSlot,
-        browsing_context: *mut c_void,
-        element: *mut c_void,
-    ) -> bool;
-    fn web_webdriver_json_append_shadow_root_reference(
-        builder: &JsonBuilder,
-        error: &ErrorSlot,
-        browsing_context: *mut c_void,
-        shadow_root: *mut c_void,
-    ) -> bool;
-    fn web_webdriver_json_append_window_proxy_reference(
-        builder: &JsonBuilder,
-        error: &ErrorSlot,
-        window_proxy: *mut c_void,
-    ) -> bool;
-    fn web_webdriver_get_known_element(
-        error: &ErrorSlot,
-        browsing_context: *mut c_void,
-        reference: Span<'_, u8>,
-    ) -> *mut c_void;
-    fn web_webdriver_get_known_shadow_root(
-        error: &ErrorSlot,
-        browsing_context: *mut c_void,
-        reference: Span<'_, u8>,
-    ) -> *mut c_void;
-    fn web_webdriver_deserialize_web_frame_or_window(
-        error: &ErrorSlot,
-        reference: Span<'_, u8>,
-        is_window: bool,
-    ) -> *mut c_void;
+    fn web_webdriver_json_append_window_proxy_reference(builder: &JsonBuilder, window_proxy: *mut c_void) -> bool;
+    fn web_webdriver_window_proxy_with_handle(handle: Span<'_, u8>, is_window: bool) -> *mut c_void;
 }
-
-/// https://w3c.github.io/webdriver/#dfn-web-element-identifier
-const WEB_ELEMENT_IDENTIFIER: &str = "element-6066-11e4-a52e-4f735466cecf";
-
-/// https://w3c.github.io/webdriver/#dfn-shadow-root-identifier
-const SHADOW_ROOT_IDENTIFIER: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 
 /// https://w3c.github.io/webdriver/#dfn-web-window-identifier
 const WEB_WINDOW_IDENTIFIER: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
@@ -195,10 +201,7 @@ pub(crate) fn json_node_steps<F: FnMut(&[JsonNode<'_>])>(steps: &mut F) -> (*mut
     (core::ptr::from_mut(steps).cast(), run_steps::<F>)
 }
 
-/// An algorithm that failed, whose error is in the error slot.
-pub(crate) struct Failed;
-
-pub(crate) type WebDriverResult<T> = Result<T, Failed>;
+pub(crate) type WebDriverResult<T> = Result<T, WebDriverError>;
 
 /// The arguments of a script, which JSON deserialize made, and which the script is executed with.
 #[derive(Trace)]
@@ -212,35 +215,29 @@ impl EmbedderValue for ScriptArguments {
     const CLASS: &'static EmbedderClass<Self> = &SCRIPT_ARGUMENTS_CLASS;
 }
 
-/// The session state that the algorithms run with: the current browsing context, and the slot for their error.
+fn script_returned_an_error() -> WebDriverError {
+    WebDriverError::new(ErrorCode::JavascriptError, "Script returned an error")
+}
+
+/// The session state that the algorithms run with: the current browsing context.
 pub(crate) struct Session<'a> {
     vm: &'a Vm,
-    browsing_context: *mut c_void,
-    error: &'a ErrorSlot,
+    browsing_context: CppBrowsingContext,
     seen: MarkedVec<'a, Gc<Object>>,
 }
 
 impl<'a> Session<'a> {
-    /// # Safety
-    ///
-    /// `browsing_context` must be a live HTML::BrowsingContext, which outlives the session.
-    pub(crate) unsafe fn new(vm: &'a Vm, browsing_context: *mut c_void, error: &'a ErrorSlot) -> Self {
+    pub(crate) fn new(vm: &'a Vm, browsing_context: CppBrowsingContext) -> Self {
         Self {
             vm,
             browsing_context,
-            error,
             seen: MarkedVec::new(vm),
         }
     }
 
-    fn fail(&self, code: ErrorCode, message: &str) -> Failed {
-        // SAFETY: The slot is live for the call.
-        unsafe { web_webdriver_set_error(self.error, code, Span::new(message.as_bytes())) };
-        Failed
-    }
-
-    fn script_returned_an_error(&self) -> Failed {
-        self.fail(ErrorCode::JavascriptError, "Script returned an error")
+    fn append_reference_object(&self, builder: &JsonBuilder, node: DomNode) -> WebDriverResult<()> {
+        reference_object(self.vm, &self.browsing_context, node)?.append_to(builder);
+        Ok(())
     }
 
     /// https://w3c.github.io/webdriver/#dfn-json-clone
@@ -295,10 +292,10 @@ impl<'a> Session<'a> {
         // AD-HOC: BigInt and Symbol not mentioned anywhere in the WebDriver spec, as it references ES5.
         //         It assumes that all primitives are handled above, and the value is an object for the remaining steps.
         if value.is_bigint() {
-            return Err(self.fail(ErrorCode::JavascriptError, "Cannot clone a BigInt"));
+            return Err(WebDriverError::new(ErrorCode::JavascriptError, "Cannot clone a BigInt"));
         }
         if value.is_symbol() {
-            return Err(self.fail(ErrorCode::JavascriptError, "Cannot clone a Symbol"));
+            return Err(WebDriverError::new(ErrorCode::JavascriptError, "Cannot clone a Symbol"));
         }
 
         assert!(value.is_object());
@@ -306,62 +303,59 @@ impl<'a> Session<'a> {
 
         // -> instance of Element
         if let Some(element) = DomNode::of_wrapper(&object, NodeClassId::Element) {
-            // NB: LibWeb returns the error if the element is stale, and the web element reference object otherwise.
-            // SAFETY: The builder, the slot, the browsing context and the element are live.
-            return if unsafe {
-                web_webdriver_json_append_element_reference(
-                    builder,
-                    self.error,
-                    self.browsing_context,
-                    element.as_ptr(),
-                )
-            } {
-                Ok(())
-            } else {
-                Err(Failed)
-            };
+            // If the element is stale, return error with error code stale element reference.
+            if is_stale(vm, element) {
+                let message = "Referenced element has become stale";
+                return Err(WebDriverError::new(ErrorCode::StaleElementReference, message));
+            }
+
+            // Otherwise:
+            // 1. Let reference be the web element reference object for session and value.
+            // 2. Return success with data reference.
+            return self.append_reference_object(builder, element);
         }
 
         // -> instance of ShadowRoot
         if let Some(shadow_root) = DomNode::of_wrapper(&object, NodeClassId::ShadowRoot) {
-            // NB: LibWeb returns the error if the shadow root is detached, and the shadow root reference object
-            //     otherwise.
-            // SAFETY: The builder, the slot, the browsing context and the shadow root are live.
-            return if unsafe {
-                web_webdriver_json_append_shadow_root_reference(
-                    builder,
-                    self.error,
-                    self.browsing_context,
-                    shadow_root.as_ptr(),
-                )
-            } {
-                Ok(())
-            } else {
-                Err(Failed)
-            };
+            // If the shadow root is detached, return error with error code detached shadow root.
+            if is_detached(vm, shadow_root) {
+                let message = "Referenced shadow root has become detached";
+                return Err(WebDriverError::new(ErrorCode::DetachedShadowRoot, message));
+            }
+
+            // Otherwise:
+            // 1. Let reference be the shadow root reference object for session and value.
+            // 2. Return success with data reference.
+            return self.append_reference_object(builder, shadow_root);
         }
 
         // -> a WindowProxy object
         if let Some(window_proxy) = window_proxy_from_object(object) {
-            // NB: LibWeb returns the error if the associated browsing context of the WindowProxy object has been
-            //     destroyed, and the WindowProxy reference object otherwise.
-            // SAFETY: The builder, the slot and the WindowProxy are live.
-            return if unsafe {
-                web_webdriver_json_append_window_proxy_reference(builder, self.error, window_proxy_cell(window_proxy))
-            } {
-                Ok(())
-            } else {
-                Err(Failed)
-            };
+            // If the associated browsing context of the WindowProxy object in value has been destroyed, return error with
+            // error code stale element reference.
+            // Otherwise:
+            // 1. Let reference be the WindowProxy reference object for value.
+            // 2. Return success with data reference.
+            // NB: LibWeb answers false if the browsing context has been destroyed, and appends the reference otherwise.
+            // SAFETY: The builder and the WindowProxy are live.
+            let appended =
+                unsafe { web_webdriver_json_append_window_proxy_reference(builder, window_proxy_cell(window_proxy)) };
+            return appended.then_some(()).ok_or_else(|| {
+                let message = "Browsing context has been discarded";
+                WebDriverError::new(ErrorCode::StaleElementReference, message)
+            });
         }
 
         // -> has an own property named "toJSON" that is a Function
         let to_json = object.get_without_side_effects(vm, &NAMES.toJSON);
         if to_json.is_function() {
             // Return success with the value returned by Function.[[Call]](toJSON) with value as the this value.
-            let to_json_result = call(vm, to_json, value, &[]).map_err(|_| self.script_returned_an_error())?;
+            let to_json_result = call(vm, to_json, value, &[]).map_err(|_| script_returned_an_error())?;
             if !to_json_result.is_string() {
-                return Err(self.fail(ErrorCode::JavascriptError, "toJSON did not return a String"));
+                return Err(WebDriverError::new(
+                    ErrorCode::JavascriptError,
+                    "toJSON did not return a String",
+                ));
             }
             append(
                 JsonPart::String,
@@ -434,7 +428,7 @@ impl<'a> Session<'a> {
             // -> a collection
             //     A new Array which length property is equal to the result of getting the property length of value.
             Some(length) => Array::create(vm, realm, u64::from(length), None)
-                .map_err(|_| self.script_returned_an_error())?
+                .map_err(|_| script_returned_an_error())?
                 .upcast::<Object>(),
             // -> Otherwise
             //     A new Object.
@@ -468,7 +462,10 @@ impl<'a> Session<'a> {
 
         // 1. If value is in seen, return error with error code javascript error.
         if self.seen.values().contains(&value) {
-            return Err(self.fail(ErrorCode::JavascriptError, "Attempted to recursively clone an Object"));
+            return Err(WebDriverError::new(
+                ErrorCode::JavascriptError,
+                "Attempted to recursively clone an Object",
+            ));
         }
 
         // 2. Append value to seen.
@@ -480,14 +477,13 @@ impl<'a> Session<'a> {
             return Ok(None);
         }
         // A new Array which length property is equal to the result of getting the property length of value.
-        let length_property = value
-            .get(vm, &NAMES.length)
-            .map_err(|_| self.script_returned_an_error())?;
-        let length = length_property
-            .to_length(vm)
-            .map_err(|_| self.script_returned_an_error())?;
+        let length_property = value.get(vm, &NAMES.length).map_err(|_| script_returned_an_error())?;
+        let length = length_property.to_length(vm).map_err(|_| script_returned_an_error())?;
         let Ok(length) = u32::try_from(length) else {
-            return Err(self.fail(ErrorCode::JavascriptError, "Length of Object too large"));
+            return Err(WebDriverError::new(
+                ErrorCode::JavascriptError,
+                "Length of Object too large",
+            ));
         };
         Ok(Some(length))
     }
@@ -510,7 +506,7 @@ impl<'a> Session<'a> {
             // 2. Let source property value be the result of getting a property named name from value. If doing so
             //    causes script to be run and that script throws an error, return error with error code javascript
             //    error.
-            let source_property_value = value.get(vm, &name).map_err(|_| session.script_returned_an_error())?;
+            let source_property_value = value.get(vm, &name).map_err(|_| script_returned_an_error())?;
 
             // 3. ... 5.
             clone_property(session, name, source_property_value)
@@ -526,10 +522,10 @@ impl<'a> Session<'a> {
         } else {
             // NB: A throw while enumerating the properties ends the enumeration, and the result holds the properties
             //     cloned before it.
-            if let Ok(Some(Failed)) =
+            if let Ok(Some(error)) =
                 value.enumerate_object_properties(vm, |property| clone_property(self, property).err())
             {
-                return Err(Failed);
+                return Err(error);
             }
         }
 
@@ -569,7 +565,7 @@ impl<'a> Session<'a> {
                 value.as_object(),
                 WEB_ELEMENT_IDENTIFIER,
                 "Object is not a web element",
-                web_webdriver_get_known_element,
+                get_a_known_element,
             )?;
             return Ok(Value::from_object(wrap_node_in_realm(realm, element.cell())));
         }
@@ -581,7 +577,7 @@ impl<'a> Session<'a> {
                 value.as_object(),
                 SHADOW_ROOT_IDENTIFIER,
                 "Object is not a Shadow Root",
-                web_webdriver_get_known_shadow_root,
+                get_a_known_shadow_root,
             )?;
             return Ok(Value::from_object(wrap_node_in_realm(realm, shadow_root.cell())));
         }
@@ -606,25 +602,28 @@ impl<'a> Session<'a> {
             return self.clone_an_object_into_object(realm, value.as_object());
         }
 
-        Err(self.fail(ErrorCode::JavascriptError, "Unrecognized value type"))
+        Err(WebDriverError::new(
+            ErrorCode::JavascriptError,
+            "Unrecognized value type",
+        ))
     }
 
     /// Steps 1 and 2 of https://w3c.github.io/webdriver/#dfn-deserialize-a-web-element and of
-    /// https://w3c.github.io/webdriver/#dfn-deserialize-a-shadow-root, given the identifier, and the rest of them,
-    /// which LibWeb runs given the reference.
+    /// https://w3c.github.io/webdriver/#dfn-deserialize-a-shadow-root, given the identifier, and the rest of them
+    /// given the algorithm that gets the known node.
     fn deserialize_a_node(
         &self,
         object: Gc<Object>,
         identifier: &str,
         message: &str,
-        get_known_node: unsafe extern "C" fn(&ErrorSlot, *mut c_void, Span<'_, u8>) -> *mut c_void,
+        get_a_known_node: fn(&Vm, &CppBrowsingContext, &[u8]) -> Result<DomNode, WebDriverError>,
     ) -> WebDriverResult<DomNode> {
         // 1. If object has no own property identifier, return error with error code invalid argument.
         let Ok(property) = object.get(self.vm, &PropertyKey::from_utf8(identifier)) else {
-            return Err(self.fail(ErrorCode::InvalidArgument, message));
+            return Err(WebDriverError::new(ErrorCode::InvalidArgument, message));
         };
         if !property.is_string() {
-            return Err(self.fail(ErrorCode::InvalidArgument, message));
+            return Err(WebDriverError::new(ErrorCode::InvalidArgument, message));
         }
 
         // 2. Let reference be the result of getting the identifier property from object.
@@ -632,10 +631,7 @@ impl<'a> Session<'a> {
 
         // 3. Let node be the result of trying to get a known node with session and reference.
         // 4. Return success with data node.
-        // SAFETY: The slot and the browsing context are live, and LibWeb returns a live node or null.
-        let node = unsafe { get_known_node(self.error, self.browsing_context, Span::new(&reference)) };
-        // SAFETY: LibWeb returns null or a live node.
-        unsafe { DomNode::from_ptr(node) }.ok_or(Failed)
+        get_a_known_node(self.vm, &self.browsing_context, &reference)
     }
 
     /// https://w3c.github.io/webdriver/#dfn-deserialize-a-web-frame, or
@@ -655,22 +651,33 @@ impl<'a> Session<'a> {
 
         // 1. If object has no own property identifier, return error with error code invalid argument.
         let Ok(property) = object.get(self.vm, &PropertyKey::from_utf8(identifier)) else {
-            return Err(self.fail(ErrorCode::InvalidArgument, message));
+            return Err(WebDriverError::new(ErrorCode::InvalidArgument, message));
         };
         if !property.is_string() {
-            return Err(self.fail(ErrorCode::InvalidArgument, message));
+            return Err(WebDriverError::new(ErrorCode::InvalidArgument, message));
         }
 
         // 2. Let reference be the result of getting the identifier property from object.
         let reference = property.as_string().utf16_string_view().to_wtf8();
 
-        // 3. ... 5.
-        // SAFETY: The slot is live, and LibWeb returns a live WindowProxy or null.
-        let window_proxy =
-            unsafe { web_webdriver_deserialize_web_frame_or_window(self.error, Span::new(&reference), is_window) };
+        // 3. Let browsing context be the browsing context whose window handle is reference, or null if no such browsing
+        //    context exists.
+        // SAFETY: LibWeb returns a live WindowProxy or null.
+        let window_proxy = unsafe { web_webdriver_window_proxy_with_handle(Span::new(&reference), is_window) };
+
+        // 4. If browsing context is null or a top-level browsing context, return error with error code no such frame.
+        // 4. If browsing context is null or not a top-level browsing context, return error with error code no such
+        //    window.
+        // NB: LibWeb looks for a top-level browsing context only where the object represents a web window.
         if window_proxy.is_null() {
-            return Err(Failed);
+            return Err(if is_window {
+                WebDriverError::new(ErrorCode::NoSuchWindow, "Could not locate window")
+            } else {
+                WebDriverError::new(ErrorCode::NoSuchFrame, "Could not locate frame")
+            });
         }
+
+        // 5. Return success with data browsing context's associated window.
         // SAFETY: The WindowProxy and the realm are live.
         let window_proxy = unsafe { window_proxy_of_realm(window_proxy, realm) };
         Ok(Value::from_object(
@@ -756,52 +763,62 @@ fn json_value_to_js_value(
     }
 }
 
-/// JSON deserializes each argument of a script, which C++ lends as an array, as the extraction of the script
-/// arguments from a request does, and returns the cell that keeps them, or null and the error in the slot,
+/// A JSON value converted to a JS value in the realm.
+fn json_to_js_value(vm: &Vm, realm: Gc<Realm>, json: &Json) -> Value {
+    match json {
+        Json::Null => Value::NULL,
+        Json::Boolean(boolean) => Value::from_bool(*boolean),
+        Json::Integer(integer) => Value::from_f64(*integer as f64),
+        Json::Number(number) => Value::from_f64(*number),
+        Json::String(string) => {
+            Value::from_string(PrimitiveString::create(vm, utf16_string_of_utf8(Span::new(string))))
+        }
+        Json::Array(items) => {
+            let array = Array::create(vm, realm, 0, None).expect("ArrayCreate(0) does not throw");
+            for (index, item) in items.iter().enumerate() {
+                let item = json_to_js_value(vm, realm, item);
+                array
+                    .upcast::<Object>()
+                    .create_data_property_or_throw(vm, &PropertyKey::from_number(index as u64), item)
+                    .expect("CreateDataPropertyOrThrow does not throw on a new array");
+            }
+            Value::from_object(array)
+        }
+        Json::Object(members) => {
+            let object = Object::create(vm, realm, Some(realm.intrinsics().object_prototype(vm)));
+            for (key, value) in &members.0 {
+                let key = PropertyKey::from_utf16_string(&utf16_string_of_utf8(Span::new(key)));
+                let value = json_to_js_value(vm, realm, value);
+                object
+                    .create_data_property_or_throw(vm, &key, value)
+                    .expect("CreateDataPropertyOrThrow does not throw on a new ordinary object");
+            }
+            Value::from_object(object)
+        }
+    }
+}
+
+/// JSON deserializes each argument of a script, as the extraction of the script arguments from a request does,
 /// https://w3c.github.io/webdriver/#dfn-extract-the-script-arguments-from-a-request
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webdriver_json_deserialize_script_arguments(
-    error: &ErrorSlot,
-    browsing_context: &LentCppCell<cpp_class::Cell>,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    nodes: Span<'_, JsonNode<'_>>,
-) -> *mut c_void {
-    let vm = browsing_context.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    // SAFETY: The browsing context is live for the call.
-    let mut session = unsafe { Session::new(vm, NonNull::from(browsing_context).as_ptr().cast(), error) };
-    let mut nodes = nodes.as_slice().iter();
-    let arguments_node = nodes.next().expect("C++ lends the arguments");
-    assert_eq!(arguments_node.kind, NODE_ARRAY);
+pub(super) fn json_deserialize_script_arguments(
+    vm: &Vm,
+    browsing_context: &CppBrowsingContext,
+    arguments: &[Json],
+) -> WebDriverResult<Gc<EmbedderCell<ScriptArguments>>> {
+    let realm = active_document(browsing_context)?.relevant_settings_object().realm();
+    let mut session = Session::new(vm, browsing_context.clone());
 
     // NB: Creating JS objects below requires an execution context.
     with_temporary_execution_context(realm, || {
-        // 5. Let arguments be the result of calling the JSON deserialize algorithm with arguments args.
-        let arguments = MarkedVec::with_capacity(vm, arguments_node.length as usize);
-        for _ in 0..arguments_node.length {
-            let argument = json_value_to_js_value(vm, realm, &mut nodes, Some(realm.intrinsics().object_prototype(vm)));
-            let Ok(deserialized) = session.json_deserialize(realm, argument) else {
-                return core::ptr::null_mut();
-            };
-            arguments.push(deserialized);
+        let deserialized_arguments = MarkedVec::with_capacity(vm, arguments.len());
+        for argument in arguments {
+            let argument = json_to_js_value(vm, realm, argument);
+            deserialized_arguments.push(session.json_deserialize(realm, argument)?);
         }
-        SCRIPT_ARGUMENTS_CLASS
-            .allocate(vm, |_| ScriptArguments {
-                values: arguments.to_vec().into_boxed_slice(),
-            })
-            .as_ptr()
-            .cast()
+        Ok(SCRIPT_ARGUMENTS_CLASS.allocate(vm, |_| ScriptArguments {
+            values: deserialized_arguments.to_vec().into_boxed_slice(),
+        }))
     })
-}
-
-/// The arguments of a script that web_webdriver_json_deserialize_script_arguments() returned.
-///
-/// # Safety
-///
-/// `arguments` must be live script arguments.
-pub(crate) unsafe fn script_arguments_from_raw(arguments: *mut c_void) -> Gc<EmbedderCell<ScriptArguments>> {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Gc::from_non_null(NonNull::new(arguments.cast()).expect("C++ passes the arguments")) }
 }
 
 /// A new trusted CustomEvent of the type whose detail is the JSON deserialized JSON value that C++ lends,
@@ -809,15 +826,14 @@ pub(crate) unsafe fn script_arguments_from_raw(arguments: *mut c_void) -> Gc<Emb
 #[unsafe(no_mangle)]
 pub extern "C" fn web_webdriver_json_deserialize_into_custom_event(
     error: &ErrorSlot,
-    browsing_context: &LentCppCell<cpp_class::Cell>,
+    browsing_context: &LentCppCell<cpp_class::BrowsingContext>,
     settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     r#type: LentUtf16FlyString<'_>,
     nodes: Span<'_, JsonNode<'_>>,
 ) -> *mut c_void {
     let vm = browsing_context.vm();
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    // SAFETY: The browsing context is live for the call.
-    let mut session = unsafe { Session::new(vm, NonNull::from(browsing_context).as_ptr().cast(), error) };
+    let mut session = Session::new(vm, CppBrowsingContext::from_lent(browsing_context));
     with_temporary_execution_context(realm, || {
         let detail = js_value_of_json_nodes(
             vm,
@@ -825,8 +841,12 @@ pub extern "C" fn web_webdriver_json_deserialize_into_custom_event(
             nodes.as_slice(),
             Some(realm.intrinsics().object_prototype(vm)),
         );
-        let Ok(detail) = session.json_deserialize(realm, detail) else {
-            return core::ptr::null_mut();
+        let detail = match session.json_deserialize(realm, detail) {
+            Ok(detail) => detail,
+            Err(failure) => {
+                failure.set_in(error);
+                return core::ptr::null_mut();
+            }
         };
         create_trusted_custom_event(
             vm,
@@ -834,41 +854,6 @@ pub extern "C" fn web_webdriver_json_deserialize_into_custom_event(
             &r#type.to_utf16_fly_string().into(),
             detail,
         )
-    })
-}
-
-/// Steps 5 to 7 of Get Element Property, given the element, which append the result to the builder, or return false
-/// and the error in the slot, https://w3c.github.io/webdriver/#dfn-get-element-property
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webdriver_get_element_property(
-    builder: &JsonBuilder,
-    error: &ErrorSlot,
-    browsing_context: &LentCppCell<cpp_class::Cell>,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    element: &LentCppCell<cpp_class::Node>,
-    name: Span<'_, u8>,
-) -> bool {
-    let vm = browsing_context.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    // SAFETY: The browsing context is live for the call.
-    let mut session = unsafe { Session::new(vm, NonNull::from(browsing_context).as_ptr().cast(), error) };
-    // SAFETY: The element is live for the call.
-    let element = unsafe { DomNode::from_ptr(NonNull::from(element).as_ptr().cast()) }.expect("C++ passes the element");
-    let name = PropertyKey::from_utf16_string(&utf16_string_of_utf8(name));
-    with_temporary_execution_context(realm, || {
-        // 5. Let property be the result of calling the Object.[[GetProperty]](name) on element.
-        let wrapped_element = wrap_node_in_realm(realm, element.cell());
-        if let Ok(property) = wrapped_element.get(vm, &name) {
-            // 6. Let result be the value of property if not undefined, or null.
-            if !property.is_undefined() {
-                return session.json_clone(builder, property).is_ok();
-            }
-        }
-
-        // 7. Return success with data result.
-        // SAFETY: The builder is live for the call.
-        unsafe { web_webdriver_json_append(builder, JsonPart::Null, false, 0.0, 0, Span::new(&[])) };
-        true
     })
 }
 
@@ -1016,6 +1001,20 @@ impl Json {
             lend(context, steps);
         }
         result.expect("C++ lends a JSON value")
+    }
+
+    /// The integer that the number is, if it is one that an i64 holds.
+    pub(crate) fn as_integer(&self) -> Option<i64> {
+        match self {
+            Self::Integer(integer) => Some(*integer),
+            Self::Number(number)
+                if number.fract() == 0.0
+                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(number) =>
+            {
+                Some(*number as i64)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn as_number(&self) -> Option<f64> {

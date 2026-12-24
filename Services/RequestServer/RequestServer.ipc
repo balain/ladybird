@@ -8,7 +8,6 @@
 #include <LibURL/URL.h>
 #include <RequestServer/CacheLevel.h>
 #include <RequestServer/IsPrivate.h>
-#include <RequestServer/RequestType.h>
 
 endpoint RequestServer
 {
@@ -20,7 +19,9 @@ endpoint RequestServer
     // nothing for a request that extensions do not see. web_request_document_url: the URL of the document that the
     // request is for, if any. web_request_document_namespace_id and web_request_document_local_id: the ID of the
     // document that asks, if any. web_request_chain_id: the random ID that the request keeps across its redirects, or 0.
-    start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, ByteString web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id, bool allows_http_authentication) =|
+    // authentication_entry_id: the authentication entry that the request sends the stored credentials of, in place of
+    // those that cover its URL. The request sends none if the entry is gone or has other credentials by then.
+    start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, ByteString web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id, bool allows_http_authentication, Optional<u64> authentication_entry_id) =|
     // A request that carries a secret of the browser's own, such as a sync token. It trusts no certificate exception
     // the user made, shares no connection or TLS session, uses no cache, cookies or proxy for plain HTTP, and is never
     // traced.
@@ -29,7 +30,7 @@ endpoint RequestServer
     adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) =|
     release_request_transfer_lease(int source_client_id, u64 source_request_id) =|
     // follows_redirect: whether the client stops the request as it follows the redirect that is its response.
-    stop_request(u64 request_id, bool follows_redirect) => (bool success)
+    stop_request(u64 request_id, bool follows_redirect) =|
 
     // Only the UI process's own clients move responses between RequestServers: a response fetched by one site's
     // RequestServer is exported from it and imported into the RequestServer of the site that navigates to it.
@@ -40,9 +41,18 @@ endpoint RequestServer
 
     // Looks up a host that something other than a request connects to, such as a WebRTC ICE server, so that the
     // browser's DNS settings apply to it too.
-    resolve_host(u64 lookup_id, ByteString host, bool cache_only, bool bypass_cache) =|
+    resolve_host(ByteString host, bool cache_only, bool bypass_cache) => async (Vector<ByteString> addresses, ByteString canonical_name)
+    probe_host(ByteString host) => async (Vector<ByteString> addresses, ByteString canonical_name)
 
-    look_up_known_hsts_host(u64 lookup_id, String host) =|
+    look_up_known_hsts_host(String host) => async (bool is_known)
+
+    // The ID of the stored credentials for the realm that a request to the URL may send, if there are any.
+    look_up_authentication_entry(URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) => async (Optional<u64> entry_id)
+    // Prompts the user for the credentials for the realm, in the tab of the page. The reply names the stored credentials
+    // that the user gave, if any. Cancelling the request closes the prompt.
+    prompt_for_credentials(u64 page_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) => async (Optional<u64> entry_id)
+    // Stores the credentials of the URL, which the server accepted, for the realm.
+    store_url_credentials(URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) =|
 
     // Websocket Connection API
     websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials, ByteString web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id) =|

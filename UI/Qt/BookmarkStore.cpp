@@ -910,18 +910,62 @@ void BookmarkStore::edit_folder(StringView id, Optional<String> title)
     commit({ it->value.id });
 }
 
+// Takes the items with the given IDs out of the tree. An item inside of a folder that is taken stays in that folder.
+static HashMap<String, BookmarkItem> take_items(Vector<BookmarkItem>& items, OrderedHashTable<String> const& ids)
+{
+    HashMap<String, BookmarkItem> taken_items;
+
+    auto take_items_from = [&](auto& self, Vector<BookmarkItem>& list) -> void {
+        list.remove_all_matching([&](BookmarkItem& item) {
+            if (!ids.contains(item.id))
+                return false;
+            auto id = item.id;
+            taken_items.set(move(id), move(item));
+            return true;
+        });
+
+        for (auto& item : list) {
+            if (item.is_folder())
+                self(self, item.folder().children);
+        }
+    };
+    take_items_from(take_items_from, items);
+
+    return taken_items;
+}
+
+static OrderedHashTable<String> to_id_set(ReadonlySpan<String> ids)
+{
+    OrderedHashTable<String> id_set;
+    for (auto const& id : ids)
+        id_set.set(id);
+    return id_set;
+}
+
 void BookmarkStore::remove_item(StringView id)
 {
-    if (!find_item_by_id(id).has_value())
+    auto owned_id = String::from_utf8_without_validation(id.bytes());
+    remove_items({ &owned_id, 1 });
+}
+
+void BookmarkStore::remove_items(ReadonlySpan<String> ids)
+{
+    Vector<String> removed;
+    for (auto const& id : ids) {
+        if (!find_item_by_id(id).has_value())
+            continue;
+        if (!removed.contains_slow(id))
+            removed.append(id);
+        for (auto const& descendant : BookmarkRecords::descendants_of(m_items, id)) {
+            if (!removed.contains_slow(descendant))
+                removed.append(descendant);
+        }
+    }
+    if (removed.is_empty())
         return;
 
-    // The folder's contents go with it, as they show now. An item that another device adds to the folder later shows at
-    // the root.
-    auto ids = BookmarkRecords::descendants_of(m_items, id);
-    ids.prepend(String::from_utf8_without_validation(id.bytes()));
-
-    for (auto const& removed_id : ids) {
-        auto& record = m_records.find(removed_id)->value;
+    for (auto const& id : removed) {
+        auto& record = m_records.find(id)->value;
         record.deleted = true;
         record.title = {};
         record.url = {};
@@ -929,28 +973,51 @@ void BookmarkStore::remove_item(StringView id)
         record.favicon_is_site_fallback = false;
         stamp(record);
     }
-    commit(ids);
+    commit(removed);
+}
+
+static bool is_descendant_of(BookmarkItem const& ancestor, StringView descendant_id)
+{
+    if (!ancestor.is_folder())
+        return false;
+
+    for (auto const& child : ancestor.folder().children) {
+        if (child.id == descendant_id)
+            return true;
+        if (is_descendant_of(child, descendant_id))
+            return true;
+    }
+
+    return false;
 }
 
 void BookmarkStore::move_item(StringView id, Optional<String const&> target_folder_id, size_t index)
 {
-    auto item = find_item_by_id(id);
-    if (!item.has_value())
-        return;
+    auto owned_id = String::from_utf8_without_validation(id.bytes());
+    move_items({ &owned_id, 1 }, target_folder_id, index);
+}
 
-    if (target_folder_id.has_value()) {
-        if (id == *target_folder_id)
+void BookmarkStore::move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index)
+{
+    // IDs can refer to items in the tree, which is rebuilt during the move.
+    auto id_set = to_id_set(ids);
+    auto parent_id = to_owned(target_folder_id);
+    if (parent_id.has_value()) {
+        auto target = find_item_by_id(*parent_id);
+        if (!target.has_value() || !target->is_folder())
             return;
-        // Disallow moving a folder to one of its own descendants.
-        if (BookmarkRecords::descendants_of(m_items, id).contains_slow(*target_folder_id))
-            return;
+        for (auto const& id : id_set) {
+            if (id == *parent_id)
+                return;
+            if (auto item = find_item_by_id(id); item.has_value() && is_descendant_of(*item, *parent_id))
+                return;
+        }
     }
-    auto parent_id = live_folder_id(to_owned(target_folder_id));
-    // A folder that shows at the root because the tree is too deep still has its stored parent. The stored parents
-    // may also form a cycle that two devices made, which the walk stops at.
+
+    // Stored parents can differ from the visible tree after a depth limit or a concurrent move.
     HashTable<String> visited;
     for (auto ancestor = parent_id; ancestor.has_value() && visited.set(*ancestor) == HashSetResult::InsertedNewEntry;) {
-        if (*ancestor == id)
+        if (id_set.contains(*ancestor))
             return;
         auto record = m_records.get(*ancestor);
         if (!record.has_value())
@@ -958,25 +1025,72 @@ void BookmarkStore::move_item(StringView id, Optional<String const&> target_fold
         ancestor = record->parent_id;
     }
 
-    // When moving within the same list, the caller provides the index relative to the original list (before removal).
-    // Adjust for the removed item if it was before the target position.
-    if (auto const* siblings = children_of(parent_id)) {
-        for (size_t i = 0; i < siblings->size(); ++i) {
-            if ((*siblings)[i].id == id) {
-                if (i < index && index > 0)
-                    --index;
-                break;
-            }
-        }
+    auto const* original_list = children_of(parent_id);
+    VERIFY(original_list);
+    index = min(index, original_list->size());
+    for (auto const& item : original_list->span().trim(index)) {
+        if (id_set.contains(item.id))
+            --index;
     }
 
+    // Taking a folder keeps any selected descendants inside it.
+    auto moved_items = take_items(m_items, id_set);
+    if (moved_items.is_empty())
+        return;
+    Vector<String> moved_ids;
+    for (auto const& id : id_set) {
+        if (moved_items.contains(id))
+            moved_ids.append(id);
+    }
+
+    // Reserve positions for the entire batch. Rebalancing also stamps any existing siblings whose keys change.
+    Vector<String> sibling_ids;
+    for (auto const& item : *children_of(parent_id))
+        sibling_ids.append(item.id);
+    index = min(index, sibling_ids.size());
     Vector<String> changed;
-    auto key = order_key_for(parent_id, index, id, changed);
-    auto& record = m_records.find(id)->value;
-    record.parent_id = move(parent_id);
-    record.order_key = move(key);
-    stamp(record);
-    changed.append(record.id);
+    Optional<StringView> before;
+    Optional<StringView> after;
+    if (index > 0)
+        before = m_records.find(sibling_ids[index - 1])->value.order_key.bytes_as_string_view();
+    if (index < sibling_ids.size())
+        after = m_records.find(sibling_ids[index])->value.order_key.bytes_as_string_view();
+
+    Vector<String> keys;
+    bool rebalance = before.has_value() && after.has_value() && BookmarkRecords::compare_order_keys(*before, *after) >= 0;
+    if (!rebalance) {
+        for (size_t i = 0; i < moved_ids.size(); ++i) {
+            auto key = BookmarkRecords::order_key_between(before, after);
+            if (key.bytes().size() > BookmarkRecords::REBALANCE_ORDER_KEY_LENGTH) {
+                rebalance = true;
+                break;
+            }
+            keys.append(move(key));
+            before = keys.last().bytes_as_string_view();
+        }
+    }
+    if (rebalance) {
+        auto spread = BookmarkRecords::spread_order_keys(sibling_ids.size() + moved_ids.size());
+        for (size_t i = 0; i < sibling_ids.size(); ++i) {
+            auto& record = m_records.find(sibling_ids[i])->value;
+            auto const& key = spread[i < index ? i : i + moved_ids.size()];
+            if (record.order_key == key)
+                continue;
+            record.order_key = key;
+            stamp(record);
+            changed.append(record.id);
+        }
+        keys.clear();
+        for (size_t i = 0; i < moved_ids.size(); ++i)
+            keys.append(spread[index + i]);
+    }
+    for (size_t i = 0; i < moved_ids.size(); ++i) {
+        auto& record = m_records.find(moved_ids[i])->value;
+        record.parent_id = parent_id;
+        record.order_key = move(keys[i]);
+        stamp(record);
+        changed.append(record.id);
+    }
     commit(changed);
 }
 

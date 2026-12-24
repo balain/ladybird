@@ -57,6 +57,13 @@ pub(crate) enum LayoutChange {
     RecordPartialRelayoutEscape,
     /// https://drafts.csswg.org/css-anchor-position-1/#record-the-last-successful-position-option
     RecordLastSuccessfulPositionOptions,
+    /// https://drafts.csswg.org/css-sizing-4/#last-remembered
+    RecordLastRememberedSizes {
+        skips_rows_enrolled_since_last_time: bool,
+    },
+    /// A rendering update whose style update flies began, so the rows that enroll to remember their size from now on
+    /// enroll beside it.
+    ForgetRowsEnrolledToRememberTheirSize,
     /// The DOM node identified by `old` took `new`. Its rows, and those of the pseudo-elements `generated_for` lists,
     /// take the new identity along with their bindings, and the old one leaves every row carrying it. The host clears the
     /// layout tree update marks the new one's previous holder left as it queues the change.
@@ -202,6 +209,8 @@ impl LayoutChange {
         match self {
             Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
+            | Self::RecordLastRememberedSizes { .. }
+            | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::ForceParallelLayout
             | Self::VerifyReusedLayouts => RowWrite::None,
             Self::StyleNodeChanged { .. } => RowWrite::Identities,
@@ -252,6 +261,8 @@ impl LayoutChange {
             Self::SetIdentityInFocusedTextControl { .. }
             | Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
+            | Self::RecordLastRememberedSizes { .. }
+            | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::PinBoundBoxStyleRecordForDetachment { .. }
             | Self::PinNodeStyleRecordForHost { .. }
             | Self::ReleaseNodeStyleRecordPinForHost { .. }
@@ -293,6 +304,10 @@ impl LayoutChange {
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
             Self::RecordPartialRelayoutEscape => arena.record_partial_relayout_escape(),
             Self::RecordLastSuccessfulPositionOptions => arena.record_last_successful_position_options(),
+            Self::RecordLastRememberedSizes {
+                skips_rows_enrolled_since_last_time,
+            } => arena.record_last_remembered_sizes(skips_rows_enrolled_since_last_time),
+            Self::ForgetRowsEnrolledToRememberTheirSize => arena.forget_rows_enrolled_to_remember_their_size(),
             Self::StyleNodeChanged {
                 old,
                 new,
@@ -559,14 +574,8 @@ pub extern "C" fn render_state_detach_remaining_rows_for_removal(host: &Document
 
 /// Marks for layout every box whose text renders in one of the font cascades of `font_lists`, which loads filled faces
 /// into in place.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_users_of_font_lists(host: &DocumentHost, font_lists: ak::Span<'_, u64>) {
-    queue(
-        host,
-        LayoutChange::RelayoutUsersOfFontLists {
-            font_lists: font_lists.as_slice().into(),
-        },
-    );
+pub(crate) fn relayout_users_of_font_lists(host: &DocumentHost, font_lists: Box<[u64]>) {
+    queue(host, LayoutChange::RelayoutUsersOfFontLists { font_lists });
 }
 
 #[unsafe(no_mangle)]
@@ -622,6 +631,26 @@ pub extern "C" fn render_state_record_last_successful_position_options(host: &Do
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn render_state_note_rendering_update_flies(host: &DocumentHost) {
+    queue(host, LayoutChange::ForgetRowsEnrolledToRememberTheirSize);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_record_last_remembered_sizes(
+    host: &DocumentHost,
+    skips_rows_enrolled_since_last_time: bool,
+) {
+    // NB: The arena's known facts can predate the build of this rendering update, which may have enrolled the first
+    //     element with auto in contain-intrinsic-size, so the arena tells whether there is anything to record.
+    queue(
+        host,
+        LayoutChange::RecordLastRememberedSizes {
+            skips_rows_enrolled_since_last_time,
+        },
+    );
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn render_state_style_node_changed(
     host: &DocumentHost,
     old: u32,
@@ -659,22 +688,16 @@ pub(crate) fn style_node_changed(
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_anchor_name_elements(
+pub(crate) fn set_anchor_name_elements(
     host: &DocumentHost,
-    scope_host: u32,
+    scope_host: Option<StyleNodeID>,
     anchor_name: usize,
-    elements: ak::Span<'_, u32>,
+    elements: impl Iterator<Item = StyleNodeID>,
 ) {
     let change = LayoutChange::SetAnchorNameElements {
-        scope_host: StyleNodeID::from_raw(scope_host),
+        scope_host,
         anchor_name,
-        elements: elements
-            .as_slice()
-            .iter()
-            .copied()
-            .filter_map(StyleNodeID::from_raw)
-            .collect(),
+        elements: elements.collect(),
     };
     queue(host, change);
 }
@@ -750,27 +773,6 @@ pub(crate) fn set_svg_attribute_facts(
     queue(host, change);
 }
 
-/// Publishes only the resources a graphics element's style names, leaving what its attributes parse to alone. Style
-/// records are replaced far more often than an SVG attribute changes, and parsing every presentation attribute again
-/// to carry four names would make every style change pay for it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_svg_style_references(
-    host: &DocumentHost,
-    element: u32,
-    mask: u32,
-    clip_path: u32,
-    fill: u32,
-    stroke: u32,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    set_svg_style_references(host, element, [mask, clip_path, fill, stroke, 0, 0, 0]);
-    // SAFETY: The host calls this on the main thread, for a live element.
-    let references = unsafe { crate::svg::style_references::css_box_mask_layer_reference_atoms(host, element) };
-    set_css_box_mask_layer_references(host, element, references);
-}
-
 /// Publishes the masks the mask layers of a CSS box with more than one mask layer name, one per layer.
 pub(crate) fn set_css_box_mask_layer_references(host: &DocumentHost, element: StyleNodeID, references: Box<[u32]>) {
     queue(host, LayoutChange::CssBoxMaskLayerReferences { element, references });
@@ -782,21 +784,11 @@ pub(crate) fn set_svg_style_references(host: &DocumentHost, element: StyleNodeID
 }
 
 /// Publishes the clip paths the styles of an element's `::before` and `::after` name.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_pseudo_element_clip_path_references(
-    host: &DocumentHost,
-    element: u32,
-    before: u32,
-    after: u32,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    let change = LayoutChange::PseudoElementClipPathReferences {
-        element,
-        references: [before, after],
-    };
-    queue(host, change);
+pub(crate) fn set_pseudo_element_clip_path_references(host: &DocumentHost, element: StyleNodeID, references: [u32; 2]) {
+    queue(
+        host,
+        LayoutChange::PseudoElementClipPathReferences { element, references },
+    );
 }
 
 /// Publishes the MathML attributes of `element`, which the layout of its box reads.

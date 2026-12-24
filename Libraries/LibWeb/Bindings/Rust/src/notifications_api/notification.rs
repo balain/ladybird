@@ -18,7 +18,9 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{EnumerationValue, UsvString, enumeration_value_to_js};
+#[cfg(web_idl_bindings)]
+use crate::bindings::conversions::FrozenArray;
+use crate::bindings::conversions::{EnumerationValue, UsvString, WorldArrays, enumeration_value_to_js};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, relevant_settings_object,
@@ -32,18 +34,17 @@ use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::document::CppDocument;
 use crate::dom::event::Event;
-use crate::domurl::url_input;
 use crate::html::structured_serialize::{structured_deserialize_for_storage, structured_serialize_for_storage};
 use crate::notifications_api::notification_permission::get_the_notifications_permission_state;
+use crate::page::state::{PageState, PageStateRef};
 use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::PermissionState;
-use crate::permissions_api::permissions::request_permission_to_use;
+use crate::permissions_api::permissions::{DeviceIsNamed, request_permission_to_use};
 use crate::platform::timer::CppTimer;
 
 unsafe extern "C" {
-    fn web_notifications_api_register_notification(window: *mut c_void, notification: *mut c_void) -> u64;
-    fn web_notifications_api_unregister_notification(window: *mut c_void, notification_id: u64);
     fn web_notifications_api_fetch_icon(
         notification: *mut c_void,
         settings_object: *mut c_void,
@@ -200,6 +201,7 @@ pub(crate) struct Notification {
 
     #[gc(untraced)]
     notification: ConceptNotification,
+    actions_arrays: WorldArrays,
 
     // The global the constructor ran in: Where the events fire, and whose window the notification belongs to.
     realm: Gc<Realm>,
@@ -244,7 +246,7 @@ impl GetTheParent for Notification {
 const ICON_FETCH_TIMEOUT_MS: u64 = 5_000;
 
 fn parse_url(url: &UsvString, base_url: &Url) -> Option<Url> {
-    basic_parse(url_input(url.units()), BasicParseOptions::new().base_url(base_url))
+    basic_parse(url.units(), BasicParseOptions::new().base_url(base_url))
 }
 
 fn serialize_url_for_bindings(url: Option<&Url>) -> UsvString {
@@ -331,6 +333,7 @@ impl Notification {
         let this_notification = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             notification,
+            actions_arrays: WorldArrays::default(),
             realm,
             window: window_from_global_object(relevant_global_object),
             state: Cell::new(State::Idle),
@@ -540,9 +543,7 @@ impl Notification {
     fn show_steps(this: Ref<Self>, vm: &Vm) {
         // The notification joins the page's list now, rather than once it's displayed: The list is what keeps it alive
         // while its icon is on its way, and what lets the page withdraw it if the document goes away before then.
-        // SAFETY: The window and the cell are live.
-        this.id
-            .set(unsafe { web_notifications_api_register_notification(this.window().as_ptr(), cell_into_abi(this)) });
+        this.id.set(this.page().register_notification(vm, this));
         this.state.set(State::Pending);
 
         // 1. Run the fetch steps given notification and settings.
@@ -635,7 +636,7 @@ impl Notification {
         // 7. If shown is false or oldNotification is non-null, and notification's renotify preference is true, then
         //    optionally alert the end user in a user-agent-defined manner (e.g., by playing a sound).
         // NB: Steps 4, 5 and 7 are the UI process's: It sees every page's notifications, so it finds oldNotification
-        //     across pages, replaces it on the platform, and reports its close back through notification_closed().
+        //     across pages, replaces it on the platform, and reports its close back.
         //     Here, the notification joins this page's part of the list and is sent off for display.
         this.state.set(State::Showing);
         let notification = &this.notification;
@@ -664,13 +665,19 @@ impl Notification {
         //     and a failure fires error instead.
     }
 
-    fn document_ptr(&self) -> *mut c_void {
-        self.window
-            .as_ref()
-            .map_or(core::ptr::null_mut(), |window| window.associated_document().as_ptr())
+    fn page(&self) -> PageStateRef {
+        PageState::of_document(&self.window().associated_document())
     }
 
-    fn abandon(&self, vm: &Vm) {
+    /// Whether the notification was created in the document.
+    pub(crate) fn is_of_document(&self, document: &CppDocument) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.associated_document().as_ptr() == document.as_ptr())
+    }
+
+    /// The document is gone, so no event can reach this object again; the UI process keeps showing the notification.
+    pub(crate) fn abandon(&self, vm: &Vm) {
         // Still on its way to the platform: Nothing has been shown, so there's nothing to tell the UI process.
         if self.state.get() == State::Pending {
             self.state.set(State::Closed);
@@ -681,29 +688,26 @@ impl Notification {
                 // SAFETY: The icon is live.
                 unsafe { web_notifications_api_stop_icon_fetch(icon.as_ptr()) };
             }
-            // SAFETY: The window is live.
-            unsafe { web_notifications_api_unregister_notification(self.window().as_ptr(), self.id.get()) };
+            self.page().unregister_notification(vm, self.id.get());
             return;
         }
         if self.state.get() != State::Showing && self.state.get() != State::Closing {
             return;
         }
         self.state.set(State::Closed);
+        self.page().unregister_notification(vm, self.id.get());
         // SAFETY: The window is live.
-        unsafe {
-            web_notifications_api_unregister_notification(self.window().as_ptr(), self.id.get());
-            web_notifications_api_abandon_notification(self.window().as_ptr(), self.id.get());
-        }
+        unsafe { web_notifications_api_abandon_notification(self.window().as_ptr(), self.id.get()) };
     }
 
-    fn did_show(this: Ref<Self>, vm: &Vm) {
+    pub(crate) fn did_show(this: Ref<Self>, vm: &Vm) {
         if this.state.get() != State::Showing {
             return;
         }
         Self::queue_task_to_fire_event(this, vm, "show");
     }
 
-    fn did_fail_to_show(this: Ref<Self>, vm: &Vm) {
+    pub(crate) fn did_fail_to_show(this: Ref<Self>, vm: &Vm) {
         // NB: The UI process forgets a notification it failed to show, so the close it was carrying out ends here.
         if this.state.get() == State::Closing {
             Self::did_close(this, vm);
@@ -713,13 +717,12 @@ impl Notification {
             return;
         }
         this.state.set(State::Closed);
-        // SAFETY: The window is live.
-        unsafe { web_notifications_api_unregister_notification(this.window().as_ptr(), this.id.get()) };
+        this.page().unregister_notification(vm, this.id.get());
         Self::queue_task_to_fire_event(this, vm, "error");
     }
 
     // Step 2 of the non-persistent branch of https://notifications.spec.whatwg.org/#activating-a-notification
-    fn did_click(this: Ref<Self>, vm: &Vm) {
+    pub(crate) fn did_click(this: Ref<Self>, vm: &Vm) {
         if this.state.get() != State::Showing && this.state.get() != State::Closing {
             return;
         }
@@ -777,7 +780,7 @@ impl Notification {
     }
 
     // Steps 2 and 3 of https://notifications.spec.whatwg.org/#close-steps
-    fn did_close(this: Ref<Self>, vm: &Vm) {
+    pub(crate) fn did_close(this: Ref<Self>, vm: &Vm) {
         if this.state.get() != State::Showing && this.state.get() != State::Closing {
             return;
         }
@@ -790,8 +793,7 @@ impl Notification {
 
         // 3. Remove notification from the list of notifications.
         this.state.set(State::Closed);
-        // SAFETY: The window is live.
-        unsafe { web_notifications_api_unregister_notification(this.window().as_ptr(), this.id.get()) };
+        this.page().unregister_notification(vm, this.id.get());
     }
 
     fn queue_task_to_fire_event(this: Ref<Self>, vm: &Vm, event_name: &'static str) {
@@ -878,6 +880,7 @@ impl Notification {
             vm,
             PermissionName::Notifications,
             &settings,
+            DeviceIsNamed::No,
             request,
             |vm, request, _| {
                 Self::settle_permission_request(vm, request);
@@ -1001,45 +1004,42 @@ impl Notification {
     }
 
     // https://notifications.spec.whatwg.org/#dom-notification-actions
-    pub(crate) fn actions(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<NotificationAction>> {
-        // 1. Let frozenActions be an empty list of type NotificationAction.
-        let mut frozen_actions = Vec::with_capacity(self.notification.actions.len());
+    #[cfg(web_idl_bindings)]
+    pub(crate) fn actions(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.actions_arrays.get_or_create(cx, || {
+            // 1. Let frozenActions be an empty list of type NotificationAction.
+            let mut frozen_actions = Vec::with_capacity(self.notification.actions.len());
 
-        // 2. For each entry of this’s notification’s actions:
-        for entry in &self.notification.actions {
-            // 1. Let action be a new NotificationAction.
-            let action = NotificationAction {
-                // 2. Set action["action"] to entry’s name.
-                action: entry.name.clone(),
+            // 2. For each entry of this’s notification’s actions:
+            for entry in &self.notification.actions {
+                // 1. Let action be a new NotificationAction.
+                let action = NotificationAction {
+                    // 2. Set action["action"] to entry’s name.
+                    action: entry.name.clone(),
 
-                // 3. Set action["title"] to entry’s title.
-                title: entry.title.clone(),
+                    // 3. Set action["title"] to entry’s title.
+                    title: entry.title.clone(),
 
-                // 4. If entry’s navigation URL is non-null, then set action["navigate"] to entry’s navigation URL, serialized.
-                navigate: entry
-                    .navigation_url
-                    .as_ref()
-                    .map(|url| serialize_url_for_bindings(Some(url))),
+                    // 4. If entry’s navigation URL is non-null, then set action["navigate"] to entry’s navigation URL, serialized.
+                    navigate: entry
+                        .navigation_url
+                        .as_ref()
+                        .map(|url| serialize_url_for_bindings(Some(url))),
 
-                // 5. If entry’s icon URL is non-null, then set action["icon"] to entry’s icon URL, serialized.
-                icon: entry.icon_url.as_ref().map(|url| serialize_url_for_bindings(Some(url))),
-            };
+                    // 5. If entry’s icon URL is non-null, then set action["icon"] to entry’s icon URL, serialized.
+                    icon: entry.icon_url.as_ref().map(|url| serialize_url_for_bindings(Some(url))),
+                };
 
-            // FIXME: 6. Call Object.freeze on action, to prevent accidental mutation by scripts.
+                // FIXME: 6. Call Object.freeze on action, to prevent accidental mutation by scripts.
 
-            // 7. Append action to frozenActions.
-            frozen_actions.push(action);
-        }
+                // 7. Append action to frozenActions.
+                frozen_actions.push(action);
+            }
 
-        // 3. Return the result of create a frozen array from frozenActions.
-        // NB: The bindings freeze the array they build from this sequence.
-        Ok(frozen_actions)
+            // 3. Return the result of create a frozen array from frozenActions.
+            FrozenArray::from_values(cx, frozen_actions)
+        })
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_document(notification: &InterfaceCell) -> *mut c_void {
-    notification.object::<Notification>().document_ptr()
 }
 
 /// Whether the notification still waits for its icon.
@@ -1062,39 +1062,4 @@ pub extern "C" fn web_rust_notifications_api_icon_fetched(notification: &Interfa
     let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::fetch_steps_done(notification, vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_abandon(notification: &InterfaceCell) {
-    let vm = notification.vm();
-    let notification = notification.object::<Notification>();
-    notification.abandon(vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_show(notification: &InterfaceCell) {
-    let vm = notification.vm();
-    let notification = notification.object::<Notification>();
-    Notification::did_show(notification, vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_fail_to_show(notification: &InterfaceCell) {
-    let vm = notification.vm();
-    let notification = notification.object::<Notification>();
-    Notification::did_fail_to_show(notification, vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_click(notification: &InterfaceCell) {
-    let vm = notification.vm();
-    let notification = notification.object::<Notification>();
-    Notification::did_click(notification, vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_close(notification: &InterfaceCell) {
-    let vm = notification.vm();
-    let notification = notification.object::<Notification>();
-    Notification::did_close(notification, vm);
 }

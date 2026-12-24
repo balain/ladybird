@@ -14,7 +14,8 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{self as raw, ThrowCompletionOr, Trace, Vm};
+use libjs_rust::api::{self as raw, Gc, GcWeak, ThrowCompletionOr, Trace, Vm};
+use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
 use super::media_stream_constraints::{MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings};
@@ -24,14 +25,12 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
-use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::event::Event;
 
 unsafe extern "C" {
     fn web_track_media_create() -> *mut c_void;
     fn web_track_media_set_track(media: *mut c_void, track: *mut c_void);
     fn web_track_media_set_silenced(media: *mut c_void, silenced: bool);
-    fn web_track_media_video_enabled_state_changed(media: *mut c_void);
     fn web_track_media_notify_video_sinks_of_output_change(media: *mut c_void);
     fn web_track_media_leave_source(media: *mut c_void);
     fn web_track_media_run_ended_callbacks(media: *mut c_void);
@@ -52,6 +51,25 @@ pub(crate) enum MediaStreamTrackState {
 pub(crate) enum MediaStreamTrackKind {
     Audio,
     Video,
+}
+
+// The kind of display that a track of getDisplayMedia() captures, as C++ has it in ScreenCapture::SurfaceKind.
+// https://w3c.github.io/mediacapture-screen-share/#dom-displaycapturesurfacetype
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "C++ makes the values")]
+pub(crate) enum DisplayCaptureSurface {
+    Monitor,
+    Window,
+}
+
+impl DisplayCaptureSurface {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Monitor => "monitor",
+            Self::Window => "window",
+        }
+    }
 }
 
 // https://w3c.github.io/mediacapture-main/#mediastreamtrack
@@ -82,6 +100,10 @@ pub(crate) struct MediaStreamTrack {
 
     // [[Muted]]
     muted: Cell<bool>,
+
+    // [[Capabilities]]
+    #[gc(untraced)]
+    capabilities: RefCell<MediaTrackCapabilities>,
 
     // [[Constraints]]
     #[gc(untraced)]
@@ -146,7 +168,8 @@ impl MediaStreamTrack {
             muted: Cell::new(muted),
 
             // [[Capabilities]], [[Constraints]], and [[Settings]], all initialized as specified in the ConstrainablePattern.
-            // FIXME: Implement [[Capabilities]].
+            // NB: Only a track of a display has capabilities so far.
+            capabilities: RefCell::default(),
             constraints: RefCell::default(),
             settings: RefCell::default(),
             // FIXME: [[Restrictable]], initialized to false.
@@ -161,6 +184,18 @@ impl MediaStreamTrack {
         &self.id
     }
 
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted.get()
+    }
+
+    pub(crate) fn label_value(&self) -> &Utf16String {
+        &self.label
+    }
+
+    pub(crate) fn enabled_value(&self) -> bool {
+        self.enabled.get()
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.ready_state.get() == MediaStreamTrackState::Live
     }
@@ -173,7 +208,7 @@ impl MediaStreamTrack {
         *self.settings.borrow_mut() = settings;
     }
 
-    pub(super) fn media(&self) -> &CppCell {
+    pub(crate) fn media(&self) -> &CppCell {
         &self.media
     }
 
@@ -224,10 +259,6 @@ impl MediaStreamTrack {
         // NB: The source of a disabled track keeps running, so that enabling the track again is cheap.
         self.update_audio_silence_state();
         if self.kind == MediaStreamTrackKind::Video && was_enabled != value {
-            if self.is_live() {
-                // SAFETY: The media is live.
-                unsafe { web_track_media_video_enabled_state_changed(self.media.as_ptr()) };
-            }
             self.notify_video_sinks_of_output_change();
         }
         Ok(())
@@ -239,7 +270,7 @@ impl MediaStreamTrack {
     }
 
     /// https://w3c.github.io/mediacapture-main/#set-track-muted
-    fn set_muted(&self, vm: &Vm, muted: bool) {
+    pub(crate) fn set_muted(&self, vm: &Vm, muted: bool) {
         // 1. If track.[[Muted]] is already newState, then abort these steps.
         if self.muted.get() == muted {
             return;
@@ -292,7 +323,8 @@ impl MediaStreamTrack {
         // 4. Set trackClone's [[ReadyState]] to track's [[ReadyState]] value.
         track_clone.ready_state.set(self.ready_state.get());
 
-        // FIXME: 5. Set trackClone's [[Capabilities]] to a clone of track's [[Capabilities]].
+        // 5. Set trackClone's [[Capabilities]] to a clone of track's [[Capabilities]].
+        track_clone.capabilities.replace(self.capabilities.borrow().clone());
 
         // 6. Set trackClone's [[Constraints]] to a clone of track's [[Constraints]].
         track_clone.constraints.replace(self.constraints.borrow().clone());
@@ -318,7 +350,7 @@ impl MediaStreamTrack {
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-stop
-    fn stop_steps(&self) {
+    pub(super) fn stop_steps(&self) {
         // 1. Let track be the current MediaStreamTrack object.
         // 2. If track's [[ReadyState]] is "ended", then abort these steps.
         if !self.is_live() {
@@ -340,13 +372,14 @@ impl MediaStreamTrack {
 
     /// https://w3c.github.io/mediacapture-main/#track-ended
     pub(crate) fn end(&self, vm: &Vm) {
-        // 1. If the track's [[ReadyState]] slot has the value "ended", abort these steps.
+        // 1. If track's [[ReadyState]] has the value "ended" already, then abort these steps.
         if !self.is_live() {
             return;
         }
 
-        // 2. Set track's [[ReadyState]] slot to "ended".
-        // 3. Notify track's source that track is ended so that the source may be stopped, unless other MediaStreamTrack objects depend on it.
+        // 2. Set track's [[ReadyState]] to "ended".
+        // 3. Notify track's [[Source]] that track is ended so that the source may be stopped, unless other
+        //    MediaStreamTrack objects depend on it.
         self.stop_steps();
 
         // 4. Fire an event named ended at the object.
@@ -355,8 +388,7 @@ impl MediaStreamTrack {
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getcapabilities
     pub(crate) fn get_capabilities(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaTrackCapabilities> {
-        // FIXME: Return the capabilities of the source.
-        Ok(MediaTrackCapabilities::default())
+        Ok(self.capabilities.borrow().clone())
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getconstraints
@@ -444,6 +476,24 @@ impl AnyMediaStreamTrack {
     }
 }
 
+pub(crate) struct WeakMediaStreamTrack(GcWeak<c_void>);
+
+impl WeakMediaStreamTrack {
+    pub(crate) fn new(vm: &Vm, track: AnyMediaStreamTrack) -> Self {
+        let cell = NonNull::new(track.as_abi()).expect("a track has a cell");
+        // SAFETY: The track is live.
+        Self(GcWeak::new(vm.heap(), unsafe { Gc::from_non_null(cell) }))
+    }
+
+    pub(crate) fn get(&self) -> Option<AnyMediaStreamTrack> {
+        let cell = self.0.get()?;
+        // SAFETY: A cell that the weak reference still has is live, and it is that of a track.
+        Some(AnyMediaStreamTrack::from_abi(unsafe {
+            InterfaceCell::from_raw(cell.as_ptr())
+        }))
+    }
+}
+
 /// # Safety
 ///
 /// `label` must be a raw AK::Utf16String that the caller hands over.
@@ -508,43 +558,48 @@ pub extern "C" fn web_rust_media_stream_track_end(track: &InterfaceCell) {
     AnyMediaStreamTrack::from_abi(track).end(Vm::of_this_thread());
 }
 
+/// The settings and capabilities of a track of a display that the user selected, whose frames are of the size given,
+/// at the rate given, if the track has had one.
+/// https://w3c.github.io/mediacapture-screen-share/#extensions-to-mediatracksettings
+///
 /// # Safety
 ///
 /// `device_id` must be a raw AK::Utf16String that the caller hands over.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_media_stream_track_set_microphone_settings(
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn web_rust_media_stream_track_set_display_capture_settings(
     track: &InterfaceCell,
     device_id: usize,
-    sample_rate: u32,
-    channel_count: u32,
-) {
-    AnyMediaStreamTrack::from_abi(track).set_settings(MediaTrackSettings {
-        // SAFETY: The caller hands over the ID.
-        device_id: Some(unsafe { Utf16String::from_raw_owned(device_id) }),
-        sample_rate: Some(sample_rate),
-        channel_count: Some(channel_count),
-        ..Default::default()
-    });
-}
-
-/// # Safety
-///
-/// `device_id` must be a raw AK::Utf16String that the caller hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_media_stream_track_set_camera_settings(
-    track: &InterfaceCell,
-    device_id: usize,
+    surface: DisplayCaptureSurface,
+    has_frame_size: bool,
     width: u32,
     height: u32,
-    frame_rate: u32,
+    has_frame_rate: bool,
+    frame_rate: f64,
+    shows_cursor: bool,
 ) {
-    AnyMediaStreamTrack::from_abi(track).set_settings(MediaTrackSettings {
-        // SAFETY: The caller hands over the ID.
-        device_id: Some(unsafe { Utf16String::from_raw_owned(device_id) }),
-        width: Some(width),
-        height: Some(height),
-        frame_rate: Some(f64::from(frame_rate)),
-        aspect_ratio: (height != 0).then(|| f64::from(width) / f64::from(height)),
+    let track = AnyMediaStreamTrack::from_abi(track);
+    // SAFETY: The caller hands over the ID.
+    let device_id = unsafe { Utf16String::from_raw_owned(device_id) };
+    let display_surface = Utf16String::from_utf8(surface.name());
+    let cursor = Utf16String::from_utf8(if shows_cursor { "always" } else { "never" });
+    let frame_size = (has_frame_size && width > 0 && height > 0).then_some((width, height));
+    track.capabilities.replace(MediaTrackCapabilities {
+        device_id: Some(device_id.clone()),
+        display_surface: Some(display_surface.clone()),
+        logical_surface: Some(true),
+        cursor: Some(vec![Utf16String::from_utf8("never"), Utf16String::from_utf8("always")]),
+        ..Default::default()
+    });
+    track.set_settings(MediaTrackSettings {
+        device_id: Some(device_id),
+        display_surface: Some(display_surface),
+        logical_surface: Some(true),
+        cursor: Some(cursor),
+        width: frame_size.map(|(width, _)| width),
+        height: frame_size.map(|(_, height)| height),
+        aspect_ratio: frame_size.map(|(width, height)| f64::from(width) / f64::from(height)),
+        frame_rate: has_frame_rate.then_some(frame_rate),
         ..Default::default()
     });
 }

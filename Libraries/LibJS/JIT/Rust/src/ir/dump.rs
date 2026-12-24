@@ -118,10 +118,14 @@ impl fmt::Display for ConditionText {
             BranchCondition::IndexInBounds => "IndexInBounds",
             BranchCondition::MagicalLength => "MagicalLength",
             BranchCondition::Extensible => "Extensible",
+            BranchCondition::OrdinaryIsExtensible => "OrdinaryIsExtensible",
             BranchCondition::HtmlDdaObject => "HtmlDdaObject",
             BranchCondition::HoleFillableArray => "HoleFillableArray",
             BranchCondition::ArrayIterator => "ArrayIterator",
             BranchCondition::ProxyObject => "ProxyObject",
+            BranchCondition::Date => "Date",
+            BranchCondition::DataView => "DataView",
+            BranchCondition::TypedArray => "TypedArray",
             BranchCondition::PlainArrayPrototypeChain => "PlainArrayPrototypeChain",
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 "ArrayWithRealmArrayPrototypeAndNoNamedProperties"
@@ -142,7 +146,9 @@ impl fmt::Display for ConditionText {
             BranchCondition::String => "String",
             BranchCondition::IdentityComparable => "IdentityComparable",
             BranchCondition::ResolvedString => "ResolvedString",
-            BranchCondition::Builtin(id) => return write!(f, "Builtin {id}"),
+            BranchCondition::Builtin(builtin) => return write!(f, "Builtin {builtin:?}"),
+            BranchCondition::Accessor { getter: None } => "Accessor",
+            BranchCondition::Accessor { getter: Some(getter) } => return write!(f, "Accessor {getter:?}"),
             BranchCondition::PropertyIteratorCacheValid => "PropertyIteratorCacheValid",
         };
         f.write_str(name)
@@ -208,16 +214,21 @@ impl fmt::Display for Inputs<'_, '_> {
 }
 
 /// Writes the text of a node's op, with `inputs` in place.
+/// What the generic call `call` assumes of its callee (see `GenericCall`), as " calling native" or " calling builtin".
+fn generic_call_text(graph: &Graph<'_>, call: Option<u32>) -> &'static str {
+    match call.and_then(|call| graph.generic_calls.get(call as usize)) {
+        Some(call) if call.native.is_some() => " calling native",
+        Some(call) if call.intrinsic.is_some() => " calling builtin",
+        _ => "",
+    }
+}
+
 fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &Inputs<'_, '_>) -> fmt::Result {
     let name = op.name();
     match op {
         Op::Constant(bits) => write!(f, "Constant {}", value::describe(*bits)),
         Op::LoadSlot { slot } => inputs.after(f, format_args!("LoadSlot {}", slot_name(layout, *slot))),
         Op::StoreSlot { slot } => inputs.after(f, format_args!("StoreSlot {}", slot_name(layout, *slot))),
-        Op::Phi => inputs.after(f, format_args!("Phi")),
-        Op::InitializeFrame => inputs.after(f, format_args!("InitializeFrame")),
-        Op::EnsureFrameInitialized => inputs.after(f, format_args!("EnsureFrameInitialized")),
-        Op::PublishFrame => inputs.after(f, format_args!("PublishFrame")),
         Op::Suspend { continuation, kind } => {
             let kind = match kind {
                 SuspendKind::Yield => "",
@@ -226,30 +237,9 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             };
             inputs.after(f, format_args!("Suspend pc {continuation}{kind}"))
         }
-        Op::BoxCell => inputs.after(f, format_args!("BoxCell")),
-        Op::LoadOuterEnvironment => inputs.after(f, format_args!("LoadOuterEnvironment")),
-        Op::LoadImmutableEnvironmentBinding { index } => {
-            inputs.after(f, format_args!("LoadImmutableEnvironmentBinding {index}"))
-        }
-        Op::LoadEnvironmentBinding { index } => inputs.after(f, format_args!("LoadEnvironmentBinding {index}")),
-        Op::StoreEnvironmentBinding { index } => inputs.after(f, format_args!("StoreEnvironmentBinding {index}")),
-        Op::SetLexicalEnvironment => inputs.after(f, format_args!("SetLexicalEnvironment")),
-        Op::SetLexicalAndVariableEnvironment => inputs.after(f, format_args!("SetLexicalAndVariableEnvironment")),
-        Op::LeavePrivateEnvironment => inputs.after(f, format_args!("LeavePrivateEnvironment")),
-        Op::KeepOwnEnvironments => inputs.after(f, format_args!("KeepOwnEnvironments")),
-        Op::IsCallable => inputs.after(f, format_args!("IsCallable")),
-        Op::CheckInt32 => inputs.after(f, format_args!("CheckInt32")),
-        Op::CheckNumber => inputs.after(f, format_args!("CheckNumber")),
-        Op::CheckIdentityComparable => inputs.after(f, format_args!("CheckIdentityComparable")),
-        Op::BoxInt32 => inputs.after(f, format_args!("BoxInt32")),
-        Op::BoxBool => inputs.after(f, format_args!("BoxBool")),
-        Op::CellAddress => inputs.after(f, format_args!("CellAddress")),
         Op::Int32Binary { op } => inputs.after(f, format_args!("Int32{op:?}")),
         Op::Int32WrappingBinary { op } => inputs.after(f, format_args!("Int32Wrapping{op:?}")),
         Op::Int32Compare { comparison } => inputs.after(f, format_args!("Int32{comparison:?}")),
-        Op::CheckElements { kind } => inputs.after(f, format_args!("CheckElements {kind:?}")),
-        Op::LoadElementAt { kind } | Op::StoreElementAt { kind } => inputs.after(f, format_args!("{name} {kind:?}")),
-        Op::SameValue => inputs.after(f, format_args!("SameValue")),
         Op::StrictlyEquals { equal: true } => inputs.after(f, format_args!("StrictlyEquals")),
         Op::StrictlyEquals { equal: false } => inputs.after(f, format_args!("StrictlyInequals")),
         Op::StringsEqual { equal: true } => inputs.after(f, format_args!("StringsEqual")),
@@ -258,19 +248,19 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::StringEqualsValue { equal: false } => inputs.after(f, format_args!("StringNotEqualsValue")),
         Op::TaggedEquals { equal: true } => inputs.after(f, format_args!("TaggedEquals")),
         Op::TaggedEquals { equal: false } => inputs.after(f, format_args!("TaggedNotEquals")),
-        Op::ToBoolean => inputs.after(f, format_args!("ToBoolean")),
-        Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => inputs.after(f, format_args!("{name}")),
-        Op::CallIntrinsic { intrinsic } => inputs.after(f, format_args!("CallIntrinsic {intrinsic:?}")),
-        Op::Generic { opcode, executable, pc } => {
+        Op::Generic {
+            opcode,
+            executable,
+            pc,
+            call,
+        } => {
             let site = Site {
                 executable: *executable,
                 pc: *pc,
             };
-            inputs.after(f, format_args!("Generic {} {site}", opcode.name()))
+            let assumes = generic_call_text(inputs.graph, *call);
+            inputs.after(f, format_args!("Generic {} {site}{assumes}", opcode.name()))
         }
-        Op::ArgumentCount => inputs.after(f, format_args!("ArgumentCount")),
-        Op::SliceArguments => inputs.after(f, format_args!("SliceArguments")),
-        Op::LoadFrameField { field } => inputs.after(f, format_args!("LoadFrameField {field:?}")),
         Op::LoadArgument { .. } => inputs.after(f, format_args!("LoadArgument")),
         Op::CallForwardingArguments { executable, pc } => {
             let site = Site {
@@ -292,13 +282,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             };
             let frames = InlinedFrames(*inlined_frame_bytes);
             let stores = if *stores_operands { " storing operands" } else { "" };
-            match target {
-                Some(target) => inputs.after(
-                    f,
-                    format_args!("CallDirect {site}{frames}{stores} of constant target {target}"),
-                ),
-                None => inputs.after(f, format_args!("CallDirect {site}{frames}{stores}")),
-            }
+            inputs.after(f, format_args!("CallDirect {site}{frames}{stores} of target {target}"))
         }
         Op::CallNative {
             executable,
@@ -306,6 +290,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             inlined_frame_bytes,
             stores_operands,
             through_call,
+            target,
         } => {
             let site = Site {
                 executable: *executable,
@@ -314,7 +299,10 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             let frames = InlinedFrames(*inlined_frame_bytes);
             let stores = if *stores_operands { " storing operands" } else { "" };
             let through = if *through_call { " through call" } else { "" };
-            inputs.after(f, format_args!("CallNative {site}{through}{frames}{stores}"))
+            inputs.after(
+                f,
+                format_args!("CallNative {site}{through}{frames}{stores} of target {target}"),
+            )
         }
         Op::CallNativeAccessor {
             executable,
@@ -367,16 +355,12 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             format_args!("AllocateFunction e{executable}:{shared_function_data_index}"),
         ),
         Op::InitializeElement { index } => inputs.after(f, format_args!("InitializeElement [{index}]")),
-        Op::CheckObject => inputs.after(f, format_args!("CheckObject")),
-        Op::CheckObjectOrNull => inputs.after(f, format_args!("CheckObjectOrNull")),
         Op::CheckValue { expected, .. } => inputs.after(f, format_args!("CheckValue {expected:#x}")),
         Op::CheckClosure { shared_data } => inputs.after(f, format_args!("CheckClosure {shared_data:#x}")),
         Op::LoadFunctionEnvironment { private: true } => {
             inputs.after(f, format_args!("LoadFunctionEnvironment private"))
         }
         Op::LoadFunctionEnvironment { private: false } => inputs.after(f, format_args!("LoadFunctionEnvironment")),
-        Op::EmptyToUndefined => inputs.after(f, format_args!("EmptyToUndefined")),
-        Op::Typeof => inputs.after(f, format_args!("Typeof")),
         Op::TypeofIs { kind, equal } => {
             let negation = if *equal { "" } else { "Not" };
             inputs.after(f, format_args!("TypeofIs{negation} {kind:?}"))
@@ -387,10 +371,6 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             inputs.after(f, format_args!("]"))
         }
         Op::CheckPrototypeChainValid { validity } => write!(f, "CheckPrototypeChainValid {validity:#x}"),
-        Op::AssumeValid => f.write_str("AssumeValid"),
-        Op::CheckInterrupt => f.write_str("CheckInterrupt"),
-        Op::AssumeLegacyArgumentsUnread => f.write_str("AssumeLegacyArgumentsUnread"),
-        Op::HasInPrototypeChain => inputs.after(f, format_args!("HasInPrototypeChain")),
         Op::LoadGlobalBinding { environment, index } => {
             write!(f, "LoadGlobalBinding {environment:#x}[{index}]")
         }
@@ -403,7 +383,6 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::LoadDirectGetter { descriptor, .. } => {
             inputs.after(f, format_args!("LoadDirectGetter +{}", descriptor.field.offset))
         }
-        Op::ProbeDirectIndexedGetter => inputs.after(f, format_args!("ProbeDirectIndexedGetter")),
         Op::CheckAccessorFunction { offset, part, function } => inputs.after(
             f,
             format_args!("CheckAccessorFunction +{offset} {part:?} {function:#x}"),
@@ -427,13 +406,18 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             f.write_str("]")
         }
         Op::CallSlowPath {
-            opcode, executable, pc, ..
+            opcode,
+            executable,
+            pc,
+            call,
+            ..
         } => {
             let site = Site {
                 executable: *executable,
                 pc: *pc,
             };
-            inputs.after(f, format_args!("{name} {} {site}", opcode.name()))
+            let assumes = generic_call_text(inputs.graph, *call);
+            inputs.after(f, format_args!("{name} {} {site}{assumes}", opcode.name()))
         }
         Op::Float64Unary { op } => inputs.after(f, format_args!("Float64{}", op.name())),
         Op::CallFloat64Function { function } => inputs.after(f, format_args!("CallFloat64{}", function.name())),
@@ -443,56 +427,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             let negation = if *holds { "" } else { "Not" };
             inputs.after(f, format_args!("Refine{negation}{}", ConditionText(*condition)))
         }
-        Op::SlowPathOutput { index } => inputs.after(f, format_args!("SlowPathOutput {index}")),
-        Op::UnboxInt32
-        | Op::Int32Abs
-        | Op::Int32Min
-        | Op::Uint32Min
-        | Op::Int32Max
-        | Op::Float64Min
-        | Op::Float64Max
-        | Op::Int32ToFloat64
-        | Op::BoolToInt32
-        | Op::UnboxDouble
-        | Op::BoxFloat64
-        | Op::StringAddress
-        | Op::StringLength
-        | Op::LoadStringCodeUnit
-        | Op::SingleCharacterString
-        | Op::Float64ToInt32
-        | Op::Float64ToUint8Clamped
-        | Op::CheckFloat64Int32
-        | Op::Uint32ShiftRight
-        | Op::Uint32ToFloat64
-        | Op::IntegerToString
-        | Op::CheckNoAlias
-        | Op::CheckAppendableArray
-        | Op::LoadElementsLength
-        | Op::LoadElementsCapacity
-        | Op::AppendElement
-        | Op::CallArrayPush
-        | Op::CallArraySplice
-        | Op::CallStoreHoleyElement
-        | Op::OpenArrayIteration
-        | Op::OpenPropertyIteration
-        | Op::LoadArrayIteratorArray
-        | Op::LoadArrayIteratorIndex
-        | Op::StoreArrayIteratorIndex
-        | Op::FinishArrayIterator
-        | Op::LoadPropertyIteratorKeyCount
-        | Op::LoadPropertyIteratorKey => inputs.after(f, format_args!("{name}")),
-        Op::CheckBounds
-        | Op::CheckNotHole
-        | Op::CheckInitialized
-        | Op::CheckTypedArray
-        | Op::CheckArray
-        | Op::CheckPropertyAbsenceCacheable
-        | Op::CheckNonNegativeInt32
-        | Op::CheckUint32IsInt32
-        | Op::LoadTypedArrayLength
-        | Op::LoadTypedArrayDataOffset
-        | Op::TypedArrayDataAddress
-        | Op::CheckTypedArrayStorage => inputs.after(f, format_args!("{name}")),
+        Op::AtomicsAccess { op, element } => inputs.after(f, format_args!("Atomics{op:?} {element:?}")),
         Op::ConcatenateStrings { key: false } => inputs.after(f, format_args!("ConcatenateStrings")),
         Op::ConcatenateStrings { key: true } => inputs.after(f, format_args!("ConcatenateKeyStrings")),
         Op::ProbeHasProperty { own: true } => inputs.after(f, format_args!("ProbeHasOwnProperty")),
@@ -503,17 +438,22 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::ProbePropertyCache {
             executable,
             cache,
-            direct_getters,
+            native_getters,
             ..
-        } if !direct_getters.is_empty() => inputs.after(
+        }
+        | Op::ProbeKeyedCache {
+            executable,
+            cache,
+            native_getters,
+        } if !native_getters.is_empty() => inputs.after(
             f,
             format_args!(
-                "{name} cache e{executable}:{cache} direct getters {}",
-                direct_getters.len()
+                "{name} cache e{executable}:{cache} native getters {}",
+                native_getters.len()
             ),
         ),
         Op::ProbePropertyCache { executable, cache, .. }
-        | Op::ProbeKeyedCache { executable, cache }
+        | Op::ProbeKeyedCache { executable, cache, .. }
         | Op::ProbeKeyedStore { executable, cache }
         | Op::ProbeFieldDefinition { executable, cache }
         | Op::ProbePropertyStore { executable, cache, .. } => {
@@ -550,9 +490,17 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             inputs.after(f, format_args!("BranchOnPc @{pc}"))?;
             write!(f, " -> {}, {}", BlockName(*if_true), BlockName(*if_false))
         }
-        Op::Return => inputs.after(f, format_args!("Return")),
-        Op::Exit { kind } => inputs.after(f, format_args!("Exit {kind:?}")),
-        Op::Unreachable => inputs.after(f, format_args!("Unreachable")),
+        // NB: Other ops are written as their name and their fields.
+        _ => inputs.after(f, format_args!("{name}{}", OpFields(op))),
+    }
+}
+
+/// The fields of an op as `Op::write_fields()` writes them.
+struct OpFields<'a, 'z>(&'a Op<'z>);
+
+impl fmt::Display for OpFields<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write_fields(f)
     }
 }
 

@@ -132,32 +132,19 @@ INDEXED_PROPERTY_FIELDS = {
 
 def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -> list[str]:
     interfaces = interface_and_inherited_interfaces(context, interface)
-    is_location = any(interface_in_chain.name == "Location" for interface_in_chain in interfaces)
     is_global = any("Global" in interface_in_chain.extended_attributes for interface_in_chain in interfaces)
     legacy_platform_object_fields = legacy_platform_object_info_fields(context, interface)
 
     flags = ["platform_object_host_class_flags"]
-    if is_location:
-        flags.append("JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS")
-        flags.append("JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS")
     if is_global:
         flags.append("JS_HOST_CLASS_IS_GLOBAL_OBJECT")
     if is_global:
         flags.append("JS_HOST_CLASS_IMMUTABLE_PROTOTYPE")
     if legacy_platform_object_fields is not None and set(legacy_platform_object_fields) <= INDEXED_PROPERTY_FIELDS:
         flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE")
-    elif legacy_platform_object_fields is not None or is_location:
+    elif legacy_platform_object_fields is not None:
         flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE")
     return flags
-
-
-def wrapper_keeps_shape(context: GenerationContext, interface: Interface) -> bool:
-    """Whether the new wrappers of the interface in a realm share the shape that the realm keeps for them."""
-    # NB: Each wrapper of a class that is not cacheable across realms gets a shape of its own, and a [Global] wrapper
-    #     is created once per realm.
-    is_global = "Global" in interface.extended_attributes
-    flags = wrapper_host_class_flags(context, interface)
-    return not is_global and "JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS" not in flags
 
 
 def has_unforgeable_members(interface: Interface) -> bool:
@@ -186,22 +173,12 @@ def wrapper_is_only_created_with_kept_shape(context: GenerationContext, interfac
     """Whether the function that creates a new wrapper of the interface does nothing beyond creating it with the shape
     that its realm keeps for the wrappers of the interface, once the realm keeps one: so that the Rust bindings may
     create the wrapper themselves then."""
-    return (
-        wrapper_keeps_shape(context, interface)
-        and not interfaces_defining_unforgeable_members_on_wrapper(context, interface)
-        and interface.name != "Location"
+    return "Global" not in interface.extended_attributes and not interfaces_defining_unforgeable_members_on_wrapper(
+        context, interface
     )
 
 
-# Location's internal methods are hooks that the Rust bindings define, in
-# Libraries/LibWeb/Bindings/Rust/src/html/location_internal_methods.rs. The hooks of the other wrappers are in
-# Libraries/LibWeb/Bindings/Rust/src/bindings/platform_object.rs.
-LOCATION_WRAPPER_HOOKS = "web_html_location_wrapper_hooks"
-
-
 def wrapper_host_class_hooks(context: GenerationContext, interface: Interface) -> str:
-    if interface.name == "Location":
-        return LOCATION_WRAPPER_HOOKS
     legacy_platform_object_info_fields_of_wrapper = legacy_platform_object_info_fields(context, interface)
     if legacy_platform_object_info_fields_of_wrapper is None:
         return "web_bindings_platform_object_hooks"

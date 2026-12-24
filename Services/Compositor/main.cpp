@@ -7,7 +7,6 @@
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
 #include <Compositor/FontSkia.h>
-#include <Compositor/MainDispatchQueue.h>
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/Sandbox.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -16,6 +15,7 @@
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/InheritedHandles.h>
+#include <LibCore/Platform/MainDispatchQueue.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
@@ -123,7 +123,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (enable_test_mode)
         Compositor::use_test_font_rendering();
 
-    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(TRY(String::from_utf8(resource_root))));
+    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(resource_root));
     if (force_fontconfig)
         Compositor::set_font_rasterizer(Compositor::FontRasterizer::FreeType);
 
@@ -156,7 +156,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
 #ifdef AK_OS_MACOS
-    if (auto result = Compositor::drain_main_dispatch_queue_in_event_loop(); result.is_error())
+    if (auto result = Core::Platform::drain_main_dispatch_queue_in_event_loop(); result.is_error())
         warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());
 #endif
 

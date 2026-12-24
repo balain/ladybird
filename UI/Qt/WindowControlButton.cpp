@@ -6,6 +6,7 @@
 
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/Icon.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WindowControlButton.h>
 
@@ -14,6 +15,7 @@
 
 #include <QBoxLayout>
 #include <QEnterEvent>
+#include <QIcon>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -27,10 +29,17 @@
 #    include <LibCore/Environment.h>
 #    include <LibFileSystem/FileSystem.h>
 #    include <UI/Qt/BrowserWindow.h>
+#    include <UI/Qt/StringUtils.h>
 
 #    include <QApplication>
+#    include <QDBusConnection>
+#    include <QDBusMessage>
+#    include <QDBusPendingCallWatcher>
+#    include <QDBusPendingReply>
+#    include <QDBusVariant>
 #    include <QSettings>
 #    include <QStandardPaths>
+#    include <QThreadPool>
 // NB: GLib uses "signals" as a name, which Qt defines as a keyword.
 #    pragma push_macro("signals")
 #    undef signals
@@ -59,6 +68,31 @@ static char const* object_name_for_type(ControlButton type)
         return "LadybirdWindowButton";
     case ControlButton::Close:
         return "LadybirdCloseWindowButton";
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// The icon that the desktop's icon theme has for a window control. A theme without all of them gives none, so that its
+// icons never sit next to our own glyphs.
+static QIcon window_control_theme_icon(ControlButton type, bool is_maximized, QColor const& color)
+{
+    static auto const minimize = QStringLiteral("window-minimize-symbolic");
+    static auto const maximize = QStringLiteral("window-maximize-symbolic");
+    static auto const restore = QStringLiteral("window-restore-symbolic");
+    static auto const close = QStringLiteral("window-close-symbolic");
+
+    for (auto const& name : { minimize, maximize, restore, close }) {
+        if (!QIcon::hasThemeIcon(name))
+            return {};
+    }
+
+    switch (type) {
+    case ControlButton::Minimize:
+        return theme_icon_in_color(minimize, color);
+    case ControlButton::Maximize:
+        return theme_icon_in_color(is_maximized ? restore : maximize, color);
+    case ControlButton::Close:
+        return theme_icon_in_color(close, color);
     }
     VERIFY_NOT_REACHED();
 }
@@ -107,6 +141,19 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
         painter.drawEllipse(circle);
     }
 
+    auto inactive = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive;
+    auto glyph_color = inactive ? chrome.muted : chrome.icon;
+    if (is_close_hovered)
+        glyph_color = ChromeStyle::chrome_destructive_text();
+
+    auto is_maximized = window()->isMaximized();
+    if (auto icon = window_control_theme_icon(m_type, is_maximized, glyph_color); !icon.isNull()) {
+        QRect icon_rect { {}, iconSize() };
+        icon_rect.moveCenter(circle.toRect().center());
+        icon.paint(&painter, icon_rect);
+        return;
+    }
+
     QPainterPath glyph;
     switch (m_type) {
     case ControlButton::Minimize:
@@ -114,7 +161,16 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
         glyph.lineTo(8.5, 5);
         break;
     case ControlButton::Maximize:
-        glyph.addRoundedRect(QRectF(1.5, 1.5, 7, 7), 1.5, 1.5);
+        if (is_maximized) {
+            // The restored window, in front of the top and right edges of another.
+            glyph.addRoundedRect(QRectF(1, 3.5, 5.5, 5.5), 1.5, 1.5);
+            glyph.moveTo(3.5, 1);
+            glyph.lineTo(7.5, 1);
+            glyph.quadTo(9, 1, 9, 2.5);
+            glyph.lineTo(9, 6.5);
+        } else {
+            glyph.addRoundedRect(QRectF(1.5, 1.5, 7, 7), 1.5, 1.5);
+        }
         break;
     case ControlButton::Close:
         glyph.moveTo(1.5, 1.5);
@@ -123,10 +179,6 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
         glyph.lineTo(1.5, 8.5);
         break;
     }
-    auto inactive = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive;
-    auto glyph_color = inactive ? chrome.muted : chrome.icon;
-    if (is_close_hovered)
-        glyph_color = ChromeStyle::chrome_destructive_text();
     painter.translate(circle.center() - QPointF(ROUND_BUTTON_GLYPH_SIZE / 2, ROUND_BUTTON_GLYPH_SIZE / 2));
     painter.setPen(QPen(glyph_color, ROUND_BUTTON_GLYPH_STROKE_WIDTH, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.setBrush(Qt::NoBrush);
@@ -181,27 +233,11 @@ static void set_gnome_button_layout(DesktopWindowButtons& buttons, StringView la
     buttons.close = layout.contains("close"sv);
 }
 
-static void apply_portal_button_layout(GVariant* reply)
+static void apply_portal_button_layout(QString const& layout)
 {
-    GVariant* value = nullptr;
-    g_variant_get(reply, "(v)", &value);
-    g_variant_unref(reply);
-    if (g_variant_is_of_type(value, G_VARIANT_TYPE_VARIANT)) {
-        auto* inner_value = g_variant_get_variant(value);
-        g_variant_unref(value);
-        value = inner_value;
-    }
-    if (!g_variant_is_of_type(value, G_VARIANT_TYPE_STRING)) {
-        g_variant_unref(value);
-        return;
-    }
-
     auto& buttons = desktop_window_buttons();
     auto previous_buttons = buttons;
-    gsize layout_length = 0;
-    auto const* layout = g_variant_get_string(value, &layout_length);
-    set_gnome_button_layout(buttons, StringView { layout, layout_length });
-    g_variant_unref(value);
+    set_gnome_button_layout(buttons, ak_byte_string_from_qstring(layout));
     if (buttons == previous_buttons)
         return;
 
@@ -215,41 +251,35 @@ static void apply_portal_button_layout(GVariant* reply)
     }
 }
 
-static void call_settings_method(GDBusConnection* connection, char const* method, GAsyncReadyCallback callback)
+static void read_button_layout(QDBusConnection const& bus, bool use_deprecated_read = false)
 {
-    g_dbus_connection_call(connection, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, SETTINGS_INTERFACE, method,
-        g_variant_new("(ss)", WM_PREFERENCES_SCHEMA, BUTTON_LAYOUT_KEY), G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, -1,
-        nullptr, callback, nullptr);
+    auto message = QDBusMessage::createMethodCall(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, SETTINGS_INTERFACE, use_deprecated_read ? "Read" : "ReadOne");
+    message << QString(WM_PREFERENCES_SCHEMA) << QString(BUTTON_LAYOUT_KEY);
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(message), qApp);
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, qApp, [bus, use_deprecated_read](QDBusPendingCallWatcher* watcher) {
+        watcher->deleteLater();
+        QDBusPendingReply<QDBusVariant> reply = *watcher;
+        if (reply.isError()) {
+            if (!use_deprecated_read && reply.error().type() == QDBusError::UnknownMethod)
+                read_button_layout(bus, true);
+            return;
+        }
+
+        auto value = reply.value().variant();
+        if (value.typeId() == qMetaTypeId<QDBusVariant>())
+            value = value.value<QDBusVariant>().variant();
+        if (value.typeId() == QMetaType::QString)
+            apply_portal_button_layout(value.toString());
+    });
 }
 
-static void did_read_portal_button_layout(GObject* source, GAsyncResult* result, gpointer)
+void read_portal_button_layout()
 {
-    if (auto* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, nullptr))
-        apply_portal_button_layout(reply);
-}
-
-static void did_read_one_portal_button_layout(GObject* source, GAsyncResult* result, gpointer)
-{
-    auto* connection = G_DBUS_CONNECTION(source);
-    GError* error = nullptr;
-    auto* reply = g_dbus_connection_call_finish(connection, result, &error);
-    // Portals before version 2 have only Settings.Read, which wraps the value in one more variant.
-    if (!reply && g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
-        call_settings_method(connection, "Read", did_read_portal_button_layout);
-    g_clear_error(&error);
-    if (reply)
-        apply_portal_button_layout(reply);
-}
-
-static void read_portal_button_layout()
-{
-    // Connecting synchronously sends the read while the first window is being built, so its answer is usually in
-    // before that window is painted.
-    auto* connection = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
-    if (!connection)
-        return;
-    call_settings_method(connection, "ReadOne", did_read_one_portal_button_layout);
-    g_object_unref(connection);
+    QThreadPool::globalInstance()->start([application = QCoreApplication::instance()] {
+        auto bus = QDBusConnection::sessionBus();
+        if (bus.isConnected())
+            QMetaObject::invokeMethod(application, [bus] { read_button_layout(bus); });
+    });
 }
 
 static Optional<ByteString> read_gsettings_button_layout()

@@ -18,8 +18,6 @@
 //! The list is kept up to date where the DOM algorithms keep the map of elements by ID: as elements connect,
 //! disconnect and move, and as their id and name attributes change.
 
-use core::ffi::c_void;
-
 use ak::Utf16FlyString;
 use ak::Utf16StringUnits;
 use hashbrown::HashSet;
@@ -27,7 +25,6 @@ use hashbrown::HashSet;
 use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::id_map;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{DOCUMENT_POSITION_FOLLOWING, compare_document_position};
@@ -36,8 +33,6 @@ use crate::dom::strings::units_equal;
 use crate::html::all_collection::non_empty_id;
 use crate::html::all_collection::non_empty_name;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://html.spec.whatwg.org/multipage/dom.html#exposed
 fn is_exposed(element: NodeRef) -> bool {
@@ -139,7 +134,7 @@ pub(crate) fn is_named_object_of_window(main_thread: &MainThread<'_>, element: N
     // the following:
 
     // - document-tree child navigables of window's associated Document whose target name is name;
-    // NB: Window::named_item() handles the navigables.
+    // NB: The named item of the window handles the navigables.
 
     // - embed, form, img, or object elements that have a name content attribute whose value is name and are in a
     //   document tree with window's associated Document as their root; and
@@ -241,8 +236,8 @@ pub(crate) fn window_named_elements(
 }
 
 /// Whether an element of the document tree of `document` is among the named objects of its window with the name
-/// `name`, for Window::is_supported_property_name().
-fn window_has_named_element(main_thread: &MainThread<'_>, document: NodeRef, name: &Utf16FlyString) -> bool {
+/// `name`.
+pub(crate) fn window_has_named_element(main_thread: &MainThread<'_>, document: NodeRef, name: &Utf16FlyString) -> bool {
     if id_map::element_with_id(document, name).1 != 0 {
         return true;
     }
@@ -417,51 +412,17 @@ impl MovedElements {
     }
 }
 
-/// Calls `callback` with `context` and the raw word of each name that the elements of the document tree of `document`
-/// contribute to the supported property names of its window: the names of its embed, form, img and object elements
-/// that have one, in tree order, and then the ID of each of its elements that has one, in no particular order, for
-/// Window::supported_property_names().
-///
-/// # Safety
-///
-/// The document must be live, `callback` must not change the tree or the IDs and names of its elements, and the call
-/// must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_window_for_each_named_element_name(
-    document: &NodeCell,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(context: *mut c_void, name: usize),
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+/// The names that the elements of the document tree of `document` contribute to the supported property names of its
+/// window: the names of its embed, form, img and object elements that have one, in tree order, and then the ID of each
+/// of its elements that has one, in no particular order.
+pub(crate) fn window_named_element_names(main_thread: &MainThread<'_>, document: NodeRef) -> Vec<Utf16FlyString> {
     let elements = potentially_named_elements(document);
-    for index in 0..elements.len() {
-        let element = elements.get(index);
-        if !is_named_object_of_window_by_name(element) {
-            continue;
-        }
-        if let Some(name) = non_empty_name(&main_thread, element) {
-            // SAFETY: Guaranteed by the caller, and the string lives for the call.
-            unsafe { callback(context, name.to_fly_string().raw_identity()) };
-        }
-    }
-    id_map::for_each_id(document, |id| {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { callback(context, id) }
-    });
-}
-
-/// Whether an element of the document tree of `document` is among the named objects of its window with the name whose
-/// raw word is `name`, for Window::is_supported_property_name().
-///
-/// # Safety
-///
-/// The document must be live, `name` the raw word of a live string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_window_has_named_element(document: &NodeCell, name: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: The caller lends a live fly string for the call, whose reference the ManuallyDrop never releases.
-    let name = core::mem::ManuallyDrop::new(unsafe { Utf16FlyString::from_raw_owned(name) });
-    window_has_named_element(&main_thread, document, &name)
+    let mut names = (0..elements.len())
+        .map(|index| elements.get(index))
+        .filter(|&element| is_named_object_of_window_by_name(element))
+        .filter_map(|element| non_empty_name(main_thread, element))
+        .map(|name| name.to_fly_string())
+        .collect::<Vec<_>>();
+    id_map::for_each_id(document, |id| names.push(id.clone()));
+    names
 }

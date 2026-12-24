@@ -27,11 +27,12 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
 };
-use crate::bindings::global_object::global_object_is_window;
+use crate::bindings::global_object::{CppWindow, global_object_is_window, window_from_global_object};
 use crate::bindings::intrinsics::css_style_sheet_is_exposed;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world_realms::register_realm_of_world;
 use crate::bindings::wrapper::{create_wrapper, remember_global_object_wrapper};
+use crate::dom::mutation_observer::MutationObserversOfAgent;
 use crate::html::microtask_queue::{EventLoopOfAgent, Microtask, perform_a_microtask_checkpoint};
 use crate::html::window_proxy::ensure_window_proxy_object;
 
@@ -82,6 +83,17 @@ unsafe fn realm_of_cell(cell: NonNull<c_void>) -> Gc<Realm> {
         .expect("a realm execution context has a realm")
 }
 
+/// Each preparation to run a callback pushes its settings and increments the
+/// skip-when-determining-incumbent counter of the topmost script-having context.
+/// The count for a context is just how many entries on the stack name it.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#skip-when-determining-incumbent-counter
+#[derive(Trace)]
+struct BackupIncumbent {
+    settings: CppEnvironmentSettingsObject,
+    #[gc(untraced = "the VM traces the execution context stack")]
+    skipped_context: Option<NonNull<ExecutionContext>>,
+}
+
 /// What the algorithms of this module and of the microtask queue keep for the surrounding agent.
 #[derive(Default, Trace)]
 pub(crate) struct AgentData {
@@ -91,12 +103,9 @@ pub(crate) struct AgentData {
     pub(crate) microtask_queue: GcRefCell<VecDeque<Microtask>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack
     // NB: The spec gives every event loop one. An agent has one event loop, so its stack is kept here.
-    backup_incumbent_settings_object_stack: GcRefCell<Vec<CppEnvironmentSettingsObject>>,
-    /// https://html.spec.whatwg.org/multipage/webappapis.html#skip-when-determining-incumbent-counter
-    // NB: Only the execution contexts whose counter is not zero, with the counter, which saves execution contexts the
-    //     room for one.
-    #[gc(untraced = "the execution contexts are on the execution context stack, which the VM traces")]
-    skip_when_determining_incumbent_counters: RefCell<Vec<(NonNull<ExecutionContext>, u32)>>,
+    backup_incumbent_settings_object_stack: GcRefCell<Vec<BackupIncumbent>>,
+    /// What the agent keeps for the mutation observers and the slots of its nodes, see mutation_observer.rs.
+    pub(crate) mutation_observers: MutationObserversOfAgent,
     /// The global object wrappers of the realms being set up, which nothing else keeps alive until the bindings
     /// remember them for their realm, see wrapper.rs. The agent keeps them, so that a realm whose set up never
     /// finishes leaves nothing behind that outlives the heap of its VM.
@@ -258,90 +267,69 @@ fn topmost_script_having_execution_context(vm: &Vm) -> Option<NonNull<ExecutionC
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#prepare-to-run-a-callback
 pub(crate) fn prepare_to_run_a_callback(vm: &Vm, settings: &CppEnvironmentSettingsObject) {
-    let data = agent_data(vm);
-
     // 1. Push settings onto the backup incumbent settings object stack.
-    data.backup_incumbent_settings_object_stack
-        .borrow_mut(vm)
-        .push(settings.clone());
-
     // 2. Let context be the topmost script-having execution context.
     // 3. If context is not null, increment context's skip-when-determining-incumbent counter.
-    if let Some(context) = topmost_script_having_execution_context(vm) {
-        let mut counters = data.skip_when_determining_incumbent_counters.borrow_mut();
-        match counters.iter_mut().find(|(counted, _)| *counted == context) {
-            Some((_, count)) => *count += 1,
-            None => counters.push((context, 1)),
-        }
-    }
+    agent_data(vm)
+        .backup_incumbent_settings_object_stack
+        .borrow_mut(vm)
+        .push(BackupIncumbent {
+            settings: settings.clone(),
+            skipped_context: topmost_script_having_execution_context(vm),
+        });
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
 pub(crate) fn clean_up_after_running_a_callback(vm: &Vm, settings: &CppEnvironmentSettingsObject) {
-    let data = agent_data(vm);
-
-    // 1. Let context be the topmost script-having execution context.
-    // 2. If context is not null, decrement context's skip-when-determining-incumbent counter.
-    if let Some(context) = topmost_script_having_execution_context(vm) {
-        let mut counters = data.skip_when_determining_incumbent_counters.borrow_mut();
-        let index = counters
-            .iter()
-            .position(|(counted, _)| *counted == context)
-            .expect("the topmost script-having execution context has a skip-when-determining-incumbent counter");
-        let count = &mut counters[index].1;
-        assert!(*count > 0);
-        *count -= 1;
-        if *count == 0 {
-            counters.remove(index);
-        }
-    }
-
-    let mut stack = data.backup_incumbent_settings_object_stack.borrow_mut(vm);
-
-    // 3. Assert: the topmost entry of the backup incumbent settings object stack is settings.
-    assert!(
-        stack.last().is_some_and(|top| top.as_ptr() == settings.as_ptr()),
+    // OPTIMIZATION: The callback has unwound to the same script-having context. Removing the stack entry
+    //               also decrements that context's skip-when-determining-incumbent counter.
+    let top = agent_data(vm)
+        .backup_incumbent_settings_object_stack
+        .borrow_mut(vm)
+        .pop()
+        .expect("running a callback pushed its settings");
+    debug_assert_eq!(top.skipped_context, topmost_script_having_execution_context(vm));
+    assert_eq!(
+        top.settings.as_ptr(),
+        settings.as_ptr(),
         "the settings object is the topmost entry of the backup incumbent settings object stack"
     );
-
-    // 4. Remove settings from the backup incumbent settings object stack.
-    stack.pop();
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#incumbent-settings-object
+/// https://html.spec.whatwg.org/multipage/webappapis.html#incumbent-settings-object
 pub(crate) fn incumbent_settings_object(vm: &Vm) -> CppEnvironmentSettingsObject {
     // 1. Let context be the topmost script-having execution context.
     let context = topmost_script_having_execution_context(vm);
-
     // 2. If context is null, or if context's skip-when-determining-incumbent counter is greater than zero:
-    let skips_context = |context: NonNull<ExecutionContext>| {
+    let context = {
         let data = agent_data(vm);
-        let counters = data.skip_when_determining_incumbent_counters.borrow();
-        counters.iter().any(|(counted, _)| *counted == context)
-    };
-    let context = match context {
-        Some(context) if !skips_context(context) => context,
-        _ => {
-            let data = agent_data(vm);
-            let stack = data.backup_incumbent_settings_object_stack.borrow();
-
-            // 1. Assert: the backup incumbent settings object stack is not empty.
-            // NB: If this assertion fails, it's because the incumbent settings object was used with no involvement of
-            //     JavaScript.
-            // 2. Return the topmost entry of the backup incumbent settings object stack.
-            return stack
-                .last()
-                .expect("the backup incumbent settings object stack is not empty")
-                .clone();
+        let stack = data.backup_incumbent_settings_object_stack.borrow();
+        match context {
+            Some(context) if !stack.iter().rev().any(|entry| entry.skipped_context == Some(context)) => context,
+            _ => {
+                // 1. Assert: the backup incumbent settings object stack is not empty.
+                // 2. Return the topmost entry of the backup incumbent settings object stack.
+                return stack
+                    .last()
+                    .expect("the backup incumbent settings object stack is not empty")
+                    .settings
+                    .clone();
+            }
         }
     };
-
     // 3. Return context's Realm component's settings object.
     // SAFETY: The context is live, on the stack of the VM.
     let realm = unsafe { context.as_ref() }
         .realm()
         .expect("a script-having execution context has a realm");
     settings_object_of_realm(vm, realm)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-incumbent-global
+pub(crate) fn incumbent_window(vm: &Vm) -> CppWindow {
+    // Similarly, the incumbent global object is the global object of the incumbent settings object.
+    window_from_global_object(incumbent_settings_object(vm).global_object())
+        .expect("the incumbent global object is a Window")
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-entry-realm
@@ -368,6 +356,12 @@ fn entry_realm(vm: &Vm) -> Gc<Realm> {
     unsafe { entry_execution_context.as_ref() }
         .realm()
         .expect("a realm execution context has a realm")
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#entry-settings-object
+pub(crate) fn entry_settings_object(vm: &Vm) -> CppEnvironmentSettingsObject {
+    // Then, the entry settings object is the environment settings object of the entry realm.
+    settings_object_of_realm(vm, entry_realm(vm))
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#specifier-resolution-record
@@ -469,12 +463,11 @@ pub extern "C" fn web_html_incumbent_settings_object() -> *mut c_void {
     incumbent_settings_object(vm).as_ptr()
 }
 
-/// entry_settings_object(), for C++: https://html.spec.whatwg.org/multipage/webappapis.html#entry-settings-object
+/// entry_settings_object(), for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_entry_settings_object() -> *mut c_void {
     let vm = Vm::of_this_thread();
-    // Then, the entry settings object is the environment settings object of the entry realm.
-    settings_object_of_realm(vm, entry_realm(vm)).as_ptr()
+    entry_settings_object(vm).as_ptr()
 }
 
 /// current_settings_object(), for C++.
@@ -615,17 +608,16 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
 
 /// Sets up the web interfaces of a window in the realm of the realm execution context, a RealmExecutionContext cell
 /// from create_a_new_javascript_realm(), whose global object is a wrapper of the window, and gives the global object
-/// the internals property if C++ created an Internals object for the window, and the chrome property in the Chrome
+/// the internals property if the window exposes the Internals object, and the chrome property in the Chrome
 /// navigator compatibility mode, in the main world of a process that hosts no pages of an extension.
 ///
 /// # Safety
 ///
-/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data, and
-/// `internals` null or the cell of a live Internals object.
+/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
     realm_execution_context: NonNull<c_void>,
-    internals: Option<NonNull<c_void>>,
+    is_internals_object_exposed: bool,
     process_hosts_extension_pages: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
@@ -638,11 +630,12 @@ pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
             crate::bindings::interface::NavigatorCompatibilityMode::Chrome,
         )
     {
+        // Pages can see the order, and can take a chrome property at the end as a sign of a spoofed browser.
         crate::html::chrome_object::define_chrome_property(realm);
     }
-    if let Some(internals) = internals {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { crate::internals::internals::define_internals_property(realm, internals) };
+    crate::bindings::intrinsics::define_interfaces_exposed_on_window(Vm::of_this_thread(), realm);
+    if is_internals_object_exposed {
+        crate::internals::internals::define_internals_property(realm);
     }
 }
 

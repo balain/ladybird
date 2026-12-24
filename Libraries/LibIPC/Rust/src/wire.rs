@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::os::fd::OwnedFd as OwnedDescriptor;
 
 use crate::attachment::Attachment;
+use crate::reply::ReplyTo;
+use crate::transport_handle::TransportHandle;
 
 pub use libipc_rust_macros::{Decode, Encode};
 
@@ -698,9 +700,16 @@ pub trait EndpointMessage: Encode {
     where
         Self: Sized,
     {
-        let mut encoder = Encoder::new();
-        encoder.encode(&Self::ENDPOINT_MAGIC)?;
-        encoder.encode(&Self::MESSAGE_ID)?;
+        self.encode_message_with_capacity(0)
+    }
+
+    /// Reserve room for the entire message, including its header, before encoding it.
+    fn encode_message_with_capacity(self, capacity: usize) -> Result<EncodedMessage, EncodeError>
+    where
+        Self: Sized,
+    {
+        let mut encoder = Encoder::with_bytes(Vec::with_capacity(capacity));
+        encoder.encode(&MessageHeader::of::<Self>())?;
         encoder.encode_owned(self)?;
         Ok(encoder.finish())
     }
@@ -711,24 +720,78 @@ pub trait SyncMessage: EndpointMessage {
     type Response: EndpointMessage + Decode;
 }
 
+/// A request whose response comes when the peer has it, and goes to a callback.
+pub trait AsyncMessage: EndpointMessage {
+    type Response: EndpointMessage + Decode;
+}
+
+// A caller that needs the answer on the spot can also wait for an asynchronous reply.
+impl<Request: AsyncMessage> SyncMessage for Request {
+    type Response = Request::Response;
+}
+
 /// An endpoint that Rust alone speaks: the messages it receives, and what handles them.
 pub trait Endpoint: 'static {
     const MAGIC: u32;
+    /// `ChannelEnd<MAGIC>`, for a holder that receives the messages of this endpoint.
+    type End: From<TransportHandle> + Into<TransportHandle>;
     type Message;
     type Handler: ?Sized;
 
     /// Decodes a message of this endpoint, allowing unused bytes and attachments as C++ does.
     fn decode(bytes: &[u8], attachments: Vec<Attachment>) -> Result<Self::Message, DecodeError>;
 
-    /// Answers with the encoded response of a synchronous message.
-    fn handle(handler: &mut Self::Handler, message: Self::Message) -> Result<Option<EncodedMessage>, DispatchError>;
+    /// Answers with the encoded response of a synchronous message, unless its handler answers `reply_to` later, as that
+    /// of an asynchronous request does.
+    fn handle(
+        handler: &mut Self::Handler,
+        message: Self::Message,
+        reply_to: ReplyTo,
+    ) -> Result<Option<EncodedMessage>, DispatchError>;
 
     fn peer_disconnected(handler: &mut Self::Handler);
 }
 
-/// Reads the endpoint magic number and message ID that a message starts with.
+/// What a message starts with: `IPC::MessageHeader`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct MessageHeader {
+    pub endpoint_magic: u32,
+    pub message_id: i32,
+    /// The number that the sender of a request gave it, which the response carries back. 0 in any other message.
+    pub request_id: u64,
+}
+
+/// The message ID of a response, on any endpoint, that says that the peer let go of the request without answering it.
+pub const ABANDONED_REQUEST_MESSAGE_ID: i32 = 0;
+/// The message ID, on the endpoint of a request, that says that the peer waits for the response no longer:
+/// `IPC::CANCELLED_REQUEST_MESSAGE_ID`.
+pub const CANCELLED_REQUEST_MESSAGE_ID: i32 = -1;
+
+impl MessageHeader {
+    pub const SIZE: usize = 16;
+
+    pub fn of<Message: EndpointMessage>() -> Self {
+        Self {
+            endpoint_magic: Message::ENDPOINT_MAGIC,
+            message_id: Message::MESSAGE_ID,
+            request_id: 0,
+        }
+    }
+
+    pub fn read(message: &[u8]) -> Option<Self> {
+        Decoder::new(message, []).decode().ok()
+    }
+}
+
+/// Numbers an encoded request or response. Panics if the message does not start with a header.
+pub fn set_request_id(message: &mut [u8], request_id: u64) {
+    message[MessageHeader::SIZE - size_of::<u64>()..MessageHeader::SIZE].copy_from_slice(&request_id.to_ne_bytes());
+}
+
+/// Reads the endpoint magic number and message ID that a message starts with, and passes over the rest of its header.
 pub fn decode_message_header(decoder: &mut Decoder<'_>) -> Result<(u32, i32), DecodeError> {
-    Ok((decoder.decode()?, decoder.decode()?))
+    let header = decoder.decode::<MessageHeader>()?;
+    Ok((header.endpoint_magic, header.message_id))
 }
 
 /// A message as it goes to a transport: its bytes, which start with its header, and its attachments.

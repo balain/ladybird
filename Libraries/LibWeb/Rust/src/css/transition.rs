@@ -168,13 +168,15 @@ fn property_values_are_transitionable(
         return true;
     }
 
-    let result = crate::css::animation::interpolate_value(
-        Some(context),
-        property_id,
-        unsafe { &*old_value },
-        unsafe { &*new_value },
-        0.5,
-    );
+    // SAFETY: The transition step keeps both computed values alive for the comparison.
+    let (old_value, new_value) = unsafe { (&*old_value, &*new_value) };
+    if property_id == crate::css::property_metadata::property_id::TRANSFORM
+        && crate::css::animation::can_interpolate_matching_transforms(old_value, new_value)
+    {
+        return true;
+    }
+
+    let result = crate::css::animation::interpolate_value(Some(context), property_id, old_value, new_value, 0.5);
     assert!(result.handled);
     result.value.is_some()
 }
@@ -588,8 +590,7 @@ impl TransitionDecision {
             current_color: Some(
                 after_longhands.effective_value(after_overlay, crate::css::property_metadata::property_id::COLOR),
             ),
-            has_length_resolution_context: true,
-            length_resolution_context: engine.transition_length_resolution_context(&self.after),
+            length_resolution_context: Some(engine.transition_length_resolution_context(&self.after)),
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -609,6 +610,12 @@ impl TransitionDecision {
         let mut decisions = CustomPropertyDecisions::default();
         let existing_for = |name: usize| existing.iter().find(|existing| existing.custom_name == name);
         let has_existing = existing.iter().any(|existing| existing.custom_name != 0);
+        // A shared store gives both sides the same values, including the registry defaults.
+        // Existing transitions may still need to be cancelled or reversed.
+        let shared = same_custom_properties(&self.before, &self.after);
+        if !has_existing && shared {
+            return decisions;
+        }
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
         let after_longhands = after.longhands();
         if !has_existing && crate::css::style_compute::transition_delay_and_duration_are_single_zero(after_longhands) {
@@ -623,12 +630,7 @@ impl TransitionDecision {
 
         let mut names: Vec<ak::Utf16FlyString> = entries.named_properties().cloned().collect();
         // A `transition: all` entry names every custom property either style holds.
-        if entries.names_all_properties()
-            && !std::ptr::eq(
-                before_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-                after_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-            )
-        {
+        if entries.names_all_properties() && !shared {
             for store in [before_store, after_store].into_iter().flatten() {
                 names.extend(store.held_names().cloned());
             }
@@ -1818,26 +1820,11 @@ mod tests {
     use super::*;
 
     fn animation_context() -> crate::css::animation::FfiAnimationContext<'static> {
-        let font_metrics = || crate::css::animation::FfiAnimationFontMetrics {
-            font_size: 0.0,
-            x_height: 0.0,
-            cap_height: 0.0,
-            zero_advance: 0.0,
-            line_height: 0.0,
-        };
         crate::css::animation::FfiAnimationContext {
             allow_discrete: false,
             allow_keyword_size_interpolation: false,
             current_color: None,
-            has_length_resolution_context: false,
-            length_resolution_context: crate::css::animation::FfiAnimationLengthResolutionContext {
-                viewport_width: 0.0,
-                viewport_height: 0.0,
-                font_metrics: font_metrics(),
-                root_font_metrics: font_metrics(),
-                font_metrics_depend_on_viewport_metrics: false,
-                root_font_metrics_depend_on_viewport_metrics: false,
-            },
+            length_resolution_context: None,
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -2030,11 +2017,13 @@ mod tests {
         let easing = RetainedStyleValueData::from_owned(StyleValueData::Keyword {
             keyword: crate::css::css_enums::keyword::LINEAR,
         });
+        // NB: Keys are percentages of an iteration, scaled.
+        let key_of = |percentage: f64| percentage * crate::animations::keyframes::KEY_SCALE_FACTOR;
         for (kind, local_time, key, next_key) in [
-            (Kind::None, 600.0, 50_000.0, 75_000.0),
-            (Kind::Start, 0.0, 0.0, 15_000.0),
-            (Kind::RemoveAndStart, 0.0, 0.0, 15_000.0),
-            (Kind::CancelRemoveAndStart, 0.0, 0.0, 15_000.0),
+            (Kind::None, 600.0, key_of(50.0), key_of(75.0)),
+            (Kind::Start, 0.0, 0.0, key_of(15.0)),
+            (Kind::RemoveAndStart, 0.0, 0.0, key_of(15.0)),
+            (Kind::CancelRemoveAndStart, 0.0, 0.0, key_of(15.0)),
         ] {
             let action = FfiTransitionAction {
                 property_id: crate::css::property_metadata::property_id::OPACITY,

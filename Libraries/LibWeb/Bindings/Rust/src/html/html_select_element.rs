@@ -26,6 +26,7 @@ use crate::html::html_options_collection::HTMLOptionsCollection;
 pub(crate) use super::form_associated_element::{
     check_validity, form, report_validity, set_custom_validity, validation_message, validity, will_validate,
 };
+pub(crate) use super::html_label_element::labels;
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-size
 pub(crate) fn size(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
@@ -121,8 +122,7 @@ pub(crate) fn show_picker(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
 pub(crate) fn item(this: &DomNode, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::select_item(cx, this.cell(), index) }.map(node_of))
+    Ok(dom_bindings::select_item(cx, this.cell(), index).map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-nameditem
@@ -131,8 +131,7 @@ pub(crate) fn named_item(
     cx: &BrandedCallContext<'_>,
     name: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::select_named_item(cx, this.cell(), &name) }.map(node_of))
+    Ok(dom_bindings::select_named_item(cx, this.cell(), &name).map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-add

@@ -6,11 +6,17 @@ set(ladybird_helper_processes
     ImageDecoder
     MediaServer
     RequestServer
+    ScreenCaptureServer
     SystemProbe
     VideoDecoderServer
     WebContent
     WebRTCClient
 )
+
+# Names the frames of crash reports in libraries that only a helper loaded. Only Linux records the files to read.
+if (LINUX)
+    list(APPEND ladybird_helper_processes CrashSymbolizer)
+endif()
 
 # Kills the helpers when the Browser is gone, which the kernel cannot do on macOS.
 if (APPLE)

@@ -22,8 +22,9 @@ use libweb_rust::dom::node::NodeCell;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, window_proxy_cell, window_proxy_object};
 use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit, EventInterface};
 
 /// The dictionary UIEventInit of UIEvents/UIEvent.idl.
@@ -64,7 +65,6 @@ pub(crate) struct UserInputEventData {
     ui_event: UIEventData,
     /// The raw word of the interned name of the input type of a beforeinput event, which lives as long as the process.
     pub(crate) input_type_name: usize,
-    pub(crate) is_input_method_composing: bool,
 }
 
 unsafe extern "C" {
@@ -72,7 +72,6 @@ unsafe extern "C" {
         target: &NodeCell,
         r#type: UserInputEventType,
         input_type: InputType,
-        is_activation_triggering_input_event: bool,
         data: *mut UserInputEventData,
     );
 }
@@ -88,13 +87,7 @@ pub(crate) struct UIEvent {
     view: ForeignCellSlot,
 }
 
-impl Inherits<Event> for UIEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(UIEvent, Event, event);
 
 impl Wrappable for UIEvent {}
 
@@ -150,19 +143,12 @@ impl UIEvent {
         target: &NodeCell,
         r#type: UserInputEventType,
         input_type: InputType,
-        is_activation_triggering_input_event: bool,
     ) -> (Self, UserInputEventData) {
         let mut data = core::mem::MaybeUninit::uninit();
         // SAFETY: The target is live, and C++ writes the data, whose type is an interned string that lives as long as
         //         the process and whose view is null or live.
         unsafe {
-            web_ui_events_prepare_user_input_event(
-                target,
-                r#type,
-                input_type,
-                is_activation_triggering_input_event,
-                data.as_mut_ptr(),
-            );
+            web_ui_events_prepare_user_input_event(target, r#type, input_type, data.as_mut_ptr());
             let data = data.assume_init();
             (Self::from_data::<T>(EventKind::Other, &data.ui_event), data)
         }

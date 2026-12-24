@@ -65,8 +65,14 @@ if (LADYBIRD_BASELINE_CPU_TARGET)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         # Keep distributed binaries usable on ARMv8.0 CPUs such as the Cortex-A53 and Cortex-A72. Atomic operations call
         # small helpers that use the large system extensions (LSE) when the CPU has them, as rustc's target does too.
-        add_cxx_compile_options(-march=armv8-a -moutline-atomics)
-        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic)
+        if (LADYBIRD_PGO_GENERATE)
+            # Every profile counter is updated atomically, so an instrumented build requires LSE instead.
+            add_cxx_compile_options(-march=armv8-a+lse)
+            set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic -Ctarget-feature=+lse)
+        else()
+            add_cxx_compile_options(-march=armv8-a -moutline-atomics)
+            set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic)
+        endif()
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         # Keep distributed binaries usable on SSE4.2/POPCNT machines without AVX or BMI.
         add_cxx_compile_options(-march=x86-64-v2)
@@ -186,8 +192,6 @@ elseif (MSVC)
     add_cxx_compile_options(/Zc:inline)
     # equivalent of -fvisibility-inlines-hidden
     add_cxx_compile_options(/Zc:dllexportInlines-)
-    # clang-cl has this off by default unlike other clang versions
-    add_cxx_compile_options(-fstrict-aliasing)
     add_cxx_compile_options(/clang:-fstrict-flex-arrays=2)
     add_cxx_compile_options(/clang:-ftrivial-auto-var-init=zero)
     # create COMDATs from functions and data, enables deduplication
@@ -374,7 +378,7 @@ if (LADYBIRD_ENABLE_LTO)
 endif()
 
 if (LADYBIRD_PGO_GENERATE OR LADYBIRD_PGO_PROFILE)
-    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" OR MSVC)
+    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
         message(FATAL_ERROR "Profile-guided optimization needs Clang")
     endif()
     if (LADYBIRD_PGO_GENERATE AND LADYBIRD_PGO_PROFILE)
@@ -427,15 +431,33 @@ if (LADYBIRD_PGO_GENERATE)
     add_compile_definitions(LADYBIRD_PGO_GENERATE)
     # Threads that run the same code at once lose counts without atomic updates.
     # cc-rs passes the Rust flag on to the C code that crates compile, and refuses it without a directory.
-    add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles -fprofile-update=atomic)
-    add_cxx_link_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles)
+    if (MSVC)
+        # clang-cl names the profile runtime in each object, for the linker to find next to the compiler.
+        add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles /clang:-fprofile-update=atomic)
+        # lld-link folds identical code wherever it drops unreferenced code, unless it is told not to.
+        add_cxx_link_options(/OPT:NOICF)
+    else()
+        add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles -fprofile-update=atomic)
+        add_cxx_link_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles)
+    endif()
     set(RUSTC_TARGET_PGO_FLAGS -Cprofile-generate=${CMAKE_BINARY_DIR}/profiles
         -Cllvm-args=-instrprof-atomic-counter-update-all --cfg ladybird_pgo_generate)
+    if (MSVC)
+        # rustc gives each function a section of its own, which lld-link drops for the second copy of a function that
+        # two crate archives define, while the profile data of that copy still refers to it. Only an unstable flag
+        # turns these sections off.
+        list(APPEND RUSTC_TARGET_PGO_FLAGS -Zfunction-sections=no)
+        set(RUSTC_TARGET_PGO_ENVIRONMENT RUSTC_BOOTSTRAP=1)
+    endif()
 elseif (LADYBIRD_PGO_PROFILE)
-    add_cxx_compile_options(-fprofile-use=${LADYBIRD_PGO_PROFILE} -Wno-profile-instr-unprofiled
+    # Clang and rustc take forward slashes on Windows too, which need no escaping on the way to them.
+    cmake_path(SET pgo_profile "${LADYBIRD_PGO_PROFILE}")
+    add_cxx_compile_options(-fprofile-use=${pgo_profile} -Wno-profile-instr-unprofiled
         -Wno-profile-instr-out-of-date -Wno-backend-plugin)
-    add_cxx_link_options(-fprofile-use=${LADYBIRD_PGO_PROFILE})
-    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-use=${LADYBIRD_PGO_PROFILE})
+    if (NOT MSVC)
+        add_cxx_link_options(-fprofile-use=${pgo_profile})
+    endif()
+    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-use=${pgo_profile})
 endif()
 
 if (ENABLE_LAGOM_COVERAGE_COLLECTION)

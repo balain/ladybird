@@ -12,18 +12,19 @@ use std::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::DeferGc;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, StartSource, StopSource};
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::node_message::{NodeMessage, StartSource, StopSource};
 
 use super::audio_node::AudioNode;
 use super::base_audio_context::{AnyBaseAudioContext, AudioContextState};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#AudioScheduledSourceNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioScheduledSourceNode {
     node: AudioNode,
 
@@ -31,11 +32,7 @@ pub(crate) struct AudioScheduledSourceNode {
     source_started: Cell<bool>,
 }
 
-impl Inherits<AudioNode> for AudioScheduledSourceNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(AudioScheduledSourceNode, AudioNode, node);
 
 impl Wrappable for AudioScheduledSourceNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {

@@ -14,8 +14,12 @@
 //! and stepDown() methods, the value sanitization algorithm, and the constraints on its range and step.
 //! https://html.spec.whatwg.org/multipage/input.html
 
+use crate::dom::entry_node::EntryNode;
 use std::fmt::Write;
 
+use crate::dom::dispatch::PlatformInputEvent;
+use crate::dom::dispatch::create_beforeinput_event;
+use crate::dom::dispatch::fire_user_input_event;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
@@ -32,7 +36,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
 use crate::dom::hooks;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::editing::algorithms::string;
 use crate::html::color_well;
@@ -43,11 +46,15 @@ use crate::html::dates::MS_PER_DAY;
 use crate::html::dates::MS_PER_HOUR;
 use crate::html::dates::MS_PER_MINUTE;
 use crate::html::dates::MS_PER_SECOND;
-use crate::html::hyperlink::url_input;
+use crate::html::form_controls::non_negative_attribute;
 use crate::html::input_state;
 use crate::html::input_state::INPUT_FACT_MULTIPLE_APPLIES;
 use crate::html::input_state::INPUT_FACT_PATTERN_APPLIES;
+use crate::html::input_state::facts;
+use crate::html::input_state::is_mutable;
 use crate::html::input_state::type_state;
+use crate::html::key_input::InputType;
+use crate::html::key_input::TargetRange;
 use crate::html::microsyntaxes::CodeUnits;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
@@ -68,8 +75,6 @@ use libregex_rust::regex::Regex;
 use libregex_rust::vm::VmResult;
 use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The value of the attribute of `input` whose name is `name`, as code units, if it has one.
 fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> Option<CodeUnits> {
@@ -820,7 +825,7 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
             //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
             //         engines actually do. So we instead just implement what matches the behavior in existing engines.
             let value = value(input);
-            !value.is_empty() && basic_parse(url_input(value.as_units()), BasicParseOptions::new()).is_none()
+            !value.is_empty() && basic_parse(value.as_units(), BasicParseOptions::new()).is_none()
         }
 
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
@@ -1274,6 +1279,30 @@ pub(crate) fn set_value_as_date(
     set_value(main_thread, input, &convert_date_to_string(type_state, value))
 }
 
+/// Fires the cancelable beforeinput event for the user stepping the value of `input` to `value`, and answers whether
+/// the stepping goes ahead.
+fn before_stepping_by_user_interaction(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: ak::Utf16String,
+) -> bool {
+    let type_state_before_event = type_state(input);
+    let mut beforeinput_event = PlatformInputEvent {
+        input_type: InputType::InsertText,
+        data: value.raw_identity(),
+        has_data: true,
+        is_composition: false,
+        target_range: TargetRange::none(),
+        input_type_name: 0,
+    };
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = create_beforeinput_event(main_thread, input, &mut beforeinput_event);
+    fire_user_input_event(main_thread, event, input).not_canceled
+        && hooks::is_fully_active(main_thread, input.document())
+        && type_state(input) == type_state_before_event
+        && is_mutable(main_thread, input, facts(type_state_before_event))
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
 ///
 /// `user_interaction` is whether the user steps the value, which fires a beforeinput event first.
@@ -1388,7 +1417,7 @@ pub(crate) fn step_up_or_down(
     //          value, and leave the value alone if that event is canceled or makes the element's node document no
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
-    if user_interaction && !hooks::before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
+    if user_interaction && !before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
         return Ok(false);
     }
 
@@ -1396,22 +1425,6 @@ pub(crate) fn step_up_or_down(
     let value_before_setting = self::value(input);
     set_value(main_thread, input, &value_as_string)?;
     Ok(self::value(input) != value_before_setting)
-}
-
-/// The number that `number` is, or none, for C++.
-#[repr(C)]
-pub struct InputNumber {
-    pub has_value: bool,
-    pub value: f64,
-}
-
-impl From<Option<f64>> for InputNumber {
-    fn from(number: Option<f64>) -> Self {
-        Self {
-            has_value: number.is_some(),
-            value: number.unwrap_or(0.0),
-        }
-    }
 }
 
 /// The number of characters an input element in the Number state is wide: its size attribute, if that is a valid
@@ -1502,29 +1515,29 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
     Some(integer_columns + fractional_columns + u32::from(fractional_columns > 0))
 }
 
-/// The number of characters `input`, an input element, is wide, as number_input_size_in_characters() works it out,
-/// or 0 if it has none, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    number_input_size_in_characters(&main_thread, input).unwrap_or(0)
+/// https://html.spec.whatwg.org/multipage/input.html#the-size-attribute
+fn size(main_thread: &MainThread<'_>, input: NodeRef) -> u32 {
+    // The size attribute, if specified, must have a value that is a valid non-negative integer greater than zero.
+    // The size IDL attribute is limited to only positive numbers and has a default value of 20.
+    match non_negative_attribute(as_element(main_thread, input), ak::fly_string_raw!("size")) {
+        size @ 1.. => u32::try_from(size).expect("the attribute is limited to 32 bits"),
+        _ => 20,
+    }
 }
 
-/// The minimum of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
+/// See [`size`], for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    minimum(&main_thread, input).into()
+pub extern "C" fn rust_html_input_size(input: EntryNode<'_>) -> u32 {
+    let (main_thread, input) = input.enter();
+    size(&main_thread, input)
+}
+
+/// The number of characters `input`, an input element, is wide, as number_input_size_in_characters() works it out,
+/// or 0 if it has none, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_input_number_size_in_characters(input: EntryNode<'_>) -> u32 {
+    let (main_thread, input) = input.enter();
+    number_input_size_in_characters(&main_thread, input).unwrap_or(0)
 }
 
 /// Where `input`, an input element, is with regard to its range limitations.
@@ -1554,28 +1567,4 @@ pub(crate) fn range_state(main_thread: &mut MainThread<'_>, input: NodeRef) -> I
     } else {
         InputRangeState::InRange
     }
-}
-
-/// The maximum of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    maximum(&main_thread, input).into()
-}
-
-/// The allowed value step of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    allowed_value_step(&main_thread, input).into()
 }

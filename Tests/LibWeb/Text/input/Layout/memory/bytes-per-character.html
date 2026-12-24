@@ -1,0 +1,38 @@
+<!doctype html>
+<style>
+    @font-face {
+        font-family: Ahem;
+        src: url("../../../../Ref/data/fonts/Ahem.ttf");
+    }
+    #paragraph {
+        font: 10px/10px Ahem;
+        white-space: pre-line;
+        width: 800px;
+    }
+</style>
+<div id="paragraph"></div>
+<script src="../../include.js"></script>
+<script>
+    // Each line ends in a space that layout trims before the preserved newline. The remaining glyphs
+    // need only their advances. The prepared paragraph already records the boundaries between words.
+    asyncTest(async done => {
+        await document.fonts.load("10px Ahem");
+        const paragraph = document.getElementById("paragraph");
+        paragraph.getBoundingClientRect();
+        const before = internals.layoutMemoryReport().owners;
+        const text = ("xxxxxxx ".repeat(8) + "\n").repeat(100);
+        paragraph.textContent = text;
+        const lines = paragraph.getBoundingClientRect().height / 10;
+        println(`lines: ${lines}`);
+        // Prepare the same text again with different spacing.
+        paragraph.style.letterSpacing = "1px";
+        paragraph.getBoundingClientRect();
+        const after = internals.layoutMemoryReport().owners;
+        for (const [owner, budget] of [["inlineContent", 16], ["memos", 8]]) {
+            const bytes = after[owner] - before[owner];
+            const result = bytes <= budget * text.length ? `within ${budget} bytes per character` : `${bytes} bytes`;
+            println(`${owner}: ${result}`);
+        }
+        done();
+    });
+</script>

@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/Page/EventHandler.h>
-#include <LibWeb/WebDriver/InputState.h>
+#include <LibWeb/WebDriver/Actions.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/TestConnection.h>
@@ -47,8 +48,8 @@ void TestConnection::reset_state_for_testing(Web::PageId page_id)
             if (navigable->has_compositor_context())
                 navigable->compositor_context().clear_per_test_input_state_for_testing();
         }
-        page->page().hover_link().reset_for_testing();
-        Web::WebDriver::reset_input_state(*page->page().top_level_traversable());
+        page->page().reset_hover_link_for_testing();
+        Web::WebDriver::reset_input(page->page());
 
         // A test that times out may never restore automatic rendering in its finally block. Both controls outlive
         // the document, so restore them at the test boundary before acknowledging the reset.
@@ -61,7 +62,8 @@ void TestConnection::reset_state_for_testing(Web::PageId page_id)
         // A test that sets a preferred color scheme may never put it back, and the override outlives the document.
         page->page().set_preferred_color_scheme_override_for_testing({});
         // So may a test that changes how long images wait before they are decoded smaller, which is process-wide.
-        Web::HTML::reset_delay_before_decoding_images_smaller_for_testing();
+        if (auto* compositor = page->page().has_compositor_host() ? page->page().compositor_host().compositor_connection() : nullptr)
+            compositor->set_delay_before_decoding_still_images_smaller_for_testing({});
         // A test that asks for accessibility updates never stops asking, and the page outlives the document, so every
         // later test in this view would build and serialize the accessibility tree on each change.
         page->page().set_accessibility_interested(false);

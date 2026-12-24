@@ -11,6 +11,8 @@
 //! points as pairs of f32, and the conic weights as f32. A path without geometry is written as an
 //! empty path.
 
+use liballocator::Vector;
+
 use super::geometry::{PathGeometry, PathVerb};
 use crate::geometry::FloatPoint;
 use crate::paint_enums::WindingRule;
@@ -32,10 +34,22 @@ pub fn encode(geometry: &PathGeometry) -> Vec<u8> {
 pub fn encode_into(geometry: &PathGeometry, bytes: &mut Vec<u8>) {
     let empty = PathGeometry::new();
     let geometry = if geometry.has_geometry() { geometry } else { &empty };
-    let verbs = geometry.verbs();
-    let points = geometry.points();
-    let conic_weights = geometry.conic_weights();
+    encode_contours_into(
+        geometry.fill_rule(),
+        geometry.verbs(),
+        geometry.points(),
+        geometry.conic_weights(),
+        bytes,
+    );
+}
 
+pub(super) fn encode_contours_into(
+    fill_rule: WindingRule,
+    verbs: &[PathVerb],
+    points: &[FloatPoint],
+    conic_weights: &[f32],
+    bytes: &mut Vec<u8>,
+) {
     let verbs_end = HEADER_SIZE + padded_to_four(verbs.len());
     let points_end = verbs_end + points.len() * 8;
     let start = bytes.len();
@@ -43,7 +57,7 @@ pub fn encode_into(geometry: &PathGeometry, bytes: &mut Vec<u8>) {
     bytes.resize(start + points_end + conic_weights.len() * 4, 0);
     let bytes = &mut bytes[start..];
 
-    bytes[..4].copy_from_slice(&[VERSION, geometry.fill_rule() as u8, 0, 0]);
+    bytes[..4].copy_from_slice(&[VERSION, fill_rule as u8, 0, 0]);
     let (counts, _) = bytes[4..HEADER_SIZE].as_chunks_mut::<4>();
     for (out, count) in counts.iter_mut().zip([verbs.len(), points.len(), conic_weights.len()]) {
         *out = (count as u32).to_le_bytes();
@@ -86,7 +100,7 @@ pub fn decode(bytes: &[u8]) -> Option<PathGeometry> {
         return None;
     }
 
-    let mut verbs = Vec::with_capacity(verb_count);
+    let mut verbs = Vector::with_capacity(verb_count);
     let mut needed_points = 0usize;
     let mut needed_conic_weights = 0usize;
     for &byte in &bytes[HEADER_SIZE..HEADER_SIZE + verb_count] {
@@ -109,7 +123,7 @@ pub fn decode(bytes: &[u8]) -> Option<PathGeometry> {
     }
 
     let read_f32 = |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
-    let points: Vec<FloatPoint> = (0..point_count)
+    let points: Vector<FloatPoint> = (0..point_count)
         .map(|index| {
             let offset = verbs_end + index * 8;
             FloatPoint {
@@ -118,7 +132,7 @@ pub fn decode(bytes: &[u8]) -> Option<PathGeometry> {
             }
         })
         .collect();
-    let conic_weights: Vec<f32> = (0..conic_weight_count)
+    let conic_weights: Vector<f32> = (0..conic_weight_count)
         .map(|index| read_f32(points_end + index * 4))
         .collect();
     if !points.iter().all(|point| point.x.is_finite() && point.y.is_finite())

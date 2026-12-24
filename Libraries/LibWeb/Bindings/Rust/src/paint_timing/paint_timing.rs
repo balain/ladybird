@@ -34,10 +34,6 @@ use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::resize_observer::resize_observation::element_node_cell;
 
-unsafe extern "C" {
-    fn web_paint_timing_has_dispatched_scroll_event(window: *mut c_void) -> bool;
-}
-
 /// https://html.spec.whatwg.org/multipage/images.html#image-request
 /// NB: What paint timing needs to know about an image request.
 #[derive(Clone, Default, Trace)]
@@ -126,9 +122,7 @@ fn window_serves(window: &CppWindow, document: &CppDocument) -> bool {
 /// Whether the Window has dispatched a scroll event or an input event, after which largest contentful paint reports
 /// nothing.
 pub(crate) fn has_dispatched_scroll_or_input_event(vm: &Vm, window: &CppWindow) -> bool {
-    // SAFETY: The Window is live.
-    (unsafe { web_paint_timing_has_dispatched_scroll_event(window.as_ptr()) })
-        || window.event_timing_state(vm).has_dispatched_input_event()
+    window.state().has_dispatched_scroll_event() || window.event_timing_state(vm).has_dispatched_input_event()
 }
 
 // NB: Largest contentful paint is the only user of the images pending rendering and of the text nodes that are
@@ -141,8 +135,19 @@ fn window_tracking_painted_images_and_text(vm: &Vm, document: &CppDocument) -> O
         .filter(|window| !has_dispatched_scroll_or_input_event(vm, window))
 }
 
-// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
-fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_request: ImageRequestInfo) {
+/// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
+/// NB: The request's natural size is that of `image_data` where that is not null, or else the one given.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_paint_timing_process_an_image_that_finished_loading(
+    element: &LentCppCell<cpp_class::Element>,
+    url: Utf16String,
+    image_data: *mut c_void,
+    has_natural_size: bool,
+    natural_width: f64,
+    natural_height: f64,
+) {
+    let vm = element.vm();
+    let element = CppElement::from_lent(element);
     // 1. Let root be element's root.
     // 2. If root is not a Document, return.
     // NB: The only Document that can be the root of an element is its node document.
@@ -157,6 +162,11 @@ fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_r
         return;
     };
 
+    let natural_size = match NonNull::new(image_data) {
+        // SAFETY: C++ passes live decoded image data, on the main thread.
+        Some(image_data) => unsafe { libweb_rust::paint_timing::natural_dimensions_of_image_data(image_data) },
+        None => has_natural_size.then_some((natural_width, natural_height)),
+    };
     // 3. Let now be the current high resolution time given element's relevant global object.
     let now = current_high_resolution_time(&window);
 
@@ -167,32 +177,9 @@ fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_r
         .borrow_mut(vm)
         .push(PendingImageRecord {
             element: element.as_cell().clone(),
-            request: image_request,
+            request: ImageRequestInfo { url, natural_size },
             load_time: now,
         });
-}
-
-/// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
-/// NB: The request's natural size is that of `image_data` where that is not null, or else the one given.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_paint_timing_process_an_image_that_finished_loading(
-    element: &LentCppCell<cpp_class::Element>,
-    url: Utf16String,
-    image_data: *mut c_void,
-    has_natural_size: bool,
-    natural_width: f64,
-    natural_height: f64,
-) {
-    let natural_size = match NonNull::new(image_data) {
-        // SAFETY: C++ passes live decoded image data, on the main thread.
-        Some(image_data) => unsafe { libweb_rust::paint_timing::natural_dimensions_of_image_data(image_data) },
-        None => has_natural_size.then_some((natural_width, natural_height)),
-    };
-    process_an_image_that_finished_loading(
-        element.vm(),
-        &CppElement::from_lent(element),
-        ImageRequestInfo { url, natural_size },
-    );
 }
 
 // https://w3c.github.io/paint-timing/#mark-paint-timing

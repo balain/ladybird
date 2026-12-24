@@ -16,11 +16,11 @@ use core::cell::RefCell;
 use core::ffi::c_void;
 use std::collections::HashSet;
 
-use ak::Utf16View;
+use liburl_rust::FfiOrigin;
 use liburl_rust::RustUrl;
 use liburl_rust::Url;
+use liburl_rust::origin::Origin;
 use liburl_rust::url::BasicParseOptions;
-use liburl_rust::url::UrlInput;
 use libweb_html_tokenizer::preload_scanner::PreloadScanner;
 use libweb_html_tokenizer::preload_scanner::PreloadScannerAction;
 use libweb_html_tokenizer::preload_scanner::PreloadScannerEntry;
@@ -28,7 +28,6 @@ use libweb_html_tokenizer::tokenizer::HtmlTokenizer;
 
 use crate::dom::hooks;
 use crate::dom::hooks::SpeculativeFetch;
-use crate::dom::hooks::encoding_parse_url;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -36,11 +35,11 @@ use crate::html::source_set::media_matches_the_environment;
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Calls `on_url` with `url` and the base URL of `document`, which lives for the call.
-    fn web_bindings_document_base_url(
+    /// Calls `on_origin` with `origin` and the origin of `document`, which lives for the call.
+    fn web_bindings_document_origin(
         document: &NodeCell,
-        url: *mut c_void,
-        on_url: unsafe extern "C" fn(url: *mut c_void, base_url: *const RustUrl),
+        origin: *mut c_void,
+        on_origin: unsafe extern "C" fn(origin: *mut c_void, document_origin: *const FfiOrigin),
     );
     /// The URL of `document`, which the document keeps.
     fn web_bindings_document_url(document: &NodeCell) -> RustUrl;
@@ -56,16 +55,16 @@ impl SpeculativeFetchUrlsField {
     }
 }
 
-/// The base URL of `document`.
-pub(crate) fn document_base_url(document: &NodeCell) -> Url {
-    unsafe extern "C" fn on_url(context: *mut c_void, url: *const RustUrl) {
-        // SAFETY: The context is the result below, and C++ lends a live URL for the call.
-        unsafe { *context.cast::<Option<Url>>() = Some((*url).to_url()) };
+/// https://dom.spec.whatwg.org/#concept-document-origin
+pub(crate) fn document_origin(document: &NodeCell) -> Origin {
+    unsafe extern "C" fn on_origin(context: *mut c_void, origin: *const FfiOrigin) {
+        // SAFETY: The context is the result below, and C++ lends a live origin for the call.
+        unsafe { *context.cast::<Option<Origin>>() = Some((*origin).to_origin()) };
     }
-    let mut result: Option<Url> = None;
-    // SAFETY: The document is live, and C++ calls on_url once, with a live URL, before it returns.
-    unsafe { web_bindings_document_base_url(document, (&raw mut result).cast(), on_url) };
-    result.expect("a document has a base URL")
+    let mut result: Option<Origin> = None;
+    // SAFETY: The document is live, and C++ calls on_origin once, with a live origin, before it returns.
+    unsafe { web_bindings_document_origin(document, (&raw mut result).cast(), on_origin) };
+    result.expect("a document has an origin")
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-url
@@ -140,7 +139,7 @@ fn speculative_fetch(
     //    processed for the purpose of its effect on subsequent speculative fetches.
     //    - A base element.
     if entry.action == PreloadScannerAction::Base {
-        if let Some(parsed) = encoding_parse_url(main_thread, document, &entry.url.into()) {
+        if let Some(parsed) = document.document_object().encoding_parse_url(entry.url) {
             *base_url = Some(parsed);
         }
         return;
@@ -158,11 +157,7 @@ fn speculative_fetch(
     let Some(base_url) = base_url.as_ref() else {
         return;
     };
-    let input = match entry.url {
-        Utf16View::Latin1(units) => UrlInput::Latin1(units),
-        Utf16View::Utf16(units) => UrlInput::Utf16(units),
-    };
-    let Some(url) = liburl_rust::basic_parse(input, BasicParseOptions::new().base_url(base_url)) else {
+    let Some(url) = liburl_rust::basic_parse(entry.url, BasicParseOptions::new().base_url(base_url)) else {
         return;
     };
 

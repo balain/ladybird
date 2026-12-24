@@ -20,6 +20,7 @@
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
 #include <LibHTTP/Header.h>
+#include <LibScreenCapture/ScreenCaptureTypes.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
@@ -203,6 +204,8 @@ struct ExtensionWebRequest {
     // The type of the request, as the webRequest API names it.
     ByteString resource_type;
     Optional<URL::URL> document_url;
+    Optional<URL::Origin> document_origin {};
+    Optional<URL::URL> parent_document_url {};
     // The headers of the request, for onBeforeSendHeaders.
     Vector<HTTP::Header> request_headers;
     // The status code and the headers of the response, for onHeadersReceived and the events after it.
@@ -210,6 +213,9 @@ struct ExtensionWebRequest {
     ByteString status_line {};
     ByteString ip {};
     Vector<HTTP::Header> response_headers;
+    // The headers that the server sent with a response that asks for authentication, if listeners of onHeadersReceived
+    // changed them, for onAuthRequired to name the challenge of the server.
+    Optional<Vector<HTTP::Header>> challenge_headers {};
     // Whether the response is one that the HTTP cache stored.
     bool from_cache { false };
     // The tab that the request is for, if any.
@@ -251,6 +257,16 @@ struct ExtensionBlockingResponse {
     Optional<ByteString> password;
 };
 
+// What a tab captures, as its sharingState tells extensions.
+struct ExtensionTabSharingState {
+    bool camera { false };
+    bool microphone { false };
+    // What kind of display the tab shares, if any.
+    Optional<ScreenCapture::SurfaceKind> screen;
+
+    bool operator==(ExtensionTabSharingState const&) const = default;
+};
+
 // A tab, as the Hub describes it to the tabs API of extensions.
 struct ExtensionTab {
     u64 id { 0 };
@@ -264,8 +280,7 @@ struct ExtensionTab {
     bool pinned { false };
     bool audible { false };
     bool muted { false };
-    bool camera { false };
-    bool microphone { false };
+    ExtensionTabSharingState sharing_state;
     bool loading { false };
     double zoom { 1 };
     double default_zoom { 1 };
@@ -528,6 +543,7 @@ public:
     // the documents of the extension.
     void schedule_alarms();
 
+    static ExtensionBlockingResponse evaluate_request_rules(StringView event_name, ExtensionWebRequest const&, Extension const* unloading = nullptr);
     bool uses_web_requests() const { return m_uses_web_requests; }
     // Whether a page of the extension has a listener of the webRequest event.
     bool has_web_request_listeners(StringView event_name) const;
@@ -558,8 +574,8 @@ public:
     bool keeps_state_of_documents() const;
     // Calls the callback for each of the documents whose webRequest listeners the event of the request goes to, with
     // whether they block the request and the JSON of the event's arguments. The documents are those of the extension
-    // that are active, and it forgets the listeners of any other.
-    void for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
+    // that are active, and it forgets the listeners of any other. Returns whether it forgot any.
+    bool for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
     // What the JSON answer of a blocking webRequest listener of the extension to the event of the request with the URL
     // asks for.
     ExtensionBlockingResponse parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const;
@@ -639,6 +655,7 @@ private:
     String m_version;
     String m_content_security_policy;
     bool m_uses_web_requests { false };
+    bool m_uses_request_rules { false };
     bool m_uses_web_navigation { false };
     bool m_is_new_to_profile { false };
     bool m_private_browsing_allowed { false };

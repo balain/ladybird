@@ -26,9 +26,10 @@
 //! and its element tree version whenever an element does. These move as the child is linked or unlinked, before any
 //! step that could run script follows.
 
-use super::node::NodeCell;
+use super::node_core::COLLECTION_ATTRIBUTE_TYPE_COUNT;
 use super::node_core::TreeVersions;
 use super::node_ref::NodeRef;
+use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -48,6 +49,7 @@ mod last_stamp {
     unsafe impl Sync for LastStamp {}
 
     static LAST_STAMP: LastStamp = LastStamp(UnsafeCell::new(0));
+    static LAST_GARBAGE_COLLECTION_STAMP: LastStamp = LastStamp(UnsafeCell::new(0));
 
     /// The stable address at which a compiled collection length getter on the main thread can read the stamp.
     pub fn last_stamp_address() -> *const u64 {
@@ -65,6 +67,18 @@ mod last_stamp {
         // SAFETY: Only the main thread reaches the stamp, see LastStamp, and nothing borrows it across this.
         unsafe { *LAST_STAMP.0.get() = stamp };
     }
+
+    #[inline(always)]
+    pub(super) fn of_last_garbage_collection(_main_thread: &MainThread<'_>) -> u64 {
+        // SAFETY: Only the main thread reaches the stamp, see LastStamp.
+        unsafe { *LAST_GARBAGE_COLLECTION_STAMP.0.get() }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_of_last_garbage_collection(_main_thread: &mut MainThread<'_>, stamp: u64) {
+        // SAFETY: Only the main thread reaches the stamp, see LastStamp, and nothing borrows it across this.
+        unsafe { *LAST_GARBAGE_COLLECTION_STAMP.0.get() = stamp };
+    }
 }
 
 #[cfg(not(test))]
@@ -79,6 +93,7 @@ mod last_stamp {
 
     std::thread_local! {
         static LAST_STAMP: Cell<u64> = const { Cell::new(0) };
+        static LAST_GARBAGE_COLLECTION_STAMP: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn get(_main_thread: &MainThread<'_>) -> u64 {
@@ -87,6 +102,14 @@ mod last_stamp {
 
     pub(super) fn set(_main_thread: &mut MainThread<'_>, stamp: u64) {
         LAST_STAMP.set(stamp);
+    }
+
+    pub(super) fn of_last_garbage_collection(_main_thread: &MainThread<'_>) -> u64 {
+        LAST_GARBAGE_COLLECTION_STAMP.get()
+    }
+
+    pub(super) fn set_of_last_garbage_collection(_main_thread: &mut MainThread<'_>, stamp: u64) {
+        LAST_GARBAGE_COLLECTION_STAMP.set(stamp);
     }
 }
 
@@ -102,6 +125,32 @@ pub(super) fn take_next_stamp(main_thread: &mut MainThread<'_>) -> u64 {
 #[inline(always)]
 pub(super) fn last_stamp(main_thread: &MainThread<'_>) -> u64 {
     last_stamp::get(main_thread)
+}
+
+/// The stamp the last garbage collection of the main thread's heap took. A cache that holds nodes without keeping them
+/// alive reads none of them once it finds that its own stamp is older, as the collection may have freed them.
+#[inline(always)]
+pub(super) fn last_garbage_collection_stamp(main_thread: &MainThread<'_>) -> u64 {
+    last_stamp::of_last_garbage_collection(main_thread)
+}
+
+/// Takes a stamp for a garbage collection, see last_garbage_collection_stamp().
+pub(super) fn did_collect_garbage(main_thread: &mut MainThread<'_>) {
+    let stamp = take_next_stamp(main_thread);
+    last_stamp::set_of_last_garbage_collection(main_thread, stamp);
+}
+
+/// Tells the caches that hold nodes without keeping them alive that the heap of the main thread is collecting garbage.
+/// The heap calls this once it has found the cells that are dead, and before it frees any of them.
+///
+/// # Safety
+///
+/// The call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_did_collect_garbage() {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    did_collect_garbage(&mut main_thread);
 }
 
 /// Calls `f` with the counters that count the changes to the tree `node` is in: those of its document while it is
@@ -167,11 +216,18 @@ pub(super) fn child_list_changed(main_thread: &mut MainThread<'_>, parent: NodeR
 }
 
 /// Moves both versions of the tree `node` heads to a new stamp, as `node` is adopted into another document, so that a
-/// cache that read them before the tree left the counters of that document finds it changed on its return.
+/// cache that read them before the tree left the counters of that document finds it changed on its return. The same
+/// goes for the node tree version, the element tree version and the collection attribute versions of the document the
+/// tree joins, which the live collections in the tree follow.
 pub(super) fn tree_joined_another_document(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    let stamp = take_next_stamp(main_thread);
+    let document = node.document_core();
+    document.set_tree_versions(stamp, true);
+    for attribute_type in 0..COLLECTION_ATTRIBUTE_TYPE_COUNT {
+        document.set_collection_attribute_version(attribute_type, stamp);
+    }
     with_tree_versions(node, |versions| {
         if let Some(versions) = versions {
-            let stamp = take_next_stamp(main_thread);
             versions.set_dom_tree_version(stamp);
             versions.set_character_data_version(stamp);
         }
@@ -186,32 +242,29 @@ pub(crate) fn bump_dom_tree_version(main_thread: &mut MainThread<'_>, node: Node
 
 /// Moves the character data version of the tree `node` is in.
 #[inline(always)]
-fn bump_character_data_version(main_thread: &mut MainThread<'_>, node: NodeRef) {
+pub(super) fn bump_character_data_version(main_thread: &mut MainThread<'_>, node: NodeRef) {
     bump_tree_version(main_thread, node, TreeVersions::set_character_data_version);
 }
 
 /// Moves the DOM tree version of the tree `node` is in, for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_bump_dom_tree_version(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_bump_dom_tree_version(node: EntryNode<'_>) {
+    let (mut main_thread, node) = node.enter();
     bump_dom_tree_version(&mut main_thread, node);
 }
 
-/// Moves the character data version of the tree `node` is in, for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
+/// See [`dom_tree_version`], for DOM::Node.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_bump_character_data_version(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
-    bump_character_data_version(&mut main_thread, node);
+pub extern "C" fn rust_dom_dom_tree_version(node: EntryNode<'_>) -> u64 {
+    let (_, node) = node.enter();
+    dom_tree_version(node)
+}
+
+/// See [`character_data_version`], for DOM::Node.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_character_data_version(node: EntryNode<'_>) -> u64 {
+    let (_, node) = node.enter();
+    character_data_version(node)
 }
 
 /// Starts both version counters of the tree `shadow_root` heads over, with a stamp no tree has had, as it leaves the
@@ -221,9 +274,8 @@ pub unsafe extern "C" fn rust_dom_bump_character_data_version(node: &NodeCell) {
 ///
 /// The shadow root must be live and not connected, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_restart_tree_versions(shadow_root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, shadow_root) = unsafe { main_thread_and_node(shadow_root) };
+pub unsafe extern "C" fn rust_dom_restart_tree_versions(shadow_root: EntryNode<'_>) {
+    let (mut main_thread, shadow_root) = shadow_root.enter();
     let stamp = take_next_stamp(&mut main_thread);
     let versions = shadow_root
         .tree_versions()
@@ -232,32 +284,12 @@ pub unsafe extern "C" fn rust_dom_restart_tree_versions(shadow_root: &NodeCell) 
     versions.set_character_data_version(stamp);
 }
 
-/// The version counters of the trees whose root is an element whose node document is `document`, for DOM::Node.
-///
-/// # Safety
-///
-/// The document must be live, the call must be made on the main thread, and the counters may only be read for as long
-/// as the document lives.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_rooted_tree_versions(document: &NodeCell) -> &TreeVersions {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    let versions: *const TreeVersions = document.document_core().element_rooted_tree_versions();
-    // SAFETY: The counters are part of the document, which the caller keeps alive while it reads them.
-    unsafe { &*versions }
-}
-
 /// Starts the node and element tree versions of `document`, and the versions of its trees whose root is an element, with
 /// a stamp no document has had, as C++ constructs it, so that what a cache found under another document's versions is
 /// never taken to hold under this one's, and no version of the latter trees equals a version of the document's tree.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_start_tree_versions_of_document(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_start_tree_versions_of_document(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     let stamp = take_next_stamp(&mut main_thread);
     let document_core = document.document_core();
     document_core.set_tree_versions(stamp, true);

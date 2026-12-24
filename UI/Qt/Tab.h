@@ -21,9 +21,11 @@
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -46,7 +48,7 @@ class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
-class PageDialogs;
+class NotificationBar;
 class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
@@ -126,7 +128,19 @@ public:
     void find_previous();
     void find_next();
 
-    void request_close();
+    enum class CloseDecision {
+        Approved,
+        Refused,
+        Interrupted,
+    };
+    // With a callback, the caller receives the close decision and removes the tab on approval.
+    void request_close(Function<void(Tab&, CloseDecision)> on_decision = {});
+    void clear_close_decision_callback()
+    {
+        ++m_close_generation;
+        m_on_close_decision = {};
+    }
+    bool has_pending_close_request() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
@@ -161,11 +175,16 @@ public:
     bool is_in_report_review() const { return m_report_review_navigation_listener.has_value(); }
     // Whether the UI lets the tab be discarded, as a tab that reviews a report would lose the report, which only its page
     // holds, and one with an unfinished edit of its address would lose the edit.
-    bool may_be_discarded() const { return is_loaded() && !m_is_pinned && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value(); }
+    bool may_be_discarded() const
+    {
+        return is_loaded() && !m_is_pinned && !has_pending_close_request() && !m_page_dialogs->is_asking_user_to_leave()
+            && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value();
+    }
     // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
     bool is_pinned() const { return m_is_pinned; }
+    bool can_be_pinned() const;
     // BrowserWindow pins and unpins tabs, since it keeps each window's pinned tabs at the start of its strip.
     void set_pinned(bool);
 
@@ -203,6 +222,8 @@ private:
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
+    void dismiss_host_suggestion();
+    void show_host_suggestion(URL::URL const&);
     void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
@@ -217,6 +238,8 @@ private:
     void refresh_site_settings_popover();
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
+    void describe_display_sharing();
+    void show_display_sharing_menu();
 
     void update_chrome_style();
     void update_tab_title();
@@ -238,10 +261,18 @@ private:
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QMenu> m_translation_menu;
+    QPointer<QMenu> m_display_sharing_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
     QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
+    struct SingleWordSearch {
+        URL::URL search_url;
+        String input;
+    };
+    Optional<SingleWordSearch> m_single_word_search;
+    WebView::SingleWordHostLookup m_host_lookup;
+    NotificationBar* m_host_suggestion { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -277,6 +308,8 @@ private:
     PageDialogs* m_page_dialogs { nullptr };
     OwnPtr<PagePrompts> m_page_prompts;
 
+    Function<void(Tab&, CloseDecision)> m_on_close_decision;
+    u64 m_close_generation { 0 };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
 

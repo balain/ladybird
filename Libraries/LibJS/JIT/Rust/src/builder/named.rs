@@ -9,24 +9,40 @@
 //! `PutById` probe the cache of the instruction, `GetLength` branches on
 //! arrays, other objects (through the cache) and strings, and
 //! `IteratorClose` probes the cache for the return method of the iterator.
-//! Accessors without a matching direct getter take the instruction's slow path.
+//! The getters of accessors are read or called where they are raw native
+//! functions the cache saw. Other accessors take the instruction's slow path.
 
 use super::Flow;
 use super::GraphBuilder;
 use super::checks::SlowPaths;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
+use crate::bytecode::Operand;
 use crate::bytecode::PUT_KIND_NORMAL;
 use crate::code::Dependency;
 use crate::code::Repr;
+use crate::ir::AccessorPart;
 use crate::ir::BranchCondition;
 use crate::ir::Comparison;
 use crate::ir::FrameField;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
+use crate::snapshot::NativeCallTarget;
 use ak::ZoneVec;
 
-impl<'a> GraphBuilder<'a, '_> {
+/// The raw native getters a probe of a property lookup cache dispatches (see
+/// `GraphBuilder::native_getters_of_cache()`).
+pub(super) struct NativeGetters<'a, 'z> {
+    /// Every getter the probe dispatches, for its op.
+    pub(super) listed: &'z [(CellId, Option<&'static DirectGetter>)],
+    /// The getters without a direct field, which the graph calls.
+    called: &'a [NativeCallTarget],
+    inlined_frame_bytes: Option<u32>,
+}
+
+impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// Builds `GetById` (`Handling::Expanded`): the property the cache has
     /// for the value (see `Op::ProbePropertyCache`).
     pub(super) fn build_get_by_id(&mut self, instruction: &Instruction) -> Result<Flow, CompileFailure> {
@@ -42,7 +58,7 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let value = self.read(base)?;
-        let property = self.probe_property_cache(&mut slow_paths, value, cache, property.0);
+        let property = self.probe_property_cache(&mut slow_paths, value, cache, property.0, Some((dst, base)));
         let result = self.join_slow_paths(slow_paths, Some(property));
         self.write(dst, result.expect("GetById has a value"))?;
         Ok(Flow::Continue)
@@ -144,7 +160,7 @@ impl<'a> GraphBuilder<'a, '_> {
             self.block = iterator_object;
         }
 
-        let return_method = self.probe_property_cache(&mut slow_paths, iterator, cache, u32::MAX);
+        let return_method = self.probe_property_cache(&mut slow_paths, iterator, cache, u32::MAX, None);
         self.branch_to_slow_path(&mut slow_paths, BranchCondition::Nullish, &[return_method], true);
         self.join_slow_paths(slow_paths, None);
         Ok(Flow::Continue)
@@ -154,12 +170,17 @@ impl<'a> GraphBuilder<'a, '_> {
     /// `object`, taking a slow path where it has none. `property` is the
     /// index of its name in the property key table, if it has one there (see
     /// `Op::ProbePropertyCache`).
+    ///
+    /// With `calls`, the destination and base operands of a get, the getters
+    /// the cache saw that are raw native functions without a direct field are
+    /// called where the probe finds them, on paths that end the instruction.
     fn probe_property_cache(
         &mut self,
         slow_paths: &mut SlowPaths<'a>,
         object: NodeId,
         cache: u32,
         property: u32,
+        calls: Option<(Operand, Operand)>,
     ) -> NodeId {
         // NB: The probe looks up the properties of strings, numbers and
         //     booleans in their prototypes, whose addresses it embeds.
@@ -172,36 +193,109 @@ impl<'a> GraphBuilder<'a, '_> {
         for prototype in prototypes.into_iter().flatten() {
             self.embed(prototype);
         }
-        // OPTIMIZATION: Dispatch once per distinct getter, even when many shapes share one.
-        //               The receiver check also covers shapes the probe has yet to see.
-        let snapshot = self.snapshot;
-        let caches = &snapshot[self.function.executable.property_caches];
-        let mut direct_getters = ZoneVec::new_in(self.graph.zone);
-        if let Some(cache) = caches.get(cache as usize) {
-            for entry in &snapshot[cache.entries] {
-                let Some(target) = entry.accessor_function.and_then(|accessor| accessor.native) else {
-                    continue;
-                };
-                if let Some(descriptor) = target.direct_getter
-                    && !direct_getters.iter().any(|&(getter, _)| getter == target.function)
-                {
-                    self.embed(target.function);
-                    direct_getters.push((target.function, descriptor));
-                }
-            }
-        }
+        let getters = self.native_getters_of_cache(cache, calls);
         let executable = self.function.index;
         let property = self.emit(
             Op::ProbePropertyCache {
                 executable,
                 cache,
                 property,
-                direct_getters: direct_getters.into_slice(),
+                native_getters: getters.listed,
             },
             &[object],
             Some(Repr::Tagged),
         );
-        self.branch_if_empty(slow_paths, property)
+        let property = self.branch_if_empty(slow_paths, property);
+        self.call_native_getters(slow_paths, object, property, calls, &getters);
+        property
+    }
+
+    /// The raw native getters that the entries of property lookup cache
+    /// `cache` lead to, for a probe of the cache (see
+    /// `Op::ProbePropertyCache`), and those of them the graph calls where
+    /// the probe finds them: none without `calls` (see
+    /// `probe_property_cache()`).
+    pub(super) fn native_getters_of_cache(
+        &mut self,
+        cache: u32,
+        calls: Option<(Operand, Operand)>,
+    ) -> NativeGetters<'a, 'z> {
+        // OPTIMIZATION: Dispatch once per distinct getter, even when many shapes share one.
+        //               Each getter checks its receiver: a direct getter's field read checks the class, and
+        //               the others check it themselves. That also covers shapes the probe has yet to see.
+        let snapshot = self.snapshot;
+        let caches = &snapshot[self.function.executable.property_caches];
+        let inlined_frame_bytes = calls.and_then(|(_, base)| self.native_accessor_inlined_frame_bytes(&[base]));
+        let mut listed = ZoneVec::new_in(self.graph.zone);
+        let mut called = ZoneVec::new_in(self.work);
+        if let Some(cache) = caches.get(cache as usize) {
+            for entry in &snapshot[cache.entries] {
+                let Some(target) = entry.accessor_function.and_then(|accessor| accessor.native) else {
+                    continue;
+                };
+                if listed.iter().any(|&(getter, _)| getter == target.function)
+                    || (target.direct_getter.is_none() && inlined_frame_bytes.is_none())
+                {
+                    continue;
+                }
+                self.embed(target.function);
+                listed.push((target.function, target.direct_getter));
+                if target.direct_getter.is_none() {
+                    called.push(target);
+                }
+            }
+        }
+        NativeGetters {
+            listed: listed.into_slice(),
+            called: called.into_slice(),
+            inlined_frame_bytes,
+        }
+    }
+
+    /// Calls the getters of `getters` that the graph calls where `property`,
+    /// what a probe of them found for the receiver `object`, is their
+    /// accessor, on paths that end the instruction, and goes on where it is
+    /// another value.
+    pub(super) fn call_native_getters(
+        &mut self,
+        slow_paths: &mut SlowPaths<'a>,
+        object: NodeId,
+        property: NodeId,
+        calls: Option<(Operand, Operand)>,
+        getters: &NativeGetters<'_, '_>,
+    ) {
+        let (Some((dst, _)), Some(inlined_frame_bytes)) = (calls, getters.inlined_frame_bytes) else {
+            return;
+        };
+        let called = getters.called;
+        if called.is_empty() {
+            return;
+        }
+        // NB: The probe returns an accessor only for one of the getters it calls, so the last needs no check.
+        let (accessor, data) = self.branch_both_ways(BranchCondition::Accessor { getter: None }, &[property]);
+        self.block = accessor;
+        for (index, target) in called.iter().enumerate() {
+            let next = if index + 1 < called.len() {
+                let getter = Some(target.function);
+                let (hit, next) = self.branch_both_ways(BranchCondition::Accessor { getter }, &[property]);
+                self.block = hit;
+                Some(next)
+            } else {
+                None
+            };
+            let value = self.emit_native_accessor_call(
+                AccessorPart::Getter,
+                *target,
+                &[object],
+                dst.raw(),
+                inlined_frame_bytes,
+            );
+            self.end_hot_path(slow_paths, &[value]);
+            if let Some(next) = next {
+                self.block = next;
+            }
+        }
+        self.block = data;
     }
 
     /// Builds `GetLength` (`Handling::Expanded`): the length of objects with
@@ -228,7 +322,7 @@ impl<'a> GraphBuilder<'a, '_> {
                     let length = builder.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
                     builder.end_with_length(slow_paths, length);
                     builder.block = named;
-                    let length = builder.probe_property_cache(slow_paths, value, cache, u32::MAX);
+                    let length = builder.probe_property_cache(slow_paths, value, cache, u32::MAX, None);
                     builder.end_hot_path(slow_paths, &[length]);
                 } else {
                     let address = builder.emit(Op::StringAddress, &[value], Some(Repr::Pointer));

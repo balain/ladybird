@@ -26,6 +26,7 @@ use crate::css::custom_properties::CustomPropertyValueToFinalize;
 use crate::css::easing::{Easing, FfiEasingDescriptor, FfiLinearEasingPoint};
 use crate::css::property_metadata::{property_animation_type, property_numeric_ranges};
 use crate::css::style::effect_descriptions::PublishedEffect;
+pub(crate) use crate::css::style_compute::FontMetricReads;
 use crate::css::style_value::{
     BasicShapeData, ColorBase, CssString, CssStringList, FILTER_KIND_BLUR, FILTER_KIND_COLOR, FILTER_KIND_DROP_SHADOW,
     FILTER_KIND_HUE_ROTATE, GridTrackEntryKind, OwnedBasicShapeData, RetainedGridTrackEntry,
@@ -236,27 +237,6 @@ pub unsafe extern "C" fn rust_easing_from_style_value(
     true
 }
 
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct FfiAnimationFontMetrics {
-    pub font_size: f64,
-    pub x_height: f64,
-    pub cap_height: f64,
-    pub zero_advance: f64,
-    pub line_height: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct FfiAnimationLengthResolutionContext {
-    pub viewport_width: f64,
-    pub viewport_height: f64,
-    pub font_metrics: FfiAnimationFontMetrics,
-    pub root_font_metrics: FfiAnimationFontMetrics,
-    pub font_metrics_depend_on_viewport_metrics: bool,
-    pub root_font_metrics_depend_on_viewport_metrics: bool,
-}
-
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiAnimationContext<'a> {
@@ -265,8 +245,7 @@ pub struct FfiAnimationContext<'a> {
     /// https://drafts.csswg.org/css-values-5/#interpolate-size
     pub allow_keyword_size_interpolation: bool,
     pub current_color: Option<&'a RetainedStyleValueData>,
-    pub has_length_resolution_context: bool,
-    pub length_resolution_context: FfiAnimationLengthResolutionContext,
+    pub length_resolution_context: Option<crate::css::style_compute::FfiLengthResolutionContext>,
     pub has_transform_reference_box: bool,
     pub transform_reference_box_width: f64,
     pub transform_reference_box_height: f64,
@@ -332,7 +311,8 @@ pub(crate) struct SampledAnimationEffect {
 
 impl SampledAnimationEffect {
     /// A CSS transition carries two computed endpoints and runs linearly between them at the
-    /// already eased key. For absolute colors and opacity, interpolation needs no other inputs.
+    /// already eased key. For absolute colors, opacity and matching 2D transform functions,
+    /// interpolation needs no other inputs.
     pub(crate) fn simple_transition_value(&self) -> Option<(u16, RetainedStyleValueData)> {
         use crate::animations::keyframes::{KeyframeOrigin, offset_of_key};
         use crate::css::property_metadata::property_id as prop;
@@ -363,6 +343,7 @@ impl SampledAnimationEffect {
                 StyleValueData::ColorFunction(_),
             )
             | (prop::OPACITY, StyleValueData::Number { .. }, StyleValueData::Number { .. }) => {}
+            (prop::TRANSFORM, from, to) if can_interpolate_matching_transforms(from, to) => {}
             _ => return None,
         }
         let value = interpolate_value(None, property, from, to, offset_of_key(self.current_key)).into_value()?;
@@ -811,15 +792,6 @@ fn resolve_animation_declarations(
         unfixed_random_sharings,
         ..ResolvedAnimationDeclarations::default()
     }
-}
-
-/// Which first available fonts the keyframe values of an element's effects resolve lengths against
-/// a metric of: the element's own, its parent's for its font-size, or the document element's.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FontMetricReads {
-    pub(crate) own: bool,
-    pub(crate) parent: bool,
-    pub(crate) root: bool,
 }
 
 /// The declarations of the effects an element samples, resolved into what the animation core
@@ -1887,8 +1859,8 @@ fn interpolate_individual_rotate_impl(
         context,
         crate::css::property_metadata::property_id::ROTATE,
         TRANSFORM_FUNCTION_ROTATE_3D,
-        &from,
-        &to,
+        from.as_slice(),
+        to.as_slice(),
         delta,
         phases,
     )
@@ -5268,8 +5240,8 @@ fn interpolate_rotate_3d(
         context,
         property,
         transform_function,
-        from_arguments,
-        to_arguments,
+        from_arguments.as_slice(),
+        to_arguments.as_slice(),
         delta,
         None,
     )
@@ -5279,14 +5251,12 @@ fn interpolate_rotate_3d_with_phases(
     context: Option<&FfiAnimationContext>,
     property: u16,
     transform_function: u8,
-    from_arguments: &RetainedStyleValueDataList,
-    to_arguments: &RetainedStyleValueDataList,
+    from_arguments: &[RetainedStyleValueData],
+    to_arguments: &[RetainedStyleValueData],
     delta: f64,
     phases: Option<(f64, f64)>,
 ) -> Option<StyleValueData> {
-    let ([from_x, from_y, from_z, from_angle], [to_x, to_y, to_z, to_angle]) =
-        (from_arguments.as_slice(), to_arguments.as_slice())
-    else {
+    let ([from_x, from_y, from_z, from_angle], [to_x, to_y, to_z, to_angle]) = (from_arguments, to_arguments) else {
         return None;
     };
     let from_angle = resolve_animation_angle(context, from_angle.data())?;
@@ -5495,40 +5465,37 @@ fn is_3d_transform(function: u8) -> bool {
         )
 }
 
+// OPTIMIZATION: Borrow transform lists and arguments until padding or conversion requires storage.
+type TransformSlice<'a> = std::borrow::Cow<'a, [RetainedStyleValueData]>;
+
 fn convert_2d_transform_to_primitive(
     function: u8,
     arguments: &RetainedStyleValueDataList,
-) -> Option<(u8, Vec<RetainedStyleValueData>)> {
+) -> Option<(u8, TransformSlice<'_>)> {
     let arguments = arguments.as_slice();
     match (function, arguments) {
-        (TRANSFORM_FUNCTION_SCALE, [x]) => {
-            Some((TRANSFORM_FUNCTION_SCALE, vec![x.clone_retained(), x.clone_retained()]))
-        }
-        (TRANSFORM_FUNCTION_SCALE, [x, y]) => {
-            Some((TRANSFORM_FUNCTION_SCALE, vec![x.clone_retained(), y.clone_retained()]))
-        }
-        (TRANSFORM_FUNCTION_SCALE_X, [x]) => {
-            Some((TRANSFORM_FUNCTION_SCALE, vec![x.clone_retained(), retained_number(1.0)]))
-        }
-        (TRANSFORM_FUNCTION_SCALE_Y, [y]) => {
-            Some((TRANSFORM_FUNCTION_SCALE, vec![retained_number(1.0), y.clone_retained()]))
-        }
-        (TRANSFORM_FUNCTION_ROTATE, [angle]) => Some((TRANSFORM_FUNCTION_ROTATE, vec![angle.clone_retained()])),
-        (TRANSFORM_FUNCTION_TRANSLATE, [x]) => Some((
-            TRANSFORM_FUNCTION_TRANSLATE,
-            vec![x.clone_retained(), retained_zero_px()],
+        (TRANSFORM_FUNCTION_SCALE, [x]) => Some((
+            TRANSFORM_FUNCTION_SCALE,
+            vec![x.clone_retained(), x.clone_retained()].into(),
         )),
-        (TRANSFORM_FUNCTION_TRANSLATE, [x, y]) => Some((
-            TRANSFORM_FUNCTION_TRANSLATE,
-            vec![x.clone_retained(), y.clone_retained()],
+        (TRANSFORM_FUNCTION_SCALE | TRANSFORM_FUNCTION_TRANSLATE, [_, _]) | (TRANSFORM_FUNCTION_ROTATE, [_]) => {
+            Some((function, arguments.into()))
+        }
+        (TRANSFORM_FUNCTION_SCALE_X, [x]) => Some((
+            TRANSFORM_FUNCTION_SCALE,
+            vec![x.clone_retained(), retained_number(1.0)].into(),
         )),
-        (TRANSFORM_FUNCTION_TRANSLATE_X, [x]) => Some((
+        (TRANSFORM_FUNCTION_SCALE_Y, [y]) => Some((
+            TRANSFORM_FUNCTION_SCALE,
+            vec![retained_number(1.0), y.clone_retained()].into(),
+        )),
+        (TRANSFORM_FUNCTION_TRANSLATE | TRANSFORM_FUNCTION_TRANSLATE_X, [x]) => Some((
             TRANSFORM_FUNCTION_TRANSLATE,
-            vec![x.clone_retained(), retained_zero_px()],
+            vec![x.clone_retained(), retained_zero_px()].into(),
         )),
         (TRANSFORM_FUNCTION_TRANSLATE_Y, [y]) => Some((
             TRANSFORM_FUNCTION_TRANSLATE,
-            vec![retained_zero_px(), y.clone_retained()],
+            vec![retained_zero_px(), y.clone_retained()].into(),
         )),
         _ => None,
     }
@@ -5543,7 +5510,7 @@ fn convert_3d_transform_to_primitive(
     let converted_2d;
     let (function, arguments) = if is_2d_transform(function) {
         converted_2d = convert_2d_transform_to_primitive(function, arguments)?;
-        (converted_2d.0, converted_2d.1.as_slice())
+        (converted_2d.0, converted_2d.1.as_ref())
     } else {
         (function, arguments.as_slice())
     };
@@ -5596,12 +5563,12 @@ fn convert_3d_transform_to_primitive(
     }
 }
 
-fn convert_transform_pair_to_common_primitive(
+fn convert_transform_pair_to_common_primitive<'a>(
     from_function: u8,
-    from_arguments: &RetainedStyleValueDataList,
+    from_arguments: &'a RetainedStyleValueDataList,
     to_function: u8,
-    to_arguments: &RetainedStyleValueDataList,
-) -> Option<(u8, Vec<RetainedStyleValueData>, Vec<RetainedStyleValueData>)> {
+    to_arguments: &'a RetainedStyleValueDataList,
+) -> Option<(u8, TransformSlice<'a>, TransformSlice<'a>)> {
     if matches!(
         (from_function, to_function),
         (
@@ -5619,61 +5586,33 @@ fn convert_transform_pair_to_common_primitive(
     // value when the style changes back before the next animation frame.
     if from_function == to_function
         && matches!(from_function, TRANSFORM_FUNCTION_TRANSLATE | TRANSFORM_FUNCTION_SCALE)
-        && let ([from], [to]) = (from_arguments.as_slice(), to_arguments.as_slice())
+        && matches!((from_arguments.as_slice(), to_arguments.as_slice()), ([_], [_]))
     {
-        return Some((from_function, vec![from.clone_retained()], vec![to.clone_retained()]));
+        return Some((
+            from_function,
+            from_arguments.as_slice().into(),
+            to_arguments.as_slice().into(),
+        ));
     }
+
     // https://drafts.csswg.org/css-transforms-2/#interpolation-of-transform-functions
     // If both transform functions share a primitive in the two-dimensional space, both transform functions get
     // converted to the two-dimensional primitive. If one or both transform functions are three-dimensional
     // transform functions, the common three-dimensional primitive is used.
-    let (from_function, from_arguments, to_function, to_arguments) =
-        if is_2d_transform(from_function) && is_2d_transform(to_function) {
-            let (from_function, from_arguments) = convert_2d_transform_to_primitive(from_function, from_arguments)?;
-            let (to_function, to_arguments) = convert_2d_transform_to_primitive(to_function, to_arguments)?;
-            (from_function, from_arguments, to_function, to_arguments)
-        } else if is_3d_transform(from_function) || is_3d_transform(to_function) {
-            let (from_function, from_arguments) = if is_3d_primitive(from_function) {
-                (
-                    from_function,
-                    from_arguments
-                        .as_slice()
-                        .iter()
-                        .map(RetainedStyleValueData::clone_retained)
-                        .collect(),
-                )
-            } else {
-                convert_3d_transform_to_primitive(from_function, from_arguments)?
-            };
-            let (to_function, to_arguments) = if is_3d_primitive(to_function) {
-                (
-                    to_function,
-                    to_arguments
-                        .as_slice()
-                        .iter()
-                        .map(RetainedStyleValueData::clone_retained)
-                        .collect(),
-                )
-            } else {
-                convert_3d_transform_to_primitive(to_function, to_arguments)?
-            };
-            (from_function, from_arguments, to_function, to_arguments)
-        } else {
-            (
-                from_function,
-                from_arguments
-                    .as_slice()
-                    .iter()
-                    .map(RetainedStyleValueData::clone_retained)
-                    .collect(),
-                to_function,
-                to_arguments
-                    .as_slice()
-                    .iter()
-                    .map(RetainedStyleValueData::clone_retained)
-                    .collect(),
-            )
-        };
+    let both_2d = is_2d_transform(from_function) && is_2d_transform(to_function);
+    let either_3d = is_3d_transform(from_function) || is_3d_transform(to_function);
+    let convert = |function, arguments: &'a RetainedStyleValueDataList| {
+        if both_2d {
+            return convert_2d_transform_to_primitive(function, arguments);
+        }
+        if either_3d && !is_3d_primitive(function) {
+            let (function, values) = convert_3d_transform_to_primitive(function, arguments)?;
+            return Some((function, values.into()));
+        }
+        Some((function, arguments.as_slice().into()))
+    };
+    let (from_function, from_arguments) = convert(from_function, from_arguments)?;
+    let (to_function, to_arguments) = convert(to_function, to_arguments)?;
     (from_function == to_function && from_arguments.len() == to_arguments.len()).then_some((
         from_function,
         from_arguments,
@@ -6219,10 +6158,12 @@ fn interpolate_transform_matrix_suffix(
     Ok(transformation)
 }
 
-fn pad_transform_lists(
-    from_values: &mut Vec<RetainedStyleValueData>,
-    to_values: &mut Vec<RetainedStyleValueData>,
-) -> Option<()> {
+fn padded_transform_lists<'a>(
+    from_values: &'a [RetainedStyleValueData],
+    to_values: &'a [RetainedStyleValueData],
+) -> Option<(TransformSlice<'a>, TransformSlice<'a>)> {
+    let mut from_values = TransformSlice::Borrowed(from_values);
+    let mut to_values = TransformSlice::Borrowed(to_values);
     // https://drafts.csswg.org/css-transforms-1/#interpolation-of-transforms
     // * Treating none as a list of zero length, if Va or Vb differ in length:
     //   * extend the shorter list to the length of the longer list, setting the function at each additional
@@ -6230,10 +6171,12 @@ fn pad_transform_lists(
     //     longer list. Both transform function lists are then interpolated following the next rule.
     if from_values.len() != to_values.len() {
         let (shorter, longer) = if from_values.len() < to_values.len() {
-            (from_values, &*to_values)
+            (&mut from_values, &to_values)
         } else {
-            (to_values, &*from_values)
+            (&mut to_values, &from_values)
         };
+        let mut padded = Vec::with_capacity(longer.len());
+        padded.extend_from_slice(shorter);
         for transformation in &longer[shorter.len()..] {
             let StyleValueData::Transformation(transformation_payload) = transformation.data() else {
                 return None;
@@ -6243,10 +6186,52 @@ fn pad_transform_lists(
                 transform_function,
                 ..
             } = &**transformation_payload;
-            shorter.push(identity_transformation(*property, *transform_function)?);
+            padded.push(identity_transformation(*property, *transform_function)?);
         }
+        *shorter = TransformSlice::Owned(padded);
     }
-    Some(())
+    Some((from_values, to_values))
+}
+
+/// Whether the transform lists can interpolate argument by argument without a reference box.
+/// Leave list padding, conversion between functions and matrix decomposition to the full interpolator.
+pub(crate) fn can_interpolate_matching_transforms(from: &StyleValueData, to: &StyleValueData) -> bool {
+    let (Some((from, from_separator, from_collapsible)), Some((to, to_separator, to_collapsible))) =
+        (transform_list_values(from), transform_list_values(to))
+    else {
+        return false;
+    };
+    if from.len() != to.len() || from_separator != to_separator || from_collapsible != to_collapsible {
+        return false;
+    }
+
+    from.iter().zip(to).all(|(from, to)| {
+        let (StyleValueData::Transformation(from), StyleValueData::Transformation(to)) = (from.data(), to.data())
+        else {
+            return false;
+        };
+        let function = from.transform_function;
+        if function != to.transform_function || !is_2d_transform(function) {
+            return false;
+        }
+
+        let (from, to) = (from.values.as_slice(), to.values.as_slice());
+        if from.len() != to.len() {
+            return false;
+        }
+        match from.len() {
+            1 => {}
+            2 if matches!(function, TRANSFORM_FUNCTION_SCALE | TRANSFORM_FUNCTION_TRANSLATE) => {}
+            _ => return false,
+        }
+        from.iter().zip(to).all(|(from, to)| match (from.data(), to.data()) {
+            (StyleValueData::Angle { unit: 0, .. }, StyleValueData::Angle { unit: 0, .. })
+            | (StyleValueData::Number { .. }, StyleValueData::Number { .. })
+            | (StyleValueData::Percentage { .. }, StyleValueData::Percentage { .. }) => true,
+            (StyleValueData::Length { unit: from, .. }, StyleValueData::Length { unit: to, .. }) => from == to,
+            _ => false,
+        })
+    })
 }
 
 fn interpolate_transform_list(
@@ -6299,9 +6284,7 @@ fn interpolate_transform_list_impl(
     {
         return None;
     }
-    let mut from_values: Vec<_> = from_values.iter().map(RetainedStyleValueData::clone_retained).collect();
-    let mut to_values: Vec<_> = to_values.iter().map(RetainedStyleValueData::clone_retained).collect();
-    pad_transform_lists(&mut from_values, &mut to_values)?;
+    let (from_values, to_values) = padded_transform_lists(from_values, to_values)?;
 
     // https://drafts.csswg.org/css-transforms-1/#interpolation-of-transforms
     // *  Let Vresult be an empty list. Beginning at the start of Va and Vb, compare the corresponding functions at each
@@ -6310,7 +6293,7 @@ fn interpolate_transform_list_impl(
     //     function, interpolate the corresponding pair of functions as described in § 10 Interpolation of
     //     primitives and derived transform functions and append the result to Vresult.
     let mut transformations = Vec::with_capacity(from_values.len());
-    for (index, (from, to)) in from_values.iter().zip(&to_values).enumerate() {
+    for (index, (from, to)) in from_values.iter().zip(to_values.iter()).enumerate() {
         let (
             StyleValueData::Transformation(transformation_payload_1),
             StyleValueData::Transformation(transformation_payload_2),
@@ -6409,18 +6392,6 @@ fn interpolate_transform_list_impl(
         // conversion to the common primitive first and get interpolated numerically afterwards. The computed value will
         // be the primitive with the resulting interpolated arguments.
         if transform_function == TRANSFORM_FUNCTION_ROTATE_3D {
-            let from_arguments = RetainedStyleValueDataList::from_retained_values(
-                from_arguments
-                    .iter()
-                    .map(RetainedStyleValueData::clone_retained)
-                    .collect(),
-            );
-            let to_arguments = RetainedStyleValueDataList::from_retained_values(
-                to_arguments
-                    .iter()
-                    .map(RetainedStyleValueData::clone_retained)
-                    .collect(),
-            );
             let transformation = interpolate_rotate_3d_with_phases(
                 context,
                 *from_property,
@@ -6436,7 +6407,7 @@ fn interpolate_transform_list_impl(
         }
 
         let mut arguments = Vec::with_capacity(from_arguments.len());
-        for (from, to) in from_arguments.iter().zip(to_arguments) {
+        for (from, to) in from_arguments.iter().zip(to_arguments.iter()) {
             if matches!(
                 transform_function,
                 TRANSFORM_FUNCTION_TRANSLATE | TRANSFORM_FUNCTION_TRANSLATE_3D
@@ -6765,7 +6736,7 @@ fn accumulate_transform_functions_impl(
         )?,
         TRANSFORM_FUNCTION_SCALE | TRANSFORM_FUNCTION_SCALE_3D => underlying_arguments
             .iter()
-            .zip(&animated_arguments)
+            .zip(animated_arguments.iter())
             .map(|(underlying, animated)| {
                 Some(retained_number(
                     resolve_animation_number(context, underlying.data())?
@@ -6787,7 +6758,7 @@ fn accumulate_transform_functions_impl(
         | TRANSFORM_FUNCTION_TRANSLATE_Y
         | TRANSFORM_FUNCTION_TRANSLATE_Z => underlying_arguments
             .iter()
-            .zip(&animated_arguments)
+            .zip(animated_arguments.iter())
             .map(|(underlying, animated)| {
                 composite_scalar_value(underlying.data(), animated.data(), FfiCompositeOperation::Add).into_value()
             })
@@ -6833,19 +6804,10 @@ fn composite_transform_list(
             // matching transform functions including padding lists with identity transform functions, converting
             // none to an identity transform function, and converting both arguments to matrices as necessary (see
             // CSS Transforms 1 § 9 Interpolation of Transforms).
-            let mut underlying_values: Vec<_> = underlying_values
-                .iter()
-                .map(RetainedStyleValueData::clone_retained)
-                .collect();
-            let mut animated_values: Vec<_> = animated_values
-                .iter()
-                .map(RetainedStyleValueData::clone_retained)
-                .collect();
-            pad_transform_lists(&mut underlying_values, &mut animated_values)?;
-
+            let (underlying_values, animated_values) = padded_transform_lists(underlying_values, animated_values)?;
             let mut values = Vec::with_capacity(underlying_values.len());
             for (index, (underlying_value, animated_value)) in
-                underlying_values.iter().zip(&animated_values).enumerate()
+                underlying_values.iter().zip(animated_values.iter()).enumerate()
             {
                 let StyleValueData::Transformation(transformation_payload) = underlying_value.data() else {
                     return None;
@@ -6912,44 +6874,12 @@ fn retained_transparent_legacy_color() -> RetainedStyleValueData {
     retained_legacy_color(0, 0, 0, 0)
 }
 
-fn animation_length_resolution_context(
-    context: Option<&FfiAnimationContext>,
-) -> Option<crate::css::style_compute::FfiLengthResolutionContext> {
-    let animation_context = &context
-        .filter(|context| context.has_length_resolution_context)?
-        .length_resolution_context;
-    let font_metrics = |metrics: &FfiAnimationFontMetrics| crate::css::style_compute::FfiFontMetrics {
-        font_size: metrics.font_size,
-        x_height: metrics.x_height,
-        cap_height: metrics.cap_height,
-        zero_advance: metrics.zero_advance,
-        line_height: metrics.line_height,
-    };
-    Some(crate::css::style_compute::FfiLengthResolutionContext {
-        viewport_width: animation_context.viewport_width,
-        viewport_height: animation_context.viewport_height,
-        font_metrics: font_metrics(&animation_context.font_metrics),
-        root_font_metrics: font_metrics(&animation_context.root_font_metrics),
-        font_metrics_depend_on_viewport_metrics: animation_context.font_metrics_depend_on_viewport_metrics,
-        root_font_metrics_depend_on_viewport_metrics: animation_context.root_font_metrics_depend_on_viewport_metrics,
-        has_container_width_basis: false,
-        has_container_height_basis: false,
-        container_width_basis: 0.0,
-        container_height_basis: 0.0,
-        container_width_basis_depends_on_viewport_metrics: false,
-        container_height_basis_depends_on_viewport_metrics: false,
-        subject_inline_axis_is_horizontal: true,
-        resolved_viewport_relative_length: std::ptr::null_mut(),
-        zoom: 1.0,
-    })
-}
-
 fn resolve_animation_length(context: Option<&FfiAnimationContext>, value: &StyleValueData) -> Option<f64> {
     match value {
         StyleValueData::Length { value, unit } => crate::css::style_compute::absolute_length_to_px(*value, *unit),
         StyleValueData::Calculated { .. } => crate::css::calc::resolve_calculated_length_with_context(
             value,
-            &animation_length_resolution_context(context)?,
+            context?.length_resolution_context.as_ref()?,
         ),
         _ => None,
     }
@@ -6976,7 +6906,8 @@ fn interpolate_animation_length(
 fn resolve_animation_angle(context: Option<&FfiAnimationContext>, value: &StyleValueData) -> Option<f64> {
     match value {
         StyleValueData::Angle { value, unit } => angle_to_degrees(*value, *unit),
-        StyleValueData::Calculated { .. } => animation_length_resolution_context(context)
+        StyleValueData::Calculated { .. } => context
+            .and_then(|context| context.length_resolution_context)
             .and_then(|context| crate::css::calc::resolve_calculated_angle_with_context(value, &context))
             .or_else(|| crate::css::calc::resolve_calculated_angle_without_context(value)),
         _ => None,
@@ -6986,7 +6917,8 @@ fn resolve_animation_angle(context: Option<&FfiAnimationContext>, value: &StyleV
 fn resolve_animation_number(context: Option<&FfiAnimationContext>, value: &StyleValueData) -> Option<f64> {
     match value {
         StyleValueData::Number { value } => Some(*value),
-        StyleValueData::Calculated { .. } => animation_length_resolution_context(context)
+        StyleValueData::Calculated { .. } => context
+            .and_then(|context| context.length_resolution_context)
             .and_then(|context| crate::css::calc::resolve_calculated_number_with_context(value, &context))
             .or_else(|| crate::css::calc::resolve_calculated_number_without_context(value)),
         _ => None,
@@ -9194,59 +9126,6 @@ pub(crate) struct PublishedAnimationDeclarations {
     pub(crate) substitution_marks: u8,
 }
 
-/// Substitute a keyframe value written as a token stream against an element, for the compositor,
-/// which offloads an animation only where the value is what a sample on the main thread would
-/// substitute it to: against the custom-property store the element holds now and the one it
-/// inherits from. Returns a retained value, guaranteed-invalid where the value does not
-/// substitute, or null where the engine knows no such element.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, each store must be null or live,
-/// and `value` must be a live style value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_substitute_compositor_keyframe_value(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    style_node: u32,
-    pseudo_kind: u32,
-    custom_property_store: *const std::ffi::c_void,
-    inheritance_custom_property_store: *const std::ffi::c_void,
-    property_id: u16,
-    value: *const StyleValueData,
-) -> *const StyleValueData {
-    let pseudo_kind = pseudo_kind as u8;
-    // SAFETY: Guaranteed by the caller.
-    crate::css::style::engine_calls::with_engine(read, host, |engine| {
-        let Some(node) = crate::css::style::tree::StyleNodeID::from_raw(style_node) else {
-            return std::ptr::null();
-        };
-        let pseudo = (pseudo_kind != crate::css::cascaded_properties::NO_PSEUDO_ELEMENT).then_some(pseudo_kind);
-        let written = unsafe {
-            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(value))
-        };
-        // Whether a `style()` query reads the sibling position is noted when the main thread samples the same value.
-        let style_query_references = std::cell::RefCell::new(None);
-        let substituted = engine.substitute_keyframe_value(
-            node,
-            pseudo,
-            custom_property_store,
-            inheritance_custom_property_store,
-            property_id,
-            &[],
-            &written,
-            &style_query_references,
-            // NB: The main thread drew the keys when it sampled the same value.
-            None,
-        );
-        StyleValueArc::into_raw(substituted.into_arc())
-    })
-}
-
-/// The key of `keyframe` on the scale keyframes are interpolated on.
-fn keyframe_key(keyframe: &crate::animations::keyframes::Keyframe) -> i64 {
-    i64::try_from(keyframe.key).expect("a keyframe's offset is at most 100%")
-}
-
 #[derive(Clone, Copy)]
 struct CustomPropertyKeyframeLookup {
     keyframe_index: usize,
@@ -9300,7 +9179,7 @@ fn select_custom_property_interval_span(
         (0, keyframe_lookups.len() - 1)
     } else {
         keyframe_interval(keyframe_lookups.len(), current_key, |index| {
-            keyframe_key(&effect.keyframes()[keyframe_lookups[index].keyframe_index])
+            effect.keyframes()[keyframe_lookups[index].keyframe_index].key
         })
     };
 
@@ -9447,7 +9326,7 @@ pub(crate) fn resolve_published_animation_declarations(
         let first_keyframe_index = keyframes.len();
         for keyframe in effect.keyframes() {
             let keyframe_index = keyframes.len();
-            keyframes.push((keyframe_key(keyframe), effect.composite_of(keyframe)));
+            keyframes.push((keyframe.key, effect.composite_of(keyframe)));
             // A keyframe's own easing written as a value substitutes against the element; one that
             // resolves to no easing runs its animation's, as does one that declares none.
             let written_easing = match &keyframe.easing {
@@ -9896,7 +9775,6 @@ pub(crate) fn prepare_animations(batch: &mut ComputedAnimationBatch<'_>) -> Arc<
                     allow_discrete: sample_context.allow_discrete,
                     allow_keyword_size_interpolation: sample_context.allow_keyword_size_interpolation,
                     current_color: None,
-                    has_length_resolution_context: sample_context.has_length_resolution_context,
                     length_resolution_context: sample_context.length_resolution_context,
                     has_transform_reference_box: sample_context.has_transform_reference_box,
                     transform_reference_box_width: sample_context.transform_reference_box_width,
@@ -10357,26 +10235,11 @@ mod tests {
     }
 
     fn animation_context(allow_discrete: bool) -> FfiAnimationContext<'static> {
-        let font_metrics = || FfiAnimationFontMetrics {
-            font_size: 0.0,
-            x_height: 0.0,
-            cap_height: 0.0,
-            zero_advance: 0.0,
-            line_height: 0.0,
-        };
         FfiAnimationContext {
             allow_discrete,
             allow_keyword_size_interpolation: false,
             current_color: None,
-            has_length_resolution_context: false,
-            length_resolution_context: FfiAnimationLengthResolutionContext {
-                viewport_width: 0.0,
-                viewport_height: 0.0,
-                font_metrics: font_metrics(),
-                root_font_metrics: font_metrics(),
-                font_metrics_depend_on_viewport_metrics: false,
-                root_font_metrics_depend_on_viewport_metrics: false,
-            },
+            length_resolution_context: None,
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -10859,6 +10722,43 @@ mod tests {
     }
 
     #[test]
+    fn matching_transform_checks_agree_with_interpolation() {
+        use crate::css::property_metadata::property_id::TRANSFORM;
+        for (start, end, simple) in [
+            ("translate(9px) rotate(25deg)", "translate(9px) rotate(-25deg)", true),
+            ("scale(1, 2) translateX(40%)", "scale(0, 3) translateX(10%)", true),
+            ("translate(10px, 30%) scaleY(1)", "translate(0px, 60%) scaleY(2)", true),
+            ("none", "rotate(25deg)", false),
+            ("translateX(5px)", "translateX(10%)", false),
+            ("translateX(calc(10% + 5px))", "translateX(20%)", false),
+            ("scale(1) rotate(30deg)", "scale(2) translateX(5px)", false),
+            ("translateZ(1px)", "translateZ(2px)", false),
+            ("translate(5px)", "translate(5px, 0px)", false),
+            ("rotate(30deg)", "scale(1)", false),
+            ("matrix(0,0,0,0,0,0)", "matrix(1,0,0,1,0,0)", false),
+        ] {
+            let from = computed_transform_value(TRANSFORM, start);
+            let to = computed_transform_value(TRANSFORM, end);
+            assert_eq!(
+                can_interpolate_matching_transforms(from.data(), to.data()),
+                simple,
+                "{start} to {end}"
+            );
+            if simple {
+                let context = FfiAnimationContext {
+                    has_transform_reference_box: true,
+                    transform_reference_box_width: 120.0,
+                    transform_reference_box_height: 80.0,
+                    ..animation_context(false)
+                };
+                let midpoint = |context| serialized(interpolate_value(context, TRANSFORM, from.data(), to.data(), 0.5));
+                let direct = midpoint(None).expect("matching transforms interpolate without a reference box");
+                assert_eq!(Some(direct), midpoint(Some(&context)), "{start} to {end}");
+            }
+        }
+    }
+
+    #[test]
     fn unchanged_transform_angles_retain_precision_through_animation() {
         use crate::css::property_metadata::property_id;
         for (property, source) in [
@@ -10873,6 +10773,39 @@ mod tests {
                     .into_value()
                     .unwrap();
                 assert_identity_transform(result.data());
+            }
+        }
+    }
+
+    #[test]
+    fn interpolates_and_accumulates_transform_lists() {
+        use crate::css::property_metadata::property_id::TRANSFORM;
+        let context = animation_context(false);
+        for (start, end, halfway, accumulated) in [
+            (
+                "translate(2px)",
+                "translate(6px) scale(3)",
+                "translate(4px) scale(2)",
+                "translate(8px) scale(3)",
+            ),
+            ("none", "scale(3, 5)", "scale(2, 3)", "scale(3, 5)"),
+            ("scale(3)", "scale3d(5, 7, 3)", "scale3d(4, 5, 2)", "scale3d(7, 9, 3)"),
+            (
+                "translateX(4px)",
+                "translate(8px, 6px)",
+                "translate(6px, 3px)",
+                "translate(12px, 6px)",
+            ),
+        ] {
+            let start = computed_transform_value(TRANSFORM, start);
+            let end = computed_transform_value(TRANSFORM, end);
+            for (from, to) in [(start.data(), end.data()), (end.data(), start.data())] {
+                assert_eq!(
+                    serialized(interpolate_value(None, TRANSFORM, from, to, 0.5)).as_deref(),
+                    Some(halfway)
+                );
+                let result = composite_transform_list(&context, from, to, FfiCompositeOperation::Accumulate).unwrap();
+                assert_eq!(serialized(owned(result)).as_deref(), Some(accumulated));
             }
         }
     }

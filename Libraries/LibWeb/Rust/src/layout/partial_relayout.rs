@@ -480,7 +480,7 @@ impl LayoutNodeArena {
         self.for_each_node_in_layout_subtree_in_pre_order_with_pruning(root, |node| {
             let data = self.data(node);
             affects_anchor_positioning = affects_anchor_positioning
-                || self.node_is_anchor_candidate(node)
+                || self.node_is_anchor_candidate(node, data)
                 || (will_relayout_subtree
                     && (node_facts::node_uses_anchor_positioning(data)
                         || self.implicit_anchor_element(node).is_some()));
@@ -688,20 +688,19 @@ impl LayoutNodeArena {
                 self.set_needs_layout_update(parent, propagate_through_ancestors);
                 continue;
             }
-            let inserted: Vec<NodeSlotId> = inserted
+            let mut inserted = inserted
                 .iter()
                 .copied()
                 .filter(|&child| self.slot_is_live(child) && self.data(child).parent.get() == parent)
-                .collect();
-            if inserted.is_empty() {
+                .peekable();
+            if inserted.peek().is_none() {
                 continue;
             }
             let confined_inputs: Option<Vec<(NodeSlotId, AbsposLayoutInputs)>> = (!self
                 .node_needs_layout_update(parent))
             .then(|| {
                 inserted
-                    .iter()
-                    .map(|&child| Some((child, self.abspos_layout_inputs_confined_to_parent(child)?)))
+                    .map(|child| Some((child, self.abspos_layout_inputs_confined_to_parent(child)?)))
                     .collect()
             })
             .flatten();
@@ -762,28 +761,8 @@ impl LayoutNodeArena {
         {
             return None;
         }
-        // Anchor functions resolve against anchors this path does not look up.
-        let side_contains_anchor_function = |side: &crate::layout::ComputedLengthPercentageOrAuto| {
-            side.length_percentage()
-                .is_some_and(|length_percentage| length_percentage.contains_anchor_function())
-        };
-        let surround = style.surround();
-        if [
-            style.width(),
-            style.min_width(),
-            style.max_width(),
-            style.height(),
-            style.min_height(),
-            style.max_height(),
-        ]
-        .into_iter()
-        .any(crate::layout::ComputedSize::contains_anchor_function)
-            || [&surround.inset, &surround.margin].into_iter().any(|sides| {
-                [&sides.top, &sides.right, &sides.bottom, &sides.left]
-                    .into_iter()
-                    .any(side_contains_anchor_function)
-            })
-        {
+        // This path cannot resolve anchors. The row flag already ruled out anchor functions in the insets.
+        if node_facts::style_sizes_use_anchor_functions(style) {
             return None;
         }
         // A static position depends on where the box would have been in flow.
@@ -980,7 +959,7 @@ impl LayoutNodeArena {
             //     had its intrinsic sizes reset: the walk that dirtied it may have stopped resetting below it. Doing
             //     either again is free.
             self.invalidate_ancestors_for_change_below(
-                node,
+                parent,
                 AncestorInvalidation::ContentChange,
                 ancestor_intrinsic_sizes,
             );
@@ -1015,23 +994,17 @@ impl LayoutNodeArena {
         let mut descendant = node;
         let mut ancestor = parent;
         while !ancestor.is_invalid() {
-            ancestor_intrinsic_sizes = self.invalidate_ancestor_for_change_below(
+            let ancestor_parent = self.invalidate_ancestor_for_change_below(
                 ancestor,
                 AncestorInvalidation::ContentChange,
-                ancestor_intrinsic_sizes,
+                &mut ancestor_intrinsic_sizes,
             );
-            let ancestor_data = self.data(ancestor);
-            let (ancestor_is_box, ancestor_is_dirty, ancestor_parent) = {
-                (
-                    node_facts::kind_is_box(ancestor_data.kind.get()),
-                    ancestor_data.flags.get() & NodeFlag::NeedsLayoutUpdate as u32 != 0,
-                    ancestor_data.parent.get(),
-                )
-            };
             if marks_ancestors_for_layout_update {
-                if ancestor_is_dirty {
+                let data = self.data(ancestor);
+                if node_facts::has_flag(data, NodeFlag::NeedsLayoutUpdate) {
                     marks_ancestors_for_layout_update = false;
                 } else {
+                    let ancestor_is_box = node_facts::kind_is_box(data.kind.get());
                     self.set_node_flag(ancestor, NodeFlag::NeedsLayoutUpdate, true);
                     if ancestor_is_box && self.node_is_partial_relayout_boundary(ancestor) {
                         if self

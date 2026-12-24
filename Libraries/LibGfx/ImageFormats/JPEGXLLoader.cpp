@@ -5,6 +5,7 @@
  */
 
 #include <AK/Error.h>
+#include <AK/GenericShorthands.h>
 #include <AK/Math.h>
 #include <AK/NumericLimits.h>
 #include <AK/ScopeGuard.h>
@@ -27,7 +28,17 @@ public:
         , m_alpha_type(info.alpha_premultiplied ? Gfx::AlphaType::Premultiplied : Gfx::AlphaType::Unpremultiplied)
         , m_animated(info.is_animated)
         , m_loop_count(info.loop_count)
+        , m_icc_data(info.icc_profile, info.icc_profile_len)
+        , m_intensity_target(info.intensity_target)
     {
+        if (info.cicp_color_primaries) {
+            m_cicp = Media::CodingIndependentCodePoints {
+                Media::color_primaries_from_code_point(info.cicp_color_primaries),
+                Media::transfer_characteristics_from_code_point(info.cicp_transfer_function),
+                Media::MatrixCoefficients::Identity,
+                Media::VideoFullRangeFlag::Full,
+            };
+        }
     }
 
     ~JPEGXLLoadingContext()
@@ -65,6 +76,10 @@ public:
     IntSize size() const { return m_size; }
 
     Vector<ImageFrameDescriptor> const& frame_descriptors() const { return m_frame_descriptors; }
+
+    Optional<Media::CodingIndependentCodePoints> cicp() const { return m_cicp; }
+    float intensity_target() const { return m_intensity_target; }
+    ReadonlyBytes icc_data() const { return m_icc_data; }
 
     bool is_animated() const { return m_animated; }
     u32 loop_count() const { return m_loop_count; }
@@ -112,6 +127,9 @@ private:
     Gfx::AlphaType m_alpha_type { Gfx::AlphaType::Unpremultiplied };
     bool m_animated { false };
     u32 m_loop_count { 0 };
+    ReadonlyBytes m_icc_data;
+    float m_intensity_target;
+    Optional<Media::CodingIndependentCodePoints> m_cicp;
 };
 
 JPEGXLImageDecoderPlugin::JPEGXLImageDecoderPlugin(OwnPtr<JPEGXLLoadingContext> context)
@@ -189,8 +207,27 @@ int JPEGXLImageDecoderPlugin::frame_duration(size_t index)
     return m_context->frame_descriptors()[index].duration;
 }
 
+ErrorOr<Optional<Media::CodingIndependentCodePoints>> JPEGXLImageDecoderPlugin::cicp()
+{
+    return m_context->cicp();
+}
+
+float JPEGXLImageDecoderPlugin::maximum_content_light_level() const
+{
+    auto cicp = m_context->cicp();
+    if (!cicp.has_value() || !first_is_one_of(cicp->transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084, Media::TransferCharacteristics::HLG))
+        return 0;
+    auto target = m_context->intensity_target();
+    // An absent intensity_target defaults to 255 nits. The full PQ range doesn't describe the content's peak either.
+    if (target == 255 || !(target > 0 && target < 10000))
+        return 0;
+    return target;
+}
+
 ErrorOr<Optional<ReadonlyBytes>> JPEGXLImageDecoderPlugin::icc_data()
 {
+    if (!m_context->icc_data().is_empty())
+        return m_context->icc_data();
     return OptionalNone {};
 }
 

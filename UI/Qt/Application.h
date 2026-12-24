@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
@@ -14,6 +15,7 @@
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
+#include <LibIPC/Reply.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -28,10 +30,12 @@
 
 #include <QApplication>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 
 class QAction;
 class QActionGroup;
+class QKeySequence;
 class QMenu;
 class QMenuBar;
 class QMimeData;
@@ -158,6 +162,8 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
+    static Optional<URL::URL> choose_file_to_open(QWidget*, WebView::IsPrivate);
+    static void remember_open_file(QString const& path, WebView::IsPrivate);
 
     void restart_private_browsing_session();
     void focus_location_editor();
@@ -175,7 +181,9 @@ public:
 
         ErrorOr<void> run();
     };
-    void offer_restart_after_update();
+    Function<bool()> is_active = [] { return QGuiApplication::applicationState() == Qt::ApplicationActive; };
+    Function<void(QWidget&)> alert = [](QWidget& window) { QApplication::alert(&window); };
+    void offer_restart_after_update(WebView::UpdateCheckTrigger);
     Optional<QString> update_button_label() const;
     void show_update_popover(BrowserWindow&);
     void restart();
@@ -208,6 +216,7 @@ public:
     };
     QMenuBar* create_application_menu_bar(ForBrowserWindow);
     void add_global_application_actions(QWidget& parent);
+    QSet<QKeySequence> shortcuts_for_window(QWidget const& window) const;
     void add_extension_window_actions(QWidget& parent);
 
     QMenu* bookmarks_menu() const { return m_bookmarks_menu; }
@@ -269,6 +278,8 @@ private:
         bool devtools_enabled { false };
     };
     void initialize_platform_actions(PageOptions const&);
+    void for_each_application_shortcut(Function<void(QAction*, QList<QKeySequence> const&)> const&) const;
+    Vector<String> browser_shortcuts() const;
     void create_application_actions(PageOptions const&);
     void create_view_actions();
     void create_history_actions();
@@ -324,11 +335,11 @@ private:
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate);
 
     virtual void resolve_external_url_handler(URL::URL const&, WebView::ExternalURLHandlerCallback) const override;
-    void resolve_external_url_handler_for_hub(u64 request_id, URL::URL const&);
-    void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
+    void resolve_external_url_handler_for_hub(URL::URL const&, IPC::Reply<Optional<u64>, String, bool>);
+    void launch_external_url(u64 handler_id, URL::URL const&, IPC::Reply<bool>);
     void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
+    void ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const;
     void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
     void display_error_dialog(StringView error_message) const;
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
@@ -371,6 +382,7 @@ private:
 
     void rebuild_bookmarks_menu() const;
     void show_bookmark_context_menu(Gfx::IntPoint, Optional<BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
+    void show_bookmark_context_menu_for_items(Gfx::IntPoint, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete);
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_dialog(Optional<String const&> target_folder_id = {}) const;
     NonnullRefPtr<BookmarkPromise> display_edit_bookmark_dialog(BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const;
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_folder_dialog(Optional<String const&> default_title = {}, Optional<String const&> target_folder_id = {}) const;
@@ -407,6 +419,14 @@ private:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
+    // What this process used when it was last measured off the main thread. Only the main thread reads or writes
+    // its members.
+    struct MemoryInUse : public AtomicRefCounted<MemoryInUse> {
+        Optional<u64> bytes;
+        Optional<MonotonicTime> measured_at;
+        bool is_pending { false };
+    };
+    NonnullRefPtr<MemoryInUse> m_ui_memory_in_use { make_ref_counted<MemoryInUse>() };
 #if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 #endif
@@ -464,6 +484,8 @@ private:
     QAction* m_open_settings_action { nullptr };
     QAction* m_open_downloads_action { nullptr };
     QAction* m_open_extensions_action { nullptr };
+    QAction* m_history_action { nullptr };
+    QAction* m_clear_data_action { nullptr };
 
     QAction* m_navigate_back_action { nullptr };
     QAction* m_navigate_forward_action { nullptr };
@@ -550,6 +572,7 @@ private:
         bool is_debug { false };
     };
     void set_update_offer(Optional<UpdateOffer>);
+    void show_automatic_update_offer();
     Optional<UpdateOffer> m_update_offer;
     bool m_profile_is_temporary { false };
     RestartCommand m_restart_command;

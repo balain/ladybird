@@ -61,6 +61,27 @@ public:
         Include,
     };
 
+    struct URLCredentials {
+        ByteString realm;
+    };
+
+    // https://fetch.spec.whatwg.org/#authentication-entry
+    struct AuthenticationEntry {
+        u64 id { 0 };
+        Vector<u64> previously_sent_ids;
+    };
+
+    // The entry whose credentials the next fetch of the URL sends, which navigating selected.
+    struct AuthenticationEntryForURL {
+        String url_without_fragment;
+        u64 id { 0 };
+    };
+
+    // The response to the challenge is the request's response, and the end user is not prompted.
+    struct ChallengeHandled { };
+
+    using Authentication = Variant<Empty, URLCredentials, AuthenticationEntry, AuthenticationEntryForURL, ChallengeHandled>;
+
     using Destination = RequestDestination;
 
     enum class Initiator {
@@ -261,6 +282,8 @@ public:
     [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
     [[nodiscard]] URL::Origin const* initiator_origin_other_than_client() const;
     void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
+    [[nodiscard]] bool uses_top_level_navigation_state() const { return m_uses_top_level_navigation_state; }
+    void set_uses_top_level_navigation_state(bool uses_top_level_navigation_state) { m_uses_top_level_navigation_state = uses_top_level_navigation_state; }
 
     [[nodiscard]] Optional<URL::Origin> const& top_level_navigation_initiator_origin() const { return m_top_level_navigation_initiator_origin; }
     void set_top_level_navigation_initiator_origin(Optional<URL::Origin> top_level_navigation_initiator_origin) { m_top_level_navigation_initiator_origin = move(top_level_navigation_initiator_origin); }
@@ -280,6 +303,12 @@ public:
 
     [[nodiscard]] bool use_url_credentials() const { return m_use_url_credentials; }
     void set_use_url_credentials(bool use_url_credentials) { m_use_url_credentials = use_url_credentials; }
+
+    [[nodiscard]] Authentication const& authentication() const { return m_authentication; }
+    void set_authentication(Authentication authentication) { m_authentication = move(authentication); }
+
+    [[nodiscard]] bool prompts_for_credentials() const { return m_prompts_for_credentials; }
+    void set_prompts_for_credentials(bool prompts_for_credentials) { m_prompts_for_credentials = prompts_for_credentials; }
 
     [[nodiscard]] HTTP::CacheMode cache_mode() const { return m_cache_mode; }
     void set_cache_mode(HTTP::CacheMode cache_mode) { m_cache_mode = cache_mode; }
@@ -322,6 +351,9 @@ public:
     [[nodiscard]] Vector<URL::URL> const& url_list() const { return m_url_list; }
     [[nodiscard]] Vector<URL::URL>& url_list() { return m_url_list; }
     void set_url_list(Vector<URL::URL> url_list) { m_url_list = move(url_list); }
+
+    [[nodiscard]] bool redirected_by_extension() const { return m_redirected_by_extension; }
+    void set_redirected_by_extension(bool value) { m_redirected_by_extension = value; }
 
     [[nodiscard]] u8 redirect_count() const { return m_redirect_count; }
     void set_redirect_count(u8 redirect_count) { m_redirect_count = redirect_count; }
@@ -373,7 +405,6 @@ public:
 
     [[nodiscard]] NonnullRefPtr<Request> clone() const;
 
-    void add_range_header(u64 first, Optional<u64> const& last);
     void add_origin_header();
 
     [[nodiscard]] bool cross_origin_embedder_policy_allows_credentials() const;
@@ -490,6 +521,9 @@ private:
 
     Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
 
+    // AD-HOC: Whether the request uses the cookies and network partition of a top-level navigation, though it is not one.
+    bool m_uses_top_level_navigation_state { false };
+
     // https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin
     // A request has an associated top-level navigation initiator origin, which is an origin or null. Unless stated otherwise it is null.
     Optional<URL::Origin> m_top_level_navigation_initiator_origin;
@@ -530,6 +564,13 @@ private:
     //       authentication entry. Modern specifications avoid setting this flag, since putting credentials in URLs is
     //       discouraged, but some older features set it for compatibility reasons.
     bool m_use_url_credentials { false };
+
+    // AD-HOC: The credentials that the request sends once a 401 response has challenged it. The spec keeps them in
+    //         the request's current URL, where every process would see them.
+    Authentication m_authentication;
+
+    // AD-HOC: Whether the end user may be prompted for the credentials that a response to the request asks for.
+    bool m_prompts_for_credentials { true };
 
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     // A request has an associated cache mode, which is "default", "no-store", "reload", "no-cache", "force-cache", or
@@ -593,6 +634,7 @@ private:
     // A request has an associated redirect count. Unless stated otherwise, it is zero.
     // NOTE: '4.4. HTTP-redirect fetch' infers a limit of 20.
     u8 m_redirect_count { 0 };
+    bool m_redirected_by_extension { false };
 
     // https://fetch.spec.whatwg.org/#concept-request-response-tainting
     // A request has an associated response tainting, which is "basic", "cors", or "opaque". Unless stated otherwise,

@@ -16,7 +16,6 @@ use crate::css::css_enums::color_interpolation;
 use crate::css::style_value::RetainedString;
 use crate::dom::box_description::dom_node_of_row;
 use crate::dom::element::Element;
-use crate::dom::hooks::encoding_parse_url;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::Node;
 use crate::dom::node_class::NodeClassId;
@@ -92,7 +91,7 @@ pub(crate) fn referenced_id(main_thread: &mut MainThread<'_>, element: NodeRef) 
     if link.as_units().is_empty() {
         return None;
     }
-    let url = encoding_parse_url(main_thread, element, &link)?;
+    let url = element.document_object().encoding_parse_url(link.as_units())?;
     let id = url.fragment().filter(|id| !id.is_empty())?;
     Some(
         String::from_utf8_lossy(&liburl_rust::url::percent_decode_bytes(id.as_bytes()))
@@ -375,11 +374,11 @@ pub(crate) fn write_pattern_facts(main_thread: &mut MainThread<'_>, element: Nod
         pattern_chain(main_thread, element)
     };
     facts.content_units = pattern_content_units(main_thread, &chain);
-    facts.pattern_units = pattern_units(main_thread, &chain);
+    facts.rarer_mut().pattern_units = pattern_units(main_thread, &chain);
     // https://svgwg.org/svg2-draft/pservers.html#PatternElementWidthAttribute
-    facts.pattern_width = inherited_number_percentage(main_thread, &chain, ak::fly_string_raw!("width"));
+    facts.rarer_mut().pattern_width = inherited_number_percentage(main_thread, &chain, ak::fly_string_raw!("width"));
     // https://svgwg.org/svg2-draft/pservers.html#PatternElementHeightAttribute
-    facts.pattern_height = inherited_number_percentage(main_thread, &chain, ak::fly_string_raw!("height"));
+    facts.rarer_mut().pattern_height = inherited_number_percentage(main_thread, &chain, ak::fly_string_raw!("height"));
 }
 
 /// The pattern whose children are the content of `pattern`: the first in its href chain that has child elements, if

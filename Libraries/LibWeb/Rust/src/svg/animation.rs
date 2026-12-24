@@ -7,6 +7,7 @@
 //! The animation elements of SVG, the timelines of SVG document fragments, and the time events of the animations.
 //! https://svgwg.org/specs/animations/
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -16,15 +17,17 @@ use std::sync::Arc;
 use ak::Utf16StringUnits;
 use libcompositing_rust::easing::Easing;
 use libgc_api::Trace;
+use libgfx_rust::path::PathVertex;
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 use super::attribute_parser::{
     TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE, Transform,
     animation_transform, parse_svg_clock_value_in_milliseconds, parse_svg_number, parse_svg_number_percentage,
-    parse_svg_table_values, parse_svg_transform, parse_svg_transform_matrix, transform_matrix,
+    parse_svg_table_values, parse_svg_transform, transform_matrix,
 };
 use super::path_parser::parse_utf16_path;
 use super::style_references::decode_fragment_identifier;
+use super::svg_element::parse_presentation_attribute;
 use crate::animations::animation::{AnimationHandle, AnimationKind, SmilHolder};
 use crate::animations::bindings_api::{parse_easing_function, set_effect_target_element};
 use crate::animations::easing::CompactEasing;
@@ -38,8 +41,6 @@ use crate::animations::procedures::Invalidate;
 use crate::animations::timeline_host::default_document_timeline;
 use crate::animations::timing::{FillMode, PlaybackDirection, SpecifiedEffectTiming, SpecifiedIterationDuration};
 use crate::css::calc::ANGLE_UNIT_NAMES;
-use crate::css::parser::positions_shapes_parser::path_value;
-use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::{property_id, property_id_from_name};
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style_compute::{LENGTH_UNIT_CANONICAL_PX_RATIOS, px_length_unit};
@@ -48,7 +49,7 @@ use crate::css::style_value::{
 };
 use crate::css::style_value_arc::StyleValueArc;
 use crate::css::transform_functions::transform_function;
-use crate::dom::bindings::{cell_of, main_thread_and_node as bindings_main_thread_and_node, node};
+use crate::dom::bindings::{main_thread_and_node as bindings_main_thread_and_node, node};
 use crate::dom::element::as_element;
 use crate::dom::hooks::{self, FormStep, IsSubtreeRoot};
 use crate::dom::id_map::get_an_element_by_id;
@@ -57,27 +58,19 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
-use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
+use crate::dom::rare_extras::{ensure_svg_extras, svg_extras};
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal_ascii};
+use crate::dom::svg_geometry_element::equivalent_path_vertices;
 use crate::dom::svg_graphics_element::{outermost_svg_element, owner_svg_element};
 use crate::html::hyperlink::xlink_href_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace, in_quirks_mode};
-use crate::layout::svg_formatting_context::{FfiPathVertex, path_vertices};
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-unsafe extern "C" {
-    fn web_svg_geometry_element_equivalent_path_vertices(
-        element: NonNull<NodeCell>,
-        context: *mut c_void,
-        push: unsafe extern "C" fn(*mut c_void, *const FfiPathVertex, usize),
-    );
-}
-
-/// The field of the rarer extras of a node that holds the state of an animation element, the timeline of an outermost
+/// The field of the SVG extras of a node that holds the state of an animation element, the timeline of an outermost
 /// svg element, or what a document does for them.
 #[derive(Default)]
 pub(crate) struct SmilField(OnceCell<Box<Smil>>);
@@ -102,7 +95,7 @@ struct AnimationElementState {
     time_events_begin_time: Cell<Option<f64>>,
     time_events_iteration: Cell<f64>,
     time_events_last_checked_time: Cell<Option<f64>>,
-    referenced_motion_path_vertices: RefCell<Option<Vec<FfiPathVertex>>>,
+    referenced_motion_path_vertices: RefCell<Option<Vec<PathVertex>>>,
 }
 
 impl Drop for AnimationElementState {
@@ -153,12 +146,11 @@ unsafe impl Trace for SmilField {
 }
 
 fn smil<'a>(node: NodeRef) -> Option<&'a Smil> {
-    rare_extras(node)?.rarer()?.smil.0.get().map(|smil| &**smil)
+    svg_extras(node)?.smil.0.get().map(|smil| &**smil)
 }
 
 fn ensure_smil<'a>(main_thread: &mut MainThread<'_>, node: NodeRef, create: impl FnOnce() -> Smil) -> &'a Smil {
-    ensure_rare_extras(main_thread, node)
-        .ensure_rarer()
+    ensure_svg_extras(main_thread, node)
         .smil
         .0
         .get_or_init(|| Box::new(create()))
@@ -594,14 +586,9 @@ fn target_element(main_thread: &MainThread<'_>, element: NodeRef) -> Option<Node
 }
 
 /// The targetElement attribute of an animation element.
-///
-/// # Safety
-///
-/// The returned node is only guaranteed to stay alive until the caller next calls into C++, so the caller must root it,
-/// as wrapping it does, before then.
-pub unsafe fn animation_target_element(cx: impl OnMainThread, element: &NodeCell) -> Option<&NodeCell> {
+pub fn animation_target_element(cx: impl OnMainThread, element: &NodeCell) -> Option<NodeRef> {
     let (main_thread, animation) = bindings_main_thread_and_node(cx, element);
-    target_element(&main_thread, animation).map(|target| cell_of(element, target))
+    target_element(&main_thread, animation)
 }
 
 // https://svgwg.org/specs/animations/#AttributeNameAttribute
@@ -776,6 +763,7 @@ fn is_active_at(main_thread: &MainThread<'_>, element: NodeRef, time: f64) -> bo
 fn keyframe(offset: f64, declarations: impl IntoIterator<Item = (u16, StyleValueArc)>) -> ProcessedKeyframe {
     ProcessedKeyframe {
         key: key_of_offset(offset),
+        named_range_offset: None,
         composite: CompositeOperationOrAuto::Auto,
         easing: None,
         declarations: declarations
@@ -1191,7 +1179,7 @@ fn set_keyframes(
     // Specifies the value for the attribute during the duration of the ‘set’ element. The argument value must match the
     // attribute type.
     let Some(value) = attribute_value(main_thread, element, ak::fly_string_raw!("to"))
-        .and_then(|to| parse_presentation_attribute(main_thread, target, property_id, &code_units(to)))
+        .and_then(|to| parse_for_target(main_thread, target, property_id, &code_units(to)))
     else {
         return Vec::new();
     };
@@ -1203,31 +1191,17 @@ fn set_keyframes(
     ]
 }
 
-// NB: The parsing of a presentation attribute that SVG::SVGElement does for its presentation attribute style.
-fn parse_presentation_attribute(
+fn parse_for_target(
     main_thread: &MainThread<'_>,
     target: NodeRef,
     property_id: u16,
     value: &[u16],
 ) -> Option<StyleValueArc> {
-    if property_id == property_id::D {
-        return parse_utf16_path(value, true)
-            .and_then(|path| path_value(path, 0))
-            .map(StyleValueArc::new);
-    }
-    if property_id == property_id::TRANSFORM {
-        let matrix = parse_svg_transform_matrix(Utf16StringUnits::Utf16(value))?;
-        return Some(matrix_value(matrix));
-    }
-    parse_attribute_as_css_value(
-        in_quirks_mode(as_element(main_thread, target)),
-        true,
-        property_id,
-        value,
-    )
+    let quirks = in_quirks_mode(as_element(main_thread, target));
+    parse_presentation_attribute(quirks, property_id, value)
 }
 
-fn matrix_value(matrix: libgfx_rust::AffineTransform) -> StyleValueArc {
+pub(super) fn matrix_value(matrix: libgfx_rust::AffineTransform) -> StyleValueArc {
     let parameters = matrix.values.map(|value| StyleValueData::Number {
         value: f64::from(value),
     });
@@ -1436,7 +1410,7 @@ impl TransformAnimation {
         underlying: Option<Transform>,
     ) -> Transform {
         let frames = set.keyframes();
-        let (start, end) = crate::css::animation::keyframe_interval(frames.len(), key, |i| frames[i].key as i64);
+        let (start, end) = crate::css::animation::keyframe_interval(frames.len(), key, |i| frames[i].key);
         let mut progress = if start == end {
             0.0
         } else {
@@ -1661,7 +1635,7 @@ fn animate_keyframes(
     target: NodeRef,
     property_id: u16,
 ) -> Vec<ProcessedKeyframe> {
-    let parse = |value: &[u16]| parse_presentation_attribute(main_thread, target, property_id, value);
+    let parse = |value: &[u16]| parse_for_target(main_thread, target, property_id, value);
 
     // NB: A missing value stands for the underlying value of the attribute or property, which the keyframe effect
     //     takes as its missing start keyframe.
@@ -1822,7 +1796,7 @@ fn parse_coordinate_pair_as_translation(
     // NB: Parse the coordinates as a translate value the way a presentation attribute is parsed, which takes a number
     //     as a length in user units.
     let translation = [x, &[u16::from(b' ')], y].concat();
-    parse_presentation_attribute(main_thread, target, property_id::TRANSLATE, &translation)
+    parse_for_target(main_thread, target, property_id::TRANSLATE, &translation)
 }
 
 fn translation(x: f32, y: f32) -> StyleValueArc {
@@ -1944,7 +1918,7 @@ fn motion_rotation(main_thread: &MainThread<'_>, element: NodeRef) -> MotionRota
 fn keyframes_along_motion_path(
     main_thread: &MainThread<'_>,
     element: NodeRef,
-    vertices: &[FfiPathVertex],
+    vertices: &[PathVertex],
 ) -> Vec<ProcessedKeyframe> {
     // NB: Follow polylines through the motion path, with enough points along its curves to stay as close to them as the
     //     length of the motion path is measured.
@@ -1964,7 +1938,7 @@ fn keyframes_along_motion_path(
         rotation,
         previous_degrees: None,
     };
-    let mut keyframe_at = |offset: f64, vertex: &FfiPathVertex| {
+    let mut keyframe_at = |offset: f64, vertex: &PathVertex| {
         let mut declarations = vec![(property_id::TRANSLATE, translation(vertex.point.x, vertex.point.y))];
         if !rotation.is_none() {
             declarations.push((
@@ -2004,7 +1978,7 @@ fn motion_keyframes(main_thread: &MainThread<'_>, element: NodeRef, target: Node
     }
     if let Some(path) = attribute_value(main_thread, element, ak::fly_string_raw!("path")) {
         let vertices = parse_utf16_path(&code_units(path), true)
-            .map(|path| path_vertices(&path.to_gfx_path()))
+            .map(|path| path.to_gfx_path().vertices())
             .unwrap_or_default();
         return keyframes_along_motion_path(main_thread, element, &vertices);
     }
@@ -2085,23 +2059,6 @@ fn schedule_referenced_motion_path_update(main_thread: &mut MainThread<'_>, elem
     }
 }
 
-fn equivalent_path_vertices(element: NodeRef) -> Vec<FfiPathVertex> {
-    unsafe extern "C" fn push(context: *mut c_void, vertices: *const FfiPathVertex, count: usize) {
-        // SAFETY: The context is the vertices below, and C++ lends `count` live vertices for the call.
-        unsafe { *context.cast::<Vec<FfiPathVertex>>() = ak::slice_from_raw_parts(vertices, count).to_vec() };
-    }
-    let mut vertices = Vec::new();
-    // SAFETY: The element is a live SVG geometry element, and the callback writes the vertices it is lent.
-    unsafe {
-        web_svg_geometry_element_equivalent_path_vertices(
-            NonNull::from(element.cell()),
-            (&raw mut vertices).cast(),
-            push,
-        );
-    }
-    vertices
-}
-
 // https://svgwg.org/specs/animations/#AnimateMotionElement
 fn update_referenced_motion_path(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // If the ‘mpath’ sub-element refers to a shape element, the motion path is defined by the equivalent path of the
@@ -2114,7 +2071,7 @@ fn update_referenced_motion_path(main_thread: &mut MainThread<'_>, element: Node
         .find(|child| element.is_connected() && child.class_id() == NodeClassId::SVGMPathElement)
         .and_then(|mpath| referenced_element(main_thread, mpath))
         .filter(|referenced| referenced.class_id().is_a(NodeClassId::SVGGeometryElement))
-        .map(equivalent_path_vertices);
+        .map(|referenced| equivalent_path_vertices(main_thread, referenced));
     *ensure_element_state(main_thread, element)
         .referenced_motion_path_vertices
         .borrow_mut() = vertices;
@@ -2126,13 +2083,9 @@ fn referenced_element(main_thread: &mut MainThread<'_>, mpath: NodeRef) -> Optio
     // A URL reference to the ‘path’ element or shape element which defines the motion path.
     // Refer to the common handling defined for URL reference attributes and deprecated XLink attributes.
     // FIXME: Resolve references to elements in other documents.
-    let href = {
-        let view = as_element(main_thread, mpath);
-        attribute_in_no_namespace(view, ak::fly_string_raw!("href"))
-            .or_else(|| xlink_href_value(view))?
-            .to_utf16_string()
-    };
-    let url = hooks::encoding_parse_url(main_thread, mpath.document(), &href)?;
+    let view = as_element(main_thread, mpath);
+    let href = attribute_in_no_namespace(view, ak::fly_string_raw!("href")).or_else(|| xlink_href_value(view))?;
+    let url = mpath.document_object().encoding_parse_url(href.units())?;
     let fragment: Vec<u16> = url.fragment()?.encode_utf16().collect();
     get_an_element_by_id(
         mpath.root(),
@@ -2192,14 +2145,9 @@ pub(crate) fn mpath_attribute_change_steps(
 }
 
 /// Begins the timelines of the SVG document fragments of `document` that waited for it to completely load, as it has.
-///
-/// # Safety
-///
-/// `document` must be a live document, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_begin_timelines_once_loaded(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_svg_begin_timelines_once_loaded(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
     if let Some(Smil::Document(state)) = smil(document) {
         for time_container in state.time_containers_to_begin.take() {
             time_container.begin(document);
@@ -2209,14 +2157,9 @@ pub unsafe extern "C" fn rust_svg_begin_timelines_once_loaded(document: &NodeCel
 
 /// Takes the motion paths of the animateMotion elements of `document` from the elements their mpath children refer to,
 /// as their references changed since the animations were last updated.
-///
-/// # Safety
-///
-/// `document` must be a live document, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_update_referenced_motion_paths(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_svg_update_referenced_motion_paths(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     update_animation_references(&mut main_thread, document);
 }
 

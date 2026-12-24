@@ -13,9 +13,9 @@
 
 use std::collections::BTreeMap;
 
+use libhttp_rust::authentication::{find_a_challenge_for_credentials, parse_challenges};
 use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, ExtensionFlavor, default_port_for_scheme, is_extension_scheme};
-use libwebcommon_rust::fetch::authentication::first_challenge;
 use libwebcommon_rust::fetch::request_body::RequestBody;
 use libwebcommon_rust::web_extensions::match_pattern::{MatchPattern, MatchPatternSet};
 use serde_json::{Map, Value, json};
@@ -109,12 +109,12 @@ pub const MAX_DATA_REDIRECT_URL_LENGTH: usize = 512 * 1024;
 pub const DATA_REDIRECT_TYPES: [&str; 6] = ["font", "image", "imageset", "media", "stylesheet", "xmlhttprequest"];
 
 /// The most headers that a blocking listener may give a request or a response, and the longest name and value of one.
-const MAX_HEADER_COUNT: usize = 1000;
-const MAX_HEADER_NAME_LENGTH: usize = 1024;
-const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
+pub(super) const MAX_HEADER_COUNT: usize = 1000;
+pub(super) const MAX_HEADER_NAME_LENGTH: usize = 1024;
+pub(super) const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
 
 /// The headers of a request that RequestServer manages itself, which a listener may not set.
-const MANAGED_REQUEST_HEADERS: [&str; 9] = [
+pub(super) const MANAGED_REQUEST_HEADERS: [&str; 9] = [
     "connection",
     "content-length",
     "host",
@@ -162,6 +162,7 @@ pub struct RequestInfo<'a> {
     pub resource_type: &'a str,
     /// The URL of the document that the request is for, if there is one.
     pub document_url: Option<&'a str>,
+    pub parent_document_url: Option<&'a str>,
     /// The headers of the request, for onBeforeSendHeaders.
     pub request_headers: &'a [Header],
     /// The status code and the headers of the response, for onHeadersReceived and the events after it.
@@ -169,6 +170,9 @@ pub struct RequestInfo<'a> {
     pub status_line: &'a str,
     pub ip: &'a str,
     pub response_headers: &'a [Header],
+    /// The headers that the server sent with a response that asks for authentication, if listeners of onHeadersReceived
+    /// changed them, for onAuthRequired to name the challenge of the server.
+    pub challenge_headers: Option<&'a [Header]>,
     /// Whether the response is one that the HTTP cache stored.
     pub from_cache: bool,
     /// The ID of the tab that the request is for, or -1.
@@ -665,9 +669,11 @@ impl WebRequestListeners {
     }
 
     /// Forgets the listeners of each document that is not one of the documents, which are those of the extension that
-    /// are still active.
-    pub fn retain_documents(&mut self, documents: &[DocumentKey]) {
+    /// are still active. Returns whether it forgot any.
+    pub fn retain_documents(&mut self, documents: &[DocumentKey]) -> bool {
+        let count_before = self.listeners.len();
         self.listeners.retain(|document, _| documents.contains(document));
+        self.listeners.len() != count_before
     }
 
     /// Whether a page of the extension has a listener of any event.
@@ -794,7 +800,13 @@ impl WebRequestListeners {
         //          origin with initiator. Extensions read whichever their browser has. A top-level navigation has no
         //          document yet, only the one that started it.
         if may_see_document && let Some(document_url) = request.document_url {
-            if resource_type != "main_frame" {
+            if resource_type == "sub_frame" {
+                if let Some(parent) = request.parent_document_url
+                    && parse_url(parent).is_some_and(|url| self.may_see_document(&url))
+                {
+                    details.insert("documentUrl".to_owned(), json!(parent));
+                }
+            } else if resource_type != "main_frame" {
                 details.insert("documentUrl".to_owned(), json!(document_url));
             }
             details.insert("originUrl".to_owned(), json!(document_url));
@@ -833,7 +845,8 @@ impl WebRequestListeners {
             }
             "onAuthRequired" => {
                 let is_proxy = request.status_code == Some(407);
-                let (scheme, realm) = challenge_of(request.response_headers, is_proxy);
+                let (scheme, realm) =
+                    challenge_of(request.challenge_headers.unwrap_or(request.response_headers), is_proxy);
                 details.insert("scheme".to_owned(), json!(scheme));
                 if let Some(realm) = realm {
                     details.insert("realm".to_owned(), json!(realm));
@@ -920,17 +933,36 @@ impl WebRequestListeners {
     }
 }
 
-/// The scheme, in lowercase, and the realm of the first challenge of a response that asks for authentication.
+/// The scheme, in lowercase, and the realm of the challenge of a response that asks for authentication. For a 401, that
+/// is the challenge that credentials answer, if there is one, and otherwise the first.
 fn challenge_of(headers: &[Header], is_proxy: bool) -> (String, Option<String>) {
     let header_name: &[u8] = if is_proxy {
         b"proxy-authenticate"
     } else {
         b"www-authenticate"
     };
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(header_name))
-        .map_or((String::new(), None), |(_, value)| first_challenge(value))
+    let values = || {
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(header_name))
+            .map(|(_, value)| value.as_slice())
+    };
+    // FIXME: Pick the challenge of a proxy that credentials answer, once they answer a 407.
+    let answered_challenge = if is_proxy {
+        None
+    } else {
+        find_a_challenge_for_credentials(values())
+    };
+    answered_challenge
+        .or_else(|| values().flat_map(parse_challenges).next())
+        .map_or((String::new(), None), |challenge| {
+            (
+                String::from_utf8_lossy(&challenge.scheme).to_ascii_lowercase(),
+                challenge
+                    .realm()
+                    .map(|realm| String::from_utf8_lossy(realm).into_owned()),
+            )
+        })
 }
 
 /// The requestBody of the details of onBeforeRequest, with the bytes of a body that is not a form in base64, which the
@@ -976,7 +1008,7 @@ fn headers_json(headers: &[Header]) -> Value {
 }
 
 // https://httpwg.org/specs/rfc9110.html#tokens
-fn is_token(bytes: &[u8]) -> bool {
+pub(super) fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes
             .iter()
@@ -984,7 +1016,7 @@ fn is_token(bytes: &[u8]) -> bool {
 }
 
 // https://httpwg.org/specs/rfc9110.html#fields.values
-fn is_field_value(bytes: &[u8]) -> bool {
+pub(super) fn is_field_value(bytes: &[u8]) -> bool {
     !bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0'))
 }
 
@@ -1197,12 +1229,14 @@ mod tests {
             method: "GET",
             resource_type,
             document_url,
+            parent_document_url: None,
             request_headers: &[],
             status_code: None,
             status_line: "",
             ip: "",
             from_cache: false,
             response_headers: &[],
+            challenge_headers: None,
             tab_id: 3,
             window_id: 7,
             frame_id: 0,
@@ -1320,6 +1354,19 @@ mod tests {
             serde_json::from_str(&listeners.recipients("onBeforeRequest", &navigation)[0].arguments_json).unwrap();
         assert!(details[1].get("documentUrl").is_none());
         assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        let subframe = RequestInfo {
+            parent_document_url: Some("https://page.org/"),
+            ..request(
+                "https://a.example.com/",
+                "sub_frame",
+                Some("https://b.example.com/page"),
+            )
+        };
+        let details: Value =
+            serde_json::from_str(&listeners.recipients("onBeforeRequest", &subframe)[0].arguments_json).unwrap();
+        assert!(details[1].get("documentUrl").is_none());
+        assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        assert_eq!(details[1]["initiator"], "https://b.example.com");
         // A type that the API does not have.
         let unknown_type = request("https://a.example.com/x.js", "nothing", None);
         let details: Value =
@@ -1352,7 +1399,10 @@ mod tests {
 
         assert!(listeners.handle(DOCUMENT, "removeListener", &[json!(1)]).is_ok());
         assert!(recipient_ids(&listeners, &image).is_empty());
-        listeners.retain_documents(&[]);
+        assert!(!listeners.retain_documents(&[DOCUMENT]));
+        assert!(!recipient_ids(&listeners, &script).is_empty());
+        assert!(listeners.retain_documents(&[]));
+        assert!(!listeners.retain_documents(&[]));
         assert!(recipient_ids(&listeners, &script).is_empty());
     }
 
@@ -1873,6 +1923,48 @@ mod tests {
         assert!(arguments[1].get("realm").is_none());
         assert_eq!(arguments[1]["isProxy"], true);
         assert_eq!(arguments[1]["challenger"]["port"], 443);
+    }
+
+    #[test]
+    fn auth_requests_name_the_challenge_that_credentials_answer() {
+        let header = |name: &str, value: &str| (name.as_bytes().to_vec(), value.as_bytes().to_vec());
+        let named = |scheme: &str, realm: Option<&str>| (scheme.to_owned(), realm.map(str::to_owned));
+        let www_authenticate = |value: &str| [header("WWW-Authenticate", value)];
+
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Negotiate, Basic realm="x""#), false),
+            named("basic", Some("x"))
+        );
+        assert_eq!(
+            challenge_of(
+                &[
+                    header("WWW-Authenticate", "Negotiate"),
+                    header("www-authenticate", r#"Basic realm="x""#)
+                ],
+                false
+            ),
+            named("basic", Some("x"))
+        );
+        assert_eq!(
+            challenge_of(
+                &www_authenticate(r#"Digest realm="d", nonce="1", Basic realm="b""#),
+                false
+            ),
+            named("basic", Some("b"))
+        );
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Basic realm="one", Basic realm="two""#), false),
+            named("basic", Some("one"))
+        );
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Digest realm="d", nonce="1""#), false),
+            named("digest", Some("d"))
+        );
+        assert_eq!(
+            challenge_of(&[header("Proxy-Authenticate", r#"Negotiate, Basic realm="p""#)], true),
+            named("negotiate", None)
+        );
+        assert_eq!(challenge_of(&[], false), named("", None));
     }
 
     #[test]

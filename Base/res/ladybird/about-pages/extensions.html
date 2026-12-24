@@ -101,7 +101,7 @@
                             <input type="checkbox" class="extension-private-allowed" />
                             Run in private windows
                         </label>
-                        <div class="extension-detail">
+                        <div class="extension-detail extension-private-detail">
                             Allows the extension to see and change what you do in private windows.
                         </div>
                     </div>
@@ -126,18 +126,30 @@
             const emptyElement = document.querySelector("#empty");
             const template = document.querySelector("#extension-template");
 
+            // An installed extension and one that is loaded from a folder may have the same ID.
+            function rowKey(extension) {
+                return `${extension.fromFolder ? "folder" : "installed"}:${extension.id}`;
+            }
+
             // What the user changed that only takes effect once the browser starts again. A browser that owns the profile
             // applies changes at once, so this is for one that does not, or for a change that such a browser made.
             function describeState(extension) {
+                if (extension.fromFolder) return "Loaded from a folder until Ladybird closes.";
                 if (extension.removalPending) return "Removed when Ladybird restarts.";
                 if (extension.removed) return "Couldn’t be removed. Try again.";
                 if (!extension.enabled && extension.loaded) return "Disabled when Ladybird restarts.";
                 if (extension.loaded && extension.updatePending) return "Updates when Ladybird restarts.";
-                if (extension.enabled && !extension.loaded) return extension.loadError ?? "Not running.";
+                if (extension.blocked && !extension.loaded)
+                    return "Unsigned extensions are blocked in Advanced settings.";
+                if (extension.enabled && !extension.loaded) {
+                    if (extension.folderCopyLoaded && !extension.canReview)
+                        return "Not running. A copy loaded from a folder is in use.";
+                    return extension.loadError ?? "Not running.";
+                }
                 return "";
             }
 
-            // The control that has the keyboard focus, by the ID of its extension and its class, so that it keeps the
+            // The control that has the keyboard focus, by the key of its row and its class, so that it keeps the
             // focus once the list is made anew.
             function focusedControl() {
                 const control = document.activeElement;
@@ -145,17 +157,18 @@
                 if (!row) return null;
                 const className = [
                     "extension-enabled",
+                    "extension-private-allowed",
                     "extension-options",
                     "extension-review",
                     "extension-remove",
                     "extension-permissions-summary",
                 ].find(name => control.classList.contains(name));
-                return className ? { id: row.dataset.id, className } : null;
+                return className ? { key: row.dataset.key, className } : null;
             }
 
             function restoreFocus(focused) {
                 if (!focused) return;
-                const row = [...extensionsElement.children].find(row => row.dataset.id === focused.id);
+                const row = [...extensionsElement.children].find(row => row.dataset.key === focused.key);
                 const control = row?.querySelector(`.${focused.className}`);
                 // NB: A row whose controls are all disabled or hidden, as one removed while it runs, gives the focus to
                 //     Install.
@@ -166,7 +179,7 @@
                 (control?.matches(canTakeFocus) ? control : fallback).focus();
             }
 
-            // The rows whose permissions are shown, by the IDs of their extensions, so that they stay shown once the list
+            // The rows whose permissions are shown, by the keys of their rows, so that they stay shown once the list
             // is made anew.
             const openPermissions = new Set();
 
@@ -174,10 +187,10 @@
             //     is set as text.
             function renderPermissions(row, extension) {
                 const details = row.querySelector(".extension-permissions");
-                details.open = openPermissions.has(extension.id);
+                details.open = openPermissions.has(rowKey(extension));
                 details.addEventListener("toggle", () => {
-                    if (details.open) openPermissions.add(extension.id);
-                    else openPermissions.delete(extension.id);
+                    if (details.open) openPermissions.add(rowKey(extension));
+                    else openPermissions.delete(rowKey(extension));
                 });
                 if (!extension.permissions) {
                     const error = document.createElement("p");
@@ -211,7 +224,7 @@
 
                 for (const extension of extensions) {
                     const row = template.content.cloneNode(true).querySelector(".extension");
-                    row.dataset.id = extension.id;
+                    row.dataset.key = rowKey(extension);
                     row.querySelector(".extension-name").textContent = extension.name;
                     const detail = row.querySelector(".extension-detail");
                     detail.textContent = `Version ${extension.version}`;
@@ -225,7 +238,9 @@
 
                     const enabled = row.querySelector(".extension-enabled");
                     enabled.checked = extension.enabled;
-                    enabled.disabled = extension.removed;
+                    enabled.disabled = extension.removed || !!extension.fromFolder;
+                    // NB: What is loaded from a folder is not in the profile, so there is nothing to disable or remove.
+                    enabled.closest("label").classList.toggle("hidden", !!extension.fromFolder);
                     enabled.addEventListener("change", () =>
                         ladybird.sendMessage("setEnabled", { id: extension.id, enabled: enabled.checked })
                     );
@@ -234,10 +249,16 @@
                     privateAllowed.checked = extension.privateBrowsingAllowed;
                     // NB: An extension whose manifest keeps it out of private windows cannot be let in.
                     privateAllowed.disabled = extension.removed || extension.privateBrowsingRefused;
+                    if (extension.privateBrowsingRefused) {
+                        row.querySelector(".extension-private-detail").textContent = extension.permissions
+                            ? "This extension doesn’t support private windows."
+                            : "Unavailable because the extension can’t be read.";
+                    }
                     privateAllowed.addEventListener("change", () =>
                         ladybird.sendMessage("setPrivateBrowsingAllowed", {
                             id: extension.id,
                             allowed: privateAllowed.checked,
+                            fromFolder: !!extension.fromFolder,
                         })
                     );
 
@@ -252,6 +273,7 @@
                     const remove = row.querySelector(".extension-remove");
                     // NB: A removal that is not pending is one that failed, which the user may try again.
                     remove.disabled = extension.removalPending;
+                    remove.classList.toggle("hidden", !!extension.fromFolder);
                     remove.addEventListener("click", () => {
                         const question = `Remove “${extension.name}” and its data?`;
                         if (confirm(question)) ladybird.sendMessage("remove", { id: extension.id });

@@ -3,35 +3,35 @@
 
 // AD-HOC: The spec defines no webkitRTCPeerConnection, but pages that detect a Chrome-like browser by its prefixed
 //         names expect the alias, and otherwise take us for an old Safari (WebRTC adapter libraries, e.g.).
-[Exposed=Window, LegacyWindowAlias=webkitRTCPeerConnection, RustBindings]
+[Exposed=Window, LegacyWindowAlias=webkitRTCPeerConnection, ImplementedIn=Rust]
 interface RTCPeerConnection : EventTarget {
-    [NeedsSettingsObject] constructor(optional RTCConfiguration configuration = {});
+    constructor(optional RTCConfiguration configuration = {});
 
     Promise<RTCSessionDescriptionInit> createOffer(optional RTCOfferOptions options = {});
     Promise<RTCSessionDescriptionInit> createAnswer(optional RTCAnswerOptions options = {});
 
     Promise<undefined> setLocalDescription(optional RTCLocalSessionDescriptionInit description = {});
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? localDescription;
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? currentLocalDescription;
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? pendingLocalDescription;
+    readonly attribute RTCSessionDescription? localDescription;
+    readonly attribute RTCSessionDescription? currentLocalDescription;
+    readonly attribute RTCSessionDescription? pendingLocalDescription;
 
     Promise<undefined> setRemoteDescription(RTCSessionDescriptionInit description);
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? remoteDescription;
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? currentRemoteDescription;
-    [ImplementedIn=Rust] readonly attribute RTCSessionDescription? pendingRemoteDescription;
+    readonly attribute RTCSessionDescription? remoteDescription;
+    readonly attribute RTCSessionDescription? currentRemoteDescription;
+    readonly attribute RTCSessionDescription? pendingRemoteDescription;
 
     Promise<undefined> addIceCandidate(optional RTCIceCandidateInit candidate = {});
 
-    [ImplementedIn=Rust] readonly attribute RTCSignalingState signalingState;
-    [ImplementedIn=Rust] readonly attribute RTCIceGatheringState iceGatheringState;
-    [ImplementedIn=Rust] readonly attribute RTCIceConnectionState iceConnectionState;
-    [ImplementedIn=Rust] readonly attribute RTCPeerConnectionState connectionState;
+    readonly attribute RTCSignalingState signalingState;
+    readonly attribute RTCIceGatheringState iceGatheringState;
+    readonly attribute RTCIceConnectionState iceConnectionState;
+    readonly attribute RTCPeerConnectionState connectionState;
     [FIXME] readonly attribute boolean? canTrickleIceCandidates;
 
-    [ImplementedIn=Rust] undefined restartIce();
+    undefined restartIce();
     RTCConfiguration getConfiguration();
     undefined setConfiguration(optional RTCConfiguration configuration = {});
-    [ImplementedIn=Rust] undefined close();
+    undefined close();
 
     attribute EventHandler onnegotiationneeded;
     attribute EventHandler onicecandidate;
@@ -62,19 +62,13 @@ interface RTCPeerConnection : EventTarget {
     sequence<RTCRtpSender> getSenders();
     sequence<RTCRtpReceiver> getReceivers();
     sequence<RTCRtpTransceiver> getTransceivers();
-    // FIXME: spec is `MediaStream... streams`. The IDL codegen mishandles typed
-    //        variadics after a required arg, and a plain `sequence<MediaStream>` would
-    //        force WebIDL to iterate a single MediaStream argument (which isn't iterable),
-    //        breaking the common `pc.addTrack(track, stream)` call shape that real libs
-    //        (talky.io, janus, ...) use. Two overloads cover both call shapes.
-    RTCRtpSender addTrack(MediaStreamTrack track, MediaStream stream);
-    RTCRtpSender addTrack(MediaStreamTrack track, optional sequence<MediaStream> streams = []);
+    RTCRtpSender addTrack(MediaStreamTrack track, MediaStream... streams);
     undefined removeTrack(RTCRtpSender sender);
     RTCRtpTransceiver addTransceiver((MediaStreamTrack or DOMString) trackOrKind,
             optional RTCRtpTransceiverInit init = {});
     attribute EventHandler ontrack;
 
-    [ImplementedIn=Rust] readonly attribute RTCSctpTransport? sctp;
+    readonly attribute RTCSctpTransport? sctp;
     RTCDataChannel createDataChannel(USVString label,
             optional RTCDataChannelInit dataChannelDict = {});
     attribute EventHandler ondatachannel;

@@ -943,9 +943,13 @@ impl Procedures<'_> {
         // 7. If has finite timeline and auto-rewind is true:
         //    1. Set the flag auto align start time to true.
         //    2. Set the animation’s hold time to previous current time.
-        // AD-HOC: The flag is set when previous current time is unresolved, whatever auto-rewind is, and the hold time
-        //         is left as it is.
-        if has_finite_timeline && previous_current_time.is_none() {
+        if has_finite_timeline && auto_rewind == AutoRewind::Yes {
+            self.set_auto_align_start_time(true);
+            self.set_hold_time(previous_current_time);
+        }
+        // AD-HOC: An animation played without auto-rewind, as a CSS animation is, also gets an auto-aligned start
+        //         time where it has no current time yet, or it would never start on its finite timeline.
+        else if has_finite_timeline && previous_current_time.is_none() {
             self.set_auto_align_start_time(true);
         }
 
@@ -1030,20 +1034,19 @@ impl Procedures<'_> {
             return Ok(());
         }
 
-        // 3. Let seek time be a time value that is initially unresolved.
-        let mut seek_time = None;
-
-        // 4. Let has finite timeline be true if animation has an associated timeline that is not monotonically
+        // https://drafts.csswg.org/web-animations-2/#pausing-an-animation-section
+        // 3. Let has finite timeline be true if animation has an associated timeline that is not monotonically
         //    increasing.
         let has_finite_timeline = self.has_finite_timeline();
 
-        // 5. If the animation’s current time is unresolved, perform the steps according to the first matching
-        //    condition below:
-        if self.current_time().is_none() {
+        // 4. If the animation’s current time is unresolved and has finite timeline is false, perform the steps
+        //    according to the first matching condition below:
+        let current_time_is_unresolved = self.current_time().is_none();
+        if current_time_is_unresolved && !has_finite_timeline {
             // -> If animation’s playback rate is ≥ 0,
             if self.playback_rate() >= 0.0 {
-                // Set seek time to zero.
-                seek_time = Some(self.zero());
+                // Set hold time to zero.
+                self.set_hold_time(Some(self.zero()));
             }
             // -> Otherwise
             else {
@@ -1057,23 +1060,15 @@ impl Procedures<'_> {
                 }
 
                 // Otherwise,
-                //     Set seek time to animation’s associated effect end.
-                seek_time = Some(associated_effect_end);
+                //     Set hold time to animation’s associated effect end.
+                self.set_hold_time(Some(associated_effect_end));
             }
         }
 
-        // 6. If seek time is resolved,
-        if let Some(seek_time) = seek_time {
-            // If has finite timeline is true,
-            if has_finite_timeline {
-                // Set animation’s start time to seek time.
-                self.set_start_time(Some(seek_time));
-            }
-            // Otherwise,
-            else {
-                // Set animation’s hold time to seek time.
-                self.set_hold_time(Some(seek_time));
-            }
+        // 5. If has finite timeline is true, and the animation’s current time is unresolved
+        //    * Set the auto align start time flag to true.
+        if has_finite_timeline && current_time_is_unresolved {
+            self.set_auto_align_start_time(true);
         }
 
         // 7. Let has pending ready promise be a boolean flag that is initially false.
@@ -1190,7 +1185,8 @@ impl Procedures<'_> {
 
         // 3. Let animation’s pending playback rate be the additive inverse of its effective playback rate (i.e.
         //    -effective playback rate).
-        self.set_pending_playback_rate(Some(-self.playback().effective_playback_rate()));
+        // NB: Subtracting from zero keeps a playback rate of zero from becoming negative zero.
+        self.set_pending_playback_rate(Some(0.0 - self.playback().effective_playback_rate()));
 
         // 4. Run the steps to play an animation for animation with the auto-rewind flag set to true.
         //    If the steps to play an animation throw an exception, set animation’s pending playback rate to original
@@ -1412,6 +1408,12 @@ impl Procedures<'_> {
             return;
         };
         if self.animation.borrow().normalized_attachment_interval == Some(interval) {
+            // NB: The timeline can move its named timeline ranges, and the keyframes attached to them, without moving
+            //     the attachment range.
+            let effect = self.animation.borrow().effect().cloned();
+            if effect.is_some_and(|effect| effect.borrow_mut().place_named_range_keyframes(self.timeline.as_ref())) {
+                self.invalidate_effect();
+            }
             return;
         }
         self.normalize_effect_timing();
@@ -1481,7 +1483,10 @@ impl Procedures<'_> {
             self.set_start_time(Some(end_offset));
         }
 
-        // 8. Clear hold time.
+        // 8. Apply any pending playback rate on animation.
+        self.apply_any_pending_playback_rate();
+
+        // 9. Clear hold time.
         self.set_hold_time(None);
     }
 
@@ -1676,6 +1681,11 @@ impl Procedures<'_> {
                 AnimationPlayState::Finished | AnimationPlayState::Running
             ) {
                 // 1. Schedule a pending play task
+                // AD-HOC: As the play procedure does, an animation that had no pending task waits on a new ready
+                //         promise for it. This matches other engines.
+                if !self.pending() {
+                    self.emit(HostEffectKind::ReplaceReadyPromise);
+                }
                 self.set_has_pending_play_task(true);
             }
 
@@ -1718,6 +1728,25 @@ impl Procedures<'_> {
                 self.set_start_time(None);
             }
             self.set_hold_time(None);
+        }
+
+        // AD-HOC: A pause on a finite timeline with no current time leaves both times unresolved for an auto-aligned
+        //         start time. A timeline that is not finite never aligns one, so the pending pause takes the seek time
+        //         that pausing on it would have given.
+        if !to_finite_timeline
+            && self.playback().has_pending_pause_task
+            && self.start_time().is_none()
+            && self.hold_time().is_none()
+        {
+            self.set_auto_align_start_time(false);
+            if self.playback_rate() >= 0.0 {
+                self.set_hold_time(Some(self.zero()));
+            } else {
+                let associated_effect_end = self.associated_effect_end();
+                if associated_effect_end.value != f64::INFINITY {
+                    self.set_hold_time(Some(associated_effect_end));
+                }
+            }
         }
 
         // 11. Run the procedure to update an animation’s finished state for animation with the did seek flag set to
@@ -2055,7 +2084,14 @@ impl Procedures<'_> {
     /// Plays a CSS animation as its animation-play-state asks.
     /// https://drafts.csswg.org/css-animations-1/#animation-play-state
     pub(crate) fn play_from_css(&mut self) -> Result<(), AnimationError> {
-        self.play_an_animation(AutoRewind::Yes, Invalidate::Yes)
+        // The animation is played with the auto-rewind flag set to false.
+        // AD-HOC: The first play of a CSS animation, before it has a current time, rewinds it so that it starts at all.
+        let auto_rewind = if self.current_time().is_none() {
+            AutoRewind::Yes
+        } else {
+            AutoRewind::No
+        };
+        self.play_an_animation(auto_rewind, Invalidate::Yes)
     }
 
     /// Pauses a CSS animation as its animation-play-state asks.
@@ -2228,6 +2264,7 @@ mod tests {
             },
             duration: None,
             attachment_interval: None,
+            view_metrics: None,
             is_progress_based: false,
         }
     }
@@ -2407,6 +2444,7 @@ mod tests {
         effect.borrow_mut().set_target_element(Some(target));
         let keyframe = |key| ProcessedKeyframe {
             key,
+            named_range_offset: None,
             composite: CompositeOperationOrAuto::Auto,
             easing: None,
             declarations: properties

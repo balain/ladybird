@@ -1,4 +1,9 @@
 /*
+ * Copyright (c) 2020-2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2022, Luke Wilde <lukew@serenityos.org>
+ * Copyright (c) 2024, Glenn Skrzypczak <glenn.skrzypczak@gmail.com>
+ * Copyright (c) 2025, Felipe Muñoz Mazur <felipe.munoz.mazur@protonmail.com>
+ * Copyright (c) 2025, Simon Farre <simon.farre.cx@gmail.com>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -23,36 +28,27 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{
-    EcmascriptFunctionObject, Environment, ErrorKind, FunctionKind, Gc, Object, Realm, ScriptOrModule, Value, Vm,
+    EcmascriptFunctionObject, Environment, ErrorKind, FunctionKind, Gc, Object, ScriptOrModule, Value, Vm,
     compile_dynamic_function, new_object_environment,
 };
 
+use libweb_rust::dom::bindings::{self as dom_bindings, EventListenerRef, EventTargetCell};
 use libweb_rust::dom::event_handlers::{self, CurrentEventHandlerValue, UncompiledEventHandler};
+use libweb_rust::dom::node::NodeCell;
 
-use crate::bindings::callback::{CallbackFunction, create_callback_type};
+use crate::bindings::callback::CallbackFunction;
 use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::realm_data::wrapper_world_of;
-use crate::bindings::world::BrandedCallContext;
-use crate::bindings::world::with_call_context;
+use crate::bindings::world::{BrandedCallContext, on_main_thread, with_call_context};
+use crate::dom::document::{CppDocument, document_of};
 use crate::dom::event_handler_processing::{
     create_event_handler_listener_function, create_other_world_event_handler_listener_function,
 };
+use crate::dom::event_target::{FlattenedOptions, add_an_event_listener};
 use crate::html::environments::realm_execution_context;
-
-unsafe extern "C" {
-    /// Steps 3.1, 3.2, 3.5 and 3.6 of getting the current value of the event handler of the event target: writes
-    /// element (null if there is none), document, form owner (null if there is none), each as the event target it is,
-    /// and settings object, and returns false if scripting is disabled for document.
-    fn web_dom_uncompiled_event_handler(
-        event_target: *mut c_void,
-        element: *mut *mut c_void,
-        document: *mut *mut c_void,
-        form_owner: *mut *mut c_void,
-        settings_object: *mut *mut c_void,
-    ) -> bool;
-}
 
 /// The result of getting the current value of an event handler, given what libweb_rust found while getting it, which
 /// compiles an event handler whose value is an internal raw uncompiled handler.
@@ -99,40 +95,35 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
     // SAFETY: libweb_rust hands over the raw word of the key of the map, a live fly string.
     let name = unsafe { Utf16FlyString::from_raw_borrowed(uncompiled_handler.name()) };
 
-    // 3. If eventHandler's value is an internal raw uncompiled handler, then:
+    let cx = on_main_thread(vm);
+    // SAFETY: The event target of the handler is live.
+    let event_target = unsafe { uncompiled_handler.event_target().as_ref() };
+
+    // 3. If eventHandler's value is an internal raw uncompiled handler:
     //    1. If eventTarget is an element, then let element be eventTarget, and document be element's node document.
     //       Otherwise, eventTarget is a Window object, let element be null, and document be eventTarget's associated
     //       Document.
+    let element = dom_bindings::event_target_as_node(cx, event_target);
+    let document = document_of_event_target(vm, event_target);
+
     //    2. If scripting is disabled for document, then return null.
-    //    3. Let body be the uncompiled script body in eventHandler's value.
-    //    FIXME: 4. Let location be the location where the script body originated, as given by eventHandler's value.
-    //    5. If element is not null and element has a form owner, let form owner be that form owner. Otherwise, let form
-    //       owner be null.
-    //    6. Let settings object be the relevant settings object of document.
-    let mut element = core::ptr::null_mut();
-    let mut document = core::ptr::null_mut();
-    let mut form_owner = core::ptr::null_mut();
-    let mut settings_object = core::ptr::null_mut();
-    // SAFETY: The event target is live, and the out parameters outlive the call.
-    if !unsafe {
-        web_dom_uncompiled_event_handler(
-            uncompiled_handler.event_target().as_ptr().cast(),
-            &raw mut element,
-            &raw mut document,
-            &raw mut form_owner,
-            &raw mut settings_object,
-        )
-    } {
+    if dom_bindings::is_scripting_disabled(cx, document.cell()) {
         return None;
     }
+
+    //    3. Let body be the uncompiled script body in eventHandler's value.
     // NB: The body is taken with a reference of its own.
     // SAFETY: The handler's event target is live, and the bindings run on the main thread.
     let body: Utf16String = unsafe { event_handlers::uncompiled_event_handler_body(uncompiled_handler) }?;
-    // SAFETY: LibWeb writes the live relevant settings object of document.
-    let settings_object = unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) };
-    let element = NonNull::new(element);
-    let document = NonNull::new(document).expect("an event handler of an element or a Window has a document");
-    let form_owner = NonNull::new(form_owner);
+
+    //    FIXME: 4. Let location be the location where the script body originated, as given by eventHandler's value.
+
+    //    5. If element is not null and element has a form owner, let form owner be that form owner. Otherwise, let form
+    //       owner be null.
+    let form_owner = element.and_then(|element| dom_bindings::form_associated_element_form(cx, element.cell()));
+
+    //    6. Let settings object be the relevant settings object of document.
+    let settings_object = document.relevant_settings_object();
 
     // sourceText
     //  -> If name is onerror and eventTarget is a Window object
@@ -216,17 +207,17 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
         //           scope).
         //           (Otherwise, eventHandler is a Window object's event handler.)
         if element.is_some() {
-            scope = new_object_environment_of(cx, document, scope);
+            scope = new_object_environment_of(cx, document.cell(), scope);
         }
 
         //        4. If form owner is not null, then set scope to NewObjectEnvironment(form owner, true, scope).
         if let Some(form_owner) = form_owner {
-            scope = new_object_environment_of(cx, form_owner, scope);
+            scope = new_object_environment_of(cx, form_owner.cell(), scope);
         }
 
         //        5. If element is not null, then set scope to NewObjectEnvironment(element, true, scope).
         if let Some(element) = element {
-            scope = new_object_environment_of(cx, element, scope);
+            scope = new_object_environment_of(cx, element.cell(), scope);
         }
 
         //        6. Return scope.
@@ -260,43 +251,28 @@ pub(crate) fn compile_event_handler(vm: &Vm, uncompiled_handler: &UncompiledEven
     })
 }
 
-/// NewObjectEnvironment(object, true, scope), where object is the wrapper of the event target in the realm of the call
-/// context.
-fn new_object_environment_of(
-    cx: &BrandedCallContext<'_>,
-    event_target: NonNull<c_void>,
-    scope: Gc<Environment>,
-) -> Gc<Environment> {
-    // SAFETY: LibWeb writes live event targets, which are Bindings::GCAllocatedWrappables.
-    let object = unsafe { wrap_wrappable(cx, event_target) };
+/// NewObjectEnvironment(object, true, scope), where object is the wrapper of the node in the realm of the call context.
+fn new_object_environment_of(cx: &BrandedCallContext<'_>, node: &NodeCell, scope: Gc<Environment>) -> Gc<Environment> {
+    // SAFETY: The node is live, and is a Bindings::GCAllocatedWrappable.
+    let object = unsafe { wrap_wrappable(cx, NonNull::from(node).cast()) };
     new_object_environment(cx.vm(), object, true, Some(scope)).upcast()
 }
 
-/// The callback of the listener that step 4 of activating an event handler creates, for C++: a WebIDL::CallbackType of
-/// a new function in the associated realm of the event handler's value if that is a callback, and otherwise in the
-/// realm of the settings object. For an event handler of `other_world`, a wrapper world other than the main one, whose
-/// value is a callback of that world, the function runs the event handler processing algorithm with the event handler
-/// of that world.
+/// Steps 4 to 6 of activating an event handler, whose `value` is null if it is uncompiled.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_create_event_handler_listener_callback(
-    event_handler_value: *mut c_void,
-    settings_object: *mut c_void,
-    other_world: *mut c_void,
-) -> *mut c_void {
+pub(crate) fn add_event_handler_listener(
+    event_target: &EventTargetCell,
+    name: Utf16FlyString,
+    value: Option<NonNull<c_void>>,
+    other_world: Option<NonNull<c_void>>,
+) -> EventListenerRef {
     let vm = Vm::of_this_thread();
-    if !other_world.is_null() {
-        // SAFETY: LibWeb passes a live WebIDL::CallbackType for an event handler of a world other than the main one.
-        let realm = unsafe { CallbackFunction::from_raw(event_handler_value) }.associated_realm();
-        let function = create_other_world_event_handler_listener_function(vm, realm);
-        return create_callback_type(vm, function.upcast(), &settings_object_of_realm(vm, realm));
-    }
-    let realm: Gc<Realm> = if event_handler_value.is_null() {
-        // SAFETY: LibWeb passes a live settings object where the value is not a callback.
-        unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) }.realm()
-    } else {
-        // SAFETY: LibWeb passes a live WebIDL::CallbackType.
-        unsafe { CallbackFunction::from_raw(event_handler_value) }.associated_realm()
+    let realm = match value {
+        // SAFETY: libweb_rust passes a live WebIDL::CallbackType.
+        Some(value) => unsafe { CallbackFunction::from_raw(value.as_ptr()) }.associated_realm(),
+        None => document_of_event_target(vm, event_target)
+            .relevant_settings_object()
+            .realm(),
     };
 
     // 4. Let callback be the result of creating a Web IDL EventListener instance representing a reference to a
@@ -304,8 +280,32 @@ pub extern "C" fn web_dom_create_event_handler_listener_callback(
     //    eventTarget, name, and its argument.
     //    The EventListener's callback context can be arbitrary; it does not impact the steps of the event handler
     //    processing algorithm. [DOM]
-    let function = create_event_handler_listener_function(vm, realm);
+    let function = if other_world.is_some() {
+        create_other_world_event_handler_listener_function(vm, realm)
+    } else {
+        create_event_handler_listener_function(vm, realm)
+    };
 
-    // NB: The callback context is the settings object of the realm.
-    create_callback_type(vm, function.upcast(), &settings_object_of_realm(vm, realm))
+    // 5. Let listener be a new event listener whose type is the event handler event type corresponding to eventHandler
+    //    and callback is callback.
+    // 6. Add an event listener with eventTarget and listener.
+    add_an_event_listener(
+        vm,
+        event_target,
+        name,
+        Some((function.upcast(), settings_object_of_realm(vm, realm))),
+        None,
+        FlattenedOptions::default(),
+    )
+    .expect("no listener has the callback that was just created")
+}
+
+fn document_of_event_target(vm: &Vm, event_target: &EventTargetCell) -> CppDocument {
+    let cx = on_main_thread(vm);
+    if let Some(window) = CppWindow::of_event_target(cx, event_target) {
+        return window.associated_document();
+    }
+    let node =
+        dom_bindings::event_target_as_node(cx, event_target).expect("only an element or a Window has a document");
+    document_of(vm, node.cell())
 }

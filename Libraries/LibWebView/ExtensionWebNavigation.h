@@ -24,7 +24,7 @@ void extension_did_load(Extension const&);
 void extension_did_unload(Extension const&);
 void page_did_close(WebContentPage&);
 // The document stopped being the active one of its navigable, or its navigable went away.
-void document_did_go_away(Web::HTML::CrossProcessId document_id);
+void document_did_go_away(WebContentPage const&, Web::HTML::CrossProcessId document_id);
 
 // Whether the page that activates the new document of the navigable holds its parser start until the Hub releases it,
 // which it does once the onCommitted listeners of extensions that may inject into the document returned.
@@ -68,6 +68,6 @@ void initial_about_blank_did_complete(CanonicalNavigable const&);
 
 // Runs webNavigation.getFrame() or webNavigation.getAllFrames() for the document of the extension, with the arguments
 // as a JSON array, and answers the page.
-void handle_frames_request(WebContentPage&, Extension const&, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
+void handle_frames_request(Extension const&, ExtensionAPIReply reply, StringView function_name, StringView arguments_json);
 
 }

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <Hub/LaunchArguments.h>
 #include <Hub/View.h>
 #include <LibCore/Promise.h>
 #include <LibMain/Main.h>
@@ -18,6 +19,12 @@
 
 namespace Hub {
 
+namespace FFI {
+
+struct Browser;
+
+}
+
 // The browser itself: its state, and the helper processes that do its work.
 class Application final : public WebView::Application {
     WEB_VIEW_APPLICATION(Application)
@@ -29,43 +36,38 @@ public:
     View* create_view_for_new_tab(View::InitialState);
     void destroy_view(u64 view_id);
 
-    void set_active_view(Optional<u64> view_id);
+    FFI::Browser const& browser() const { return *m_browser; }
 
-    // The UI has made its first windows and asked for what they start out showing.
-    void ui_did_start();
+    virtual Optional<pid_t> ui_process_id() const override { return m_ui_arguments.process_id(); }
     virtual void notify_webdriver_window_created(String const& handle) override;
+    virtual void notify_webdriver_window_closed(String const& handle) override;
+    virtual void extensions_did_change() override;
     void set_ui_info(Hub::UIInfo);
     Hub::UIInfo const* ui_info() const;
-    StringView ui_mach_server_name() const { return m_ui_mach_server_name; }
+    StringView ui_mach_server_name() const { return m_ui_arguments.mach_server_name; }
     bool ui_has_location_source() const;
     bool ui_has_translator() const;
-    void did_resolve_external_url_handler(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird);
     void launch_external_url(u64 handler_id, URL::URL const&, Function<void(bool)>) const;
-    void did_launch_external_url(u64 request_id, bool launched);
-    void did_read_clipboard_text(u64 request_id, Utf16String);
-    void did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem);
-    void did_get_download_path(u64 request_id, Optional<ByteString>);
 
     // Puts the toolbar button of the extension with the ID in the toolbar, or takes it off, as the user asked.
     void set_extension_pinned(StringView extension_id, bool pinned);
 
 private:
-    Application() = default;
+    Application();
+    View* create_view(View::InitialState, WebView::CanonicalTraversable*);
 
-    void send_extension_actions_to_ui();
     Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
 
     // ^WebView::Application
     virtual void create_platform_arguments(Core::ArgsParser&) override;
-    virtual Optional<pid_t> ui_process_id() const override;
     virtual Optional<WebView::ViewImplementation&> active_web_view() const override;
     virtual bool ui_places_tabs_in_windows() const override;
     virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, WebView::ViewImplementation const* related_view = nullptr, MayBePrivate = MayBePrivate::Yes) const override;
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const override;
     virtual void open_url_in_new_window(URL::URL const&, WebView::IsPrivate) override;
-    virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
-    virtual void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate) override;
+    virtual void open_navigation_in_new_tab(WebView::WebContentPage::NavigationFromPage, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
+    virtual void open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage, WebView::IsPrivate) override;
     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const override;
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const override;
     virtual void display_error_dialog(StringView error_message) const override;
@@ -97,7 +99,9 @@ private:
     virtual OwnPtr<WebView::PictureInPictureWindow> create_picture_in_picture_window(WebView::WebContentPage& requesting_page, WebView::CanonicalTraversable& canonical_traversable, Gfx::IntSize video_size) override;
     virtual OwnPtr<WebView::ExtensionSidebar> create_extension_sidebar(WebView::ViewImplementation&, u64 window_id, String extension_id) override;
     virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id) override;
-    virtual void extensions_did_change() override;
+    virtual Vector<String> browser_shortcuts() const override;
+    void send_extension_actions_to_ui();
+    void send_extension_shortcuts_to_ui();
     virtual void show_extension_install_prompt(WebView::ExtensionInstallPrompt const&) override;
     virtual void show_extension_permission_prompt(WebView::ExtensionPermissionPrompt const&) override;
     virtual void close_extension_permission_prompt(u64 request_id) override;
@@ -120,35 +124,21 @@ private:
     virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const override;
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const override;
 
-    StringView m_encoded_ui_info;
-    StringView m_ui_mach_server_name;
-    StringView m_ui_pid;
+    UIArguments m_ui_arguments;
     mutable Optional<Hub::UIInfo> m_ui_info;
-    HashMap<u64, NonnullOwnPtr<View>> m_views;
-    Optional<u64> m_active_view_id;
-    bool m_ui_did_start { false };
+    FFI::Browser const* m_browser;
     // NB: The Hub lives as long as the process does, and so does what its icons call back.
     WebView::ExtensionToolbarIcons m_extension_toolbar_icons { [this] { send_extension_actions_to_ui(); } };
     WebView::ExtensionToolbarIcons m_extension_sidebar_icons { [this] { send_extension_actions_to_ui(); } };
     // The icons that extensions set their toolbar buttons to show, by their serials.
     HashMap<u64, Gfx::ShareableBitmap> m_extension_action_icons;
-    Vector<String> m_webdriver_windows_awaiting_ui;
-    // The system probe reports while the UI may still be opening its windows.
-    Optional<PlatformFeatures::OpenSSLFacts> m_openssl_mismatch_awaiting_ui;
+    IPC::ReplyScope m_extension_permission_prompt;
 
-    // What the Hub waits to hear from the UI.
-    mutable HashMap<u64, Function<void(Utf16String)>> m_pending_clipboard_text_reads;
-    mutable HashMap<u64, Function<void(Web::Clipboard::SystemClipboardItem)>> m_pending_clipboard_item_reads;
-    mutable HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_download_paths;
-    mutable HashMap<u64, WebView::ExternalURLHandlerCallback> m_pending_external_url_handlers;
-    mutable HashMap<u64, Function<void(bool)>> m_pending_external_url_launches;
     struct NewTabSource {
         Optional<u64> view_id;
         WebView::IsPrivate is_private { WebView::IsPrivate::No };
     };
     NewTabSource new_tab_source(WebView::ViewImplementation const* source_view) const;
-
-    mutable u64 m_next_ui_request_id { 1 };
 };
 
 }

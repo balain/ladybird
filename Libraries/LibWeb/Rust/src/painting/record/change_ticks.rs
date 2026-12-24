@@ -212,11 +212,21 @@ impl LayoutNodeArena {
     }
 
     /// A box that just gained its own row, with no geometry in an enclosing line root.
-    /// populate_paintable_row() already stamped every change, invalidated hit testing and
+    /// The commit already invalidated hit testing, stamped all the changes to the row and
     /// requested this box's ink overflow. Placement can now reach its containing block.
     pub(crate) fn note_new_box_placement(&mut self, row: NodeSlotId) {
         self.request_containing_block_ink_overflow_recalculation(row);
         self.stamp_paint_ancestors_as_changed_below(row);
+    }
+
+    /// Commit has invalidated hit testing for the whole pass and checked that this box
+    /// keeps its row and containing block and has no pieces in an enclosing line root.
+    pub(crate) fn note_reused_box_moved(&mut self, row: NodeSlotId, containing_block: NodeSlotId) {
+        debug_assert_eq!(self.live_paintable_data(row).containing_block, containing_block);
+        debug_assert!(!node_painting::is_fragmented_inline(&self.paintable_rows(), row));
+        self.request_ink_overflow_recalculation(row);
+        self.request_ink_overflow_recalculation(containing_block);
+        self.stamp_paint_change(row, RowPaintChange::EVERYTHING_IT_PAINTS | RowPaintChange::PLACE);
     }
 
     pub(crate) fn note_paint_change(&mut self, row: NodeSlotId, change: RowPaintChange) {
@@ -244,6 +254,10 @@ impl LayoutNodeArena {
                 self.request_containing_block_ink_overflow_recalculation(row);
             }
         }
+        self.stamp_paint_change(row, change);
+    }
+
+    fn stamp_paint_change(&mut self, row: NodeSlotId, change: RowPaintChange) {
         let changes_inputs = change.intersects(RowPaintChange::DRAWING | RowPaintChange::PLACE);
         let changes_scroll_metadata = change.intersects(RowPaintChange::SCROLL_METADATA);
         let changes_order = change.intersects(RowPaintChange::ORDER);

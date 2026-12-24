@@ -9,7 +9,7 @@
 
 use core::ffi::{c_int, c_long};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::net::IpAddr;
 use std::rc::{Rc, Weak};
@@ -22,9 +22,9 @@ use libhttp_rust::header::Header;
 use libhttp_rust::http::{is_forbidden_method, is_header_name, is_header_value, is_method};
 use libhttp_rust::port::is_bad_port;
 use libhttp_rust::proxy::{Proxy, ProxyConfiguration, ProxyType};
-use libipc_rust::transport::{ReceivedMessage, Transport};
-use libipc_rust::wire::{ByteString, DecodeError, EndpointMessage, Utf16String};
-use libipc_rust::{Attachment, MAX_MESSAGE_ATTACHMENT_COUNT};
+use libipc_rust::transport::Transport;
+use libipc_rust::wire::{ByteString, Utf16String};
+use libipc_rust::{Arrival, Connection, EndpointMessage, MAX_MESSAGE_ATTACHMENT_COUNT, Misbehavior, Reply};
 use liburl_rust::url::HostKind;
 use liburl_rust::{BasicParseOptions, Url};
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
@@ -40,16 +40,19 @@ use crate::curl_sys::CURL;
 use crate::debug::{REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
 use crate::dns::{self, DnsSettings, Resolver};
 use crate::ipc_types::{
-    HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Header, HTTP_Proxy, HTTP_ProxyType,
-    IPC_TransportHandle, RequestServer_IsPrivate, RequestServer_RequestType, RequestServer_SiteBinding,
-    Requests_CacheAccessBucket, Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError,
-    Requests_RequestTimingInfo, URL_URL, request_client, request_server, request_server_control,
+    HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSiteContext,
+    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, HTTP_Proxy, HTTP_ProxyType,
+    RequestServer_IsPrivate, RequestServer_SiteBinding, RequestServer_SiteGrant, Requests_CacheAccessBucket,
+    Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
+    request_client,
+    request_server::{self, messages},
+    request_server_control::{self, messages as control},
     request_server_control_client,
 };
 use crate::network_usage::NetworkUsageMonitor;
 use crate::request::{
-    CROSS_SITE_CONTEXT, FetchParameters, Request, RequestRef, SuppliedCredentials, TransferLeaseKey,
-    WebRequestDecision, WebRequestHints, WebRequestInterception, build_curl_resolve_list,
+    CROSS_SITE_CONTEXT, FetchParameters, Request, RequestRef, RequestType, TransferLeaseKey, WebRequestDecision,
+    WebRequestHints, WebRequestInterception, build_curl_resolve_list,
 };
 use crate::resource_substitution::ResourceSubstitutionMap;
 use crate::response_body_filter::{FilterFailure, OriginalBodyCopyBudget};
@@ -102,59 +105,11 @@ impl Options {
     }
 }
 
-/// A batch of messages that arrived on one transport. Batches are queued in arrival order across all transports.
-struct Arrival {
-    /// The client whose transport it is, or none for that of the UI process.
-    client_id: Option<i32>,
-    message_count: usize,
-    /// Whether nothing comes after these messages.
-    is_over: bool,
-}
-
-/// Queues an `Arrival` for the service thread whenever messages arrive on a transport.
-// NB: Handing a request from one client to another takes messages on three transports, and they have to be handled in
-//     the order they were sent: the request must be adopted before its previous owner releases it.
-fn listen_for_arrivals(transport: &Transport, arrivals: UnboundedSender<Arrival>, client_id: Option<i32>) {
-    transport.set_arrival_listener(Box::new(move |message_count, is_over| {
-        let _ = arrivals.send(Arrival {
-            client_id,
-            message_count,
-            is_over,
-        });
-    }));
-}
-
-/// Messages that were taken off a transport ahead of the arrivals that announce them.
-#[derive(Default)]
-struct TakenMessages(VecDeque<ReceivedMessage>);
-
-impl TakenMessages {
-    /// Returns the next message of the transport.
-    fn next(&mut self, transport: &Transport) -> Option<ReceivedMessage> {
-        if self.0.is_empty() {
-            self.0.extend(transport.take_incoming().0);
-        }
-        self.0.pop_front()
-    }
-}
-
-/// Decodes a message on the service thread. Closes the transport if the message is malformed.
-// NB: Decoding here keeps the decoded message's allocations on the thread that frees them. The allocator only returns
-//     a thread's memory to the system when that thread asks it to, and the thread that receives messages never does.
-fn decode_message<Message>(
-    transport: &Transport,
-    message: ReceivedMessage,
-    decode: fn(&[u8], Vec<Attachment>) -> Result<Message, DecodeError>,
-) -> Option<Message> {
-    let (bytes, attachments) = message.into_parts();
-    match decode(bytes.as_ref(), attachments) {
-        Ok(message) => Some(message),
-        Err(error) => {
-            ak::warnln!("RequestServer: Closing a connection that sent a malformed message: {error:?}");
-            transport.close();
-            None
-        }
-    }
+// Handing a request from one client to another takes messages on three connections. Dispatch their arrivals in
+// order so the request is adopted before its previous owner releases it.
+enum Incoming {
+    Control(Arrival),
+    Client(i32, Arrival),
 }
 
 /// Keeps a request around after it finishes, so that another client can adopt it.
@@ -174,21 +129,22 @@ pub enum Transfer {
     WebSocket(Weak<WebSocket>),
 }
 
-/// What waits for a decision of the webRequest listeners of extensions.
-enum WebRequestAwaitingDecision {
-    Request { client_id: i32, request_id: u64 },
-    WebSocket { client_id: i32, websocket_id: u64 },
+pub struct HttpConnections {
+    pub with_credentials: Rc<Multi>,
+    pub without_credentials: Rc<Multi>,
 }
 
 pub struct Server {
-    control: Arc<Transport>,
+    pub control: Arc<Connection<request_server_control::Endpoint, request_server_control_client::Endpoint>>,
+    // The control connection stays live until its disconnect reaches the front of the arrival queue.
     is_control_open: Cell<bool>,
-    arrivals: UnboundedSender<Arrival>,
+    arrivals: UnboundedSender<Incoming>,
     pub options: Options,
     this: Weak<Server>,
 
     /// The top-level site that the process serves, if it serves only one.
     process_top_level_site: RefCell<Option<Utf16String>>,
+    site_connections: RefCell<HashMap<(Utf16String, bool), Weak<HttpConnections>>>,
     disk_cache_size_report_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub network_usage: NetworkUsageMonitor,
     performance_timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
@@ -202,19 +158,13 @@ pub struct Server {
     /// Logs stalls between the events that the service handles.
     pub event_loop_watch: Rc<EventLoopWatch>,
 
-    next_cookie_request_id: Cell<u64>,
     web_request_interception: Cell<WebRequestInterception>,
+    observed_urls: RefCell<Option<MatchPatternSet>>,
     /// The URLs of the requests whose body goes along with the start of the request, if any.
     request_body_urls: RefCell<Option<MatchPatternSet>>,
     next_web_request_id: Cell<u64>,
-    /// The requests and WebSockets that wait for what the webRequest listeners of extensions decide, by the ID that the
-    /// UI process answers with.
-    web_requests_awaiting_decision: RefCell<HashMap<u64, WebRequestAwaitingDecision>>,
-    /// The filters that the UI process asked for, by the ID of the decision that they come with.
-    pending_response_body_filters: RefCell<HashMap<u64, u64>>,
     /// The requests whose response bodies the UI process filters, by filter ID.
     response_body_filters: RefCell<HashMap<u64, Weak<RefCell<Request>>>>,
-    next_response_storage_request_id: Cell<u64>,
 
     pub proxy_configuration: RefCell<ProxyConfiguration>,
     /// The CURLOPT_RESOLVE entry of each proxy that is given by name, keyed by host and port.
@@ -230,12 +180,6 @@ pub struct Server {
     /// the last of them is gone.
     default_resolver: RefCell<Weak<Resolver>>,
     private_resolver: RefCell<Weak<Resolver>>,
-
-    /// The names that the UI process is resolving for the service.
-    system_resolutions: RefCell<HashMap<u64, oneshot::Sender<Option<SystemResolution>>>>,
-    /// Lookups that were canceled, whose answers will still arrive.
-    cancelled_system_resolutions: RefCell<HashSet<u64>>,
-    next_system_resolution_id: Cell<u64>,
 }
 
 fn proxy_is_given_by_name(proxy: &Proxy) -> bool {
@@ -253,6 +197,11 @@ fn proxy_key(proxy: &Proxy) -> String {
 
 fn parse_url(url: &URL_URL) -> Option<Url> {
     liburl_rust::basic_parse(std::str::from_utf8(&url.serialized.0).ok()?, BasicParseOptions::new())
+}
+
+// The Hub process disconnects a peer that sends it a URL that does not parse.
+fn is_http_url(url: &URL_URL) -> bool {
+    parse_url(url).is_some_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 fn is_fetchable_url(url: &Url) -> bool {
@@ -299,6 +248,13 @@ fn are_valid_headers(headers: &[HTTP_Header]) -> bool {
         .all(|header| is_header_name(&header.name.0) && is_header_value(&header.value.0))
 }
 
+fn cookie_partition_context(key: Option<&HTTP_NetworkIsolationKey>) -> Option<HTTP_Cookie_PartitionContext> {
+    key.map(|key| HTTP_Cookie_PartitionContext {
+        top_level_site: key.top_level_site.clone(),
+        has_cross_site_ancestor: key.has_cross_site_ancestor,
+    })
+}
+
 fn failed_request(request_id: u64, network_error: Requests_NetworkError) -> request_client::messages::RequestFinished {
     request_client::messages::RequestFinished {
         request_id,
@@ -314,8 +270,11 @@ impl Server {
     }
 
     /// Sends a message to the UI process. Returns false if the UI process is gone.
-    pub fn post_to_control(&self, message: impl EndpointMessage) -> bool {
-        if !self.is_control_open.get() {
+    pub fn post_to_control(
+        &self,
+        message: impl EndpointMessage<Endpoint = request_server_control_client::Endpoint>,
+    ) -> bool {
+        if !self.has_control_connection() {
             return false;
         }
         post(&self.control, message);
@@ -354,7 +313,7 @@ impl Server {
         }
     }
 
-    fn set_performance_monitor_enabled(&self, is_enabled: bool) {
+    fn set_performance_monitoring(&self, is_enabled: bool) {
         self.network_usage.set_enabled(is_enabled);
 
         if !is_enabled {
@@ -417,8 +376,27 @@ impl Server {
         *self.disk_cache_size_report_timer.borrow_mut() = Some(timer);
     }
 
-    pub fn web_request_interception(&self) -> WebRequestInterception {
-        self.web_request_interception.get()
+    pub fn web_request_interception(&self, url: &Url) -> WebRequestInterception {
+        let events = self.web_request_interception.get();
+        if (events.before_request || events.before_send_headers || events.headers_received || events.finished)
+            && self
+                .observed_urls
+                .borrow()
+                .as_ref()
+                .is_some_and(|patterns| !patterns.matches(url))
+        {
+            return WebRequestInterception::default();
+        }
+        events
+    }
+
+    pub fn websocket_interception(&self, url: &URL_URL) -> WebRequestInterception {
+        if self.observed_urls.borrow().is_none() {
+            return self.web_request_interception.get();
+        }
+        parse_url(url).map_or_else(WebRequestInterception::default, |url| {
+            self.web_request_interception(&url)
+        })
     }
 
     /// Whether the body of a request for the URL goes along with the start of the request.
@@ -436,31 +414,14 @@ impl Server {
         id
     }
 
-    pub fn wait_for_web_request_decision(&self, web_request_id: u64, client_id: i32, request_id: u64) {
-        self.web_requests_awaiting_decision.borrow_mut().insert(
-            web_request_id,
-            WebRequestAwaitingDecision::Request { client_id, request_id },
-        );
-    }
-
-    pub fn wait_for_websocket_web_request_decision(&self, web_request_id: u64, client_id: i32, websocket_id: u64) {
-        self.web_requests_awaiting_decision.borrow_mut().insert(
-            web_request_id,
-            WebRequestAwaitingDecision::WebSocket {
-                client_id,
-                websocket_id,
-            },
-        );
-    }
-
-    pub fn allocate_cookie_request_id(&self) -> u64 {
-        self.next_cookie_request_id
-            .replace(self.next_cookie_request_id.get() + 1)
-    }
-
-    pub fn allocate_response_storage_request_id(&self) -> u64 {
-        self.next_response_storage_request_id
-            .replace(self.next_response_storage_request_id.get() + 1)
+    pub fn check_web_request_decision(&self, decision: WebRequestDecision) -> WebRequestDecision {
+        if let Some(id) = decision.response_body_filter_id
+            && self.response_body_filters.borrow().contains_key(&id)
+        {
+            self.control.close();
+            return WebRequestDecision::default();
+        }
+        decision
     }
 
     pub fn register_transfer(&self, easy: *mut CURL, transfer: Transfer) {
@@ -535,752 +496,961 @@ impl Server {
 
     /// The UI process is gone, so the rest of each filtered body goes to its client unchanged.
     fn disconnect_response_body_filters(&self) {
-        self.pending_response_body_filters.borrow_mut().clear();
         let requests: Vec<_> = self.response_body_filters.borrow().values().cloned().collect();
         for request in requests.iter().filter_map(Weak::upgrade) {
             request.borrow_mut().disconnect_response_body_filter();
         }
     }
 
-    fn control_did_misbehave(&self, message: &str) {
-        ak::warnln!("RequestServer: The UI process misbehaved ({message}), disconnecting.");
-        self.control.close();
+    fn make_multi(&self, maximum_connections_per_host: c_long) -> Option<Rc<Multi>> {
+        let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
+        let weak_server = self.this.clone();
+        multi.set_on_done(move |done| {
+            if let Some(server) = weak_server.upgrade() {
+                server.transfers_done(done);
+            }
+        });
+        Some(multi)
     }
 
-    fn handle_control_message(self: &Rc<Self>, message: request_server_control::Message) {
-        use request_server_control::Message;
-        use request_server_control::messages::{
-            BindClientToSiteResponse, ConnectNewClientResponse, TrustCertificateResponse,
+    fn make_http_connections(&self) -> Option<HttpConnections> {
+        Some(HttpConnections {
+            with_credentials: self.make_multi(MAXIMUM_CONNECTIONS_PER_HOST)?,
+            without_credentials: self.make_multi(MAXIMUM_CONNECTIONS_PER_HOST)?,
+        })
+    }
+
+    fn connections_for_site(&self, site: &Utf16String, is_private: bool) -> Option<Rc<HttpConnections>> {
+        let mut pools = self.site_connections.borrow_mut();
+        let key = (site.clone(), is_private);
+        if let Some(connections) = pools.get(&key).and_then(Weak::upgrade) {
+            return Some(connections);
+        }
+        let connections = Rc::new(self.make_http_connections()?);
+        pools.insert(key, Rc::downgrade(&connections));
+        Some(connections)
+    }
+
+    pub fn forget_site_connections(&self, site: Utf16String, is_private: bool) {
+        self.site_connections.borrow_mut().remove(&(site, is_private));
+    }
+}
+
+impl request_server_control::Handler for Rc<Server> {
+    fn set_top_level_site(&mut self, message: control::SetTopLevelSite) -> Result<(), Misbehavior> {
+        // The site decides which requests and cache entries the process's clients may use, so it can't change
+        // once set, or arrive after a client that would have run without it.
+        if self.process_top_level_site.borrow().is_some() || !self.clients.borrow().is_empty() {
+            return Err(Misbehavior(
+                "set_top_level_site: the site must be set once, before any client connects",
+            ));
+        }
+        *self.process_top_level_site.borrow_mut() = Some(message.top_level_site);
+        Ok(())
+    }
+
+    fn connect_new_client(
+        &mut self,
+        new_client: control::ConnectNewClient,
+        reply: Reply<control::ConnectNewClientResponse>,
+    ) -> Result<(), Misbehavior> {
+        let client_id = new_client.client_id;
+        if self.clients.borrow().contains_key(&client_id) {
+            return Err(Misbehavior("The ID of the new client is in use"));
+        }
+        let transport = new_client.client.into_transport().map_err(|error| {
+            ak::warnln!("RequestServer: Failed to take up the channel of a client: {error}");
+            Misbehavior("Could not connect a new client")
+        })?;
+        // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
+        let connections = self
+            .make_http_connections()
+            .ok_or(Misbehavior("Could not create HTTP connections"))?;
+        let websocket_multi = self
+            .make_multi(0)
+            .ok_or(Misbehavior("Could not create the WebSocket multi handle"))?;
+        let arrivals = self.arrivals.clone();
+        let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
+        if is_private {
+            self.private_client_count.set(self.private_client_count.get() + 1);
+        }
+        let client = Client::new(
+            client_id,
+            transport,
+            move |arrival| {
+                let _ = arrivals.send(Incoming::Client(client_id, arrival));
+            },
+            new_client.site_binding,
+            is_private,
+            connections,
+            websocket_multi,
+            self.resolver_for(is_private),
+            self.this.clone(),
+        );
+        for site in new_client.sites {
+            self.grant_site(&client, site);
+        }
+        self.clients.borrow_mut().insert(client_id, client);
+        reply.send(control::ConnectNewClientResponse);
+        Ok(())
+    }
+
+    fn bind_client_to_site(
+        &mut self,
+        binding: control::BindClientToSite,
+    ) -> Result<control::BindClientToSiteResponse, Misbehavior> {
+        // A client that has disconnected meanwhile needs no binding.
+        if let Some(client) = self.clients.borrow().get(&binding.client_id) {
+            self.grant_site(client, binding.site);
+        }
+        Ok(control::BindClientToSiteResponse)
+    }
+
+    fn trust_certificate(
+        &mut self,
+        message: control::TrustCertificate,
+    ) -> Result<control::TrustCertificateResponse, Misbehavior> {
+        add_certificate_exception(
+            &String::from_utf8_lossy(&message.host.0),
+            message.port,
+            String::from_utf8_lossy(&message.fingerprint.0).into_owned(),
+            message.errors,
+            String::from_utf8_lossy(&message.error_details.0).into_owned(),
+        );
+        Ok(control::TrustCertificateResponse)
+    }
+
+    fn designate_request_adopter(
+        &mut self,
+        designation: control::DesignateRequestAdopter,
+        reply: Reply<control::DesignateRequestAdopterResponse>,
+    ) -> Result<(), Misbehavior> {
+        let key = (designation.source_client_id, designation.source_request_id);
+        if let Some(lease) = self.transfer_leases.borrow_mut().get_mut(&key)
+            && self.clients.borrow().contains_key(&designation.adopter_client_id)
+        {
+            lease.adopter_client_id = Some(designation.adopter_client_id);
+        }
+        reply.send(control::DesignateRequestAdopterResponse);
+        Ok(())
+    }
+
+    fn read_response_body_prefix(
+        &mut self,
+        read: control::ReadResponseBodyPrefix,
+        reply: Reply<control::ReadResponseBodyPrefixResponse>,
+    ) -> Result<(), Misbehavior> {
+        let request = self
+            .transfer_leases
+            .borrow()
+            .get(&(read.source_client_id, read.source_request_id))
+            .and_then(|lease| lease.owner.requests.borrow().get(&lease.request_id).cloned());
+        match request {
+            Some(request) => request
+                .borrow_mut()
+                .read_response_body_prefix(read.byte_count as usize, reply),
+            None => reply.send(control::ReadResponseBodyPrefixResponse {
+                prefix: None,
+                timing_info: None,
+            }),
+        }
+        Ok(())
+    }
+
+    fn set_proxy_configuration(&mut self, message: control::SetProxyConfiguration) -> Result<(), Misbehavior> {
+        let to_proxy = |proxy: HTTP_Proxy| Proxy {
+            kind: match proxy.kind {
+                HTTP_ProxyType::HTTP => ProxyType::Http,
+                HTTP_ProxyType::HTTPS => ProxyType::Https,
+                HTTP_ProxyType::SOCKS4 => ProxyType::Socks4,
+                HTTP_ProxyType::SOCKS4A => ProxyType::Socks4a,
+                HTTP_ProxyType::SOCKS5 => ProxyType::Socks5,
+                HTTP_ProxyType::SOCKS5Hostname => ProxyType::Socks5Hostname,
+            },
+            host: proxy.host.0,
+            port: proxy.port,
+            userinfo: proxy.userinfo.0,
+        };
+        let configuration = message.proxy_configuration;
+        *self.proxy_configuration.borrow_mut() = ProxyConfiguration {
+            http_proxy: configuration.http_proxy.map(to_proxy),
+            https_proxy: configuration.https_proxy.map(to_proxy),
+            no_proxy: configuration.no_proxy.into_iter().map(|entry| entry.0).collect(),
+        };
+        Ok(())
+    }
+
+    fn set_dns_server(&mut self, server: control::SetDnsServer) -> Result<(), Misbehavior> {
+        let mut settings = self.dns_settings.borrow().clone();
+        settings.server_hostname = Some(String::from_utf8_lossy(&server.host_or_address.0).into_owned());
+        settings.port = server.port;
+        settings.transport = if server.use_tls {
+            ServerTransport::Tls
+        } else {
+            ServerTransport::Udp
+        };
+        settings.https_path = String::new();
+        settings.validate_dnssec_locally = server.validate_dnssec_locally;
+        if settings == *self.dns_settings.borrow() {
+            return Ok(());
+        }
+        *self.dns_settings.borrow_mut() = settings;
+        self.reset_resolvers();
+        Ok(())
+    }
+
+    fn set_dns_over_https_server(&mut self, server: control::SetDnsOverHttpsServer) -> Result<(), Misbehavior> {
+        let mut settings = self.dns_settings.borrow().clone();
+        settings.server_hostname = Some(String::from_utf8_lossy(&server.host_or_address.0).into_owned());
+        settings.port = server.port;
+        settings.transport = ServerTransport::Https;
+        settings.https_path = String::from_utf8_lossy(&server.path.0).into_owned();
+        settings.validate_dnssec_locally = server.validate_dnssec_locally;
+        if settings == *self.dns_settings.borrow() {
+            return Ok(());
+        }
+        *self.dns_settings.borrow_mut() = settings;
+        self.reset_resolvers();
+        Ok(())
+    }
+
+    fn set_dns_exceptions(&mut self, message: control::SetDnsExceptions) -> Result<(), Misbehavior> {
+        let domains: Vec<String> = message
+            .domains
+            .iter()
+            .map(|domain| String::from_utf8_lossy(&domain.0).into_owned())
+            .collect();
+        if domains == self.dns_settings.borrow().system_resolver_domains {
+            return Ok(());
+        }
+        self.dns_settings.borrow_mut().system_resolver_domains = domains;
+        self.reset_resolvers();
+        Ok(())
+    }
+
+    fn detect_dns_server(
+        &mut self,
+        message: control::DetectDnsServer,
+        reply: Reply<control::DetectDnsServerResponse>,
+    ) -> Result<(), Misbehavior> {
+        let host = String::from_utf8_lossy(&message.host.0).into_owned();
+        let port = message.port;
+        // Preserve local name overrides during detection.
+        let loopback_domains = self.dns_settings.borrow().loopback_domains.clone();
+        let this = self.this.clone();
+        tokio::task::spawn_local(async move {
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            let server = dns::detect_server(&this, &host, port, &loopback_domains).await;
+            reply.send(control::DetectDnsServerResponse {
+                server: ByteString(server.unwrap_or_default().into_bytes()),
+            });
+        });
+        Ok(())
+    }
+
+    fn set_use_system_dns(&mut self, _: control::SetUseSystemDns) -> Result<(), Misbehavior> {
+        self.dns_settings.borrow_mut().server_hostname = None;
+        self.reset_resolvers();
+        Ok(())
+    }
+
+    fn remove_cache_entries_accessed_since(
+        &mut self,
+        message: control::RemoveCacheEntriesAccessedSince,
+        reply: Reply<control::RemoveCacheEntriesAccessedSinceResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(disk_cache) = &self.options.disk_cache {
+            disk_cache.remove_entries_accessed_since(message.since);
+        }
+        self.alternative_services
+            .borrow_mut()
+            .remove_entries_received_since(message.since);
+        reply.send(control::RemoveCacheEntriesAccessedSinceResponse);
+        Ok(())
+    }
+
+    fn set_web_request_interception(
+        &mut self,
+        message: control::SetWebRequestInterception,
+    ) -> Result<control::SetWebRequestInterceptionResponse, Misbehavior> {
+        self.web_request_interception.set(WebRequestInterception {
+            before_request: message.before_request,
+            before_send_headers: message.before_send_headers,
+            headers_received: message.headers_received,
+            finished: message.finished,
+        });
+        // A filter that can't represent the whole list must still send every possible match to the Hub.
+        let observed = &message.observed_url_patterns;
+        *self.observed_urls.borrow_mut() = if observed.is_empty() {
+            None
+        } else {
+            MatchPatternSet::parse(observed.iter().map(|pattern| pattern.as_str().unwrap_or("<all_urls>"))).ok()
+        };
+        // NB: A list that does not parse matches nothing, so that no body is copied that nothing asked for.
+        let patterns: Vec<&str> = message
+            .request_body_url_patterns
+            .iter()
+            .filter_map(|pattern| pattern.as_str().ok())
+            .collect();
+        *self.request_body_urls.borrow_mut() = (!patterns.is_empty())
+            .then(|| MatchPatternSet::parse(patterns).ok())
+            .flatten();
+        Ok(control::SetWebRequestInterceptionResponse)
+    }
+
+    // Messages for a filter that already ended are dropped, as the UI process may not have learned of its end yet.
+    fn write_filtered_response_body(&mut self, message: control::WriteFilteredResponseBody) -> Result<(), Misbehavior> {
+        if let Some(request) = self.response_body_filter_request(message.filter_id) {
+            request.borrow_mut().write_filtered_response_body(&message.data);
+        }
+        Ok(())
+    }
+
+    fn acknowledge_response_body_filter_data(
+        &mut self,
+        message: control::AcknowledgeResponseBodyFilterData,
+    ) -> Result<(), Misbehavior> {
+        if let Some(request) = self.response_body_filter_request(message.filter_id)
+            && !request
+                .borrow_mut()
+                .acknowledge_response_body_filter_data(message.byte_count as usize)
+        {
+            return Err(Misbehavior("Unexpected response body filter acknowledgement"));
+        }
+        Ok(())
+    }
+
+    fn close_response_body_filter(&mut self, message: control::CloseResponseBodyFilter) -> Result<(), Misbehavior> {
+        if let Some(request) = self.response_body_filter_request(message.filter_id) {
+            request.borrow_mut().close_response_body_filter();
+        }
+        Ok(())
+    }
+
+    fn disconnect_response_body_filter(
+        &mut self,
+        message: control::DisconnectResponseBodyFilter,
+    ) -> Result<(), Misbehavior> {
+        if let Some(request) = self.response_body_filter_request(message.filter_id) {
+            request.borrow_mut().disconnect_response_body_filter();
+        }
+        Ok(())
+    }
+
+    fn set_disk_cache_settings(&mut self, message: control::SetDiskCacheSettings) -> Result<(), Misbehavior> {
+        if let Some(disk_cache) = &self.options.disk_cache {
+            disk_cache.set_maximum_disk_cache_size(message.disk_cache_settings.maximum_size);
+        }
+        Ok(())
+    }
+
+    fn estimate_cache_size_accessed_since(
+        &mut self,
+        message: control::EstimateCacheSizeAccessedSince,
+        reply: Reply<control::EstimateCacheSizeAccessedSinceResponse>,
+    ) -> Result<(), Misbehavior> {
+        let sizes = self
+            .options
+            .disk_cache
+            .as_ref()
+            .map(|disk_cache| disk_cache.estimate_cache_size_accessed_since(message.since))
+            .unwrap_or_default();
+        reply.send(control::EstimateCacheSizeAccessedSinceResponse {
+            sizes: Requests_CacheSizes {
+                since_requested_time: sizes.since_requested_time,
+                total: sizes.total,
+            },
+        });
+        Ok(())
+    }
+
+    fn retrieve_cache_access_profile(
+        &mut self,
+        message: control::RetrieveCacheAccessProfile,
+        reply: Reply<control::RetrieveCacheAccessProfileResponse>,
+    ) -> Result<(), Misbehavior> {
+        let buckets = self
+            .options
+            .disk_cache
+            .as_ref()
+            .map(|disk_cache| disk_cache.access_profile(message.granularity))
+            .unwrap_or_default();
+        reply.send(control::RetrieveCacheAccessProfileResponse {
+            buckets: buckets
+                .into_iter()
+                .map(|bucket| Requests_CacheAccessBucket {
+                    last_access_time: bucket.last_access_time,
+                    size: bucket.size,
+                })
+                .collect(),
+        });
+        Ok(())
+    }
+
+    fn remove_cache_entries_accessed_before(
+        &mut self,
+        message: control::RemoveCacheEntriesAccessedBefore,
+    ) -> Result<(), Misbehavior> {
+        if let Some(disk_cache) = &self.options.disk_cache {
+            disk_cache.remove_entries_accessed_before(message.before);
+        }
+        Ok(())
+    }
+
+    fn set_performance_monitor_enabled(
+        &mut self,
+        message: control::SetPerformanceMonitorEnabled,
+    ) -> Result<(), Misbehavior> {
+        self.set_performance_monitoring(message.enabled);
+        Ok(())
+    }
+
+    fn peer_disconnected(&mut self) {
+        self.is_control_open.set(false);
+        // Ending a private session closes its control connection. Stop its clients before
+        // disconnecting the filters, which would otherwise let unfiltered data through.
+        let private_clients: Vec<_> = self
+            .clients
+            .borrow()
+            .values()
+            .filter(|client| client.is_private)
+            .map(|client| client.id)
+            .collect();
+        for client_id in private_clients {
+            self.client_disconnected(client_id);
+        }
+        self.disconnect_response_body_filters();
+        self.set_performance_monitoring(false);
+    }
+}
+
+struct ClientHandler {
+    server: Rc<Server>,
+    client: Rc<Client>,
+}
+
+impl request_server::Handler for ClientHandler {
+    fn get_client_id(&mut self, _: messages::GetClientId) -> Result<messages::GetClientIdResponse, Misbehavior> {
+        Ok(messages::GetClientIdResponse {
+            client_id: self.client.id,
+        })
+    }
+
+    fn start_request(&mut self, request: messages::StartRequest) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let request_id = request.request_id;
+        server.event_loop_watch.note_event_tick("ipc-start-request");
+        if REQUESTSERVER_DEBUG {
+            ak::dbgln!(
+                "RequestServer: start_request({request_id}, {})",
+                String::from_utf8_lossy(&request.url.serialized.0)
+            );
+        }
+
+        if server.is_live_request_id(client, request_id) {
+            return Err(Misbehavior("reused live request ID"));
+        }
+
+        // https://fetch.spec.whatwg.org/#dom-request
+        // 25.2. If method is not a method or method is a forbidden method, then throw a TypeError.
+        if !is_method(&request.method.0) || is_forbidden_method(&request.method.0) {
+            return Err(Misbehavior("invalid or forbidden request method"));
+        }
+
+        if !are_valid_headers(&request.request_headers) {
+            return Err(Misbehavior("invalid request header"));
+        }
+
+        // Validate again at the boundary that grants network access.
+        let Some(url) = parse_url(&request.url).filter(is_fetchable_url) else {
+            client.post(failed_request(request_id, Requests_NetworkError::MalformedUrl));
+            return Ok(());
         };
 
-        match message {
-            Message::SetTopLevelSite(message) => {
-                // The site decides which requests and cache entries the process's clients may use, so it can't change
-                // once set, or arrive after a client that would have run without it.
-                if self.process_top_level_site.borrow().is_some() || !self.clients.borrow().is_empty() {
-                    self.control_did_misbehave(
-                        "set_top_level_site: the site must be set once, before any client connects",
-                    );
-                    return;
-                }
-                *self.process_top_level_site.borrow_mut() = Some(message.top_level_site);
-            }
-            Message::ConnectNewClient(new_client) => {
-                let (transport, handle) = match Transport::create_paired() {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        ak::warnln!("RequestServer: Failed to create client socket: {error}");
-                        // NB: The UI process is blocked on the response and there is no handle to send, so close the
-                        //     connection to unblock it.
-                        self.control.close();
-                        return;
-                    }
-                };
-                let make_multi = |maximum_connections_per_host| {
-                    let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
-                    let weak_server = self.this.clone();
-                    multi.set_on_done(move |done| {
-                        if let Some(server) = weak_server.upgrade() {
-                            server.transfers_done(done);
-                        }
-                    });
-                    Some(multi)
-                };
-                // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
-                let (Some(multi), Some(websocket_multi)) = (make_multi(MAXIMUM_CONNECTIONS_PER_HOST), make_multi(0))
-                else {
-                    ak::warnln!("RequestServer: Failed to create the multi handles of a client");
-                    // NB: As above, close the connection to unblock the UI process.
-                    self.control.close();
-                    return;
-                };
-                let client_id = self.allocate_client_id();
-
-                let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
-                if is_private {
-                    self.private_client_count.set(self.private_client_count.get() + 1);
-                }
-                let client = Client::new(
-                    client_id,
-                    transport,
-                    new_client.site_binding,
-                    is_private,
-                    multi,
-                    websocket_multi,
-                    self.resolver_for(is_private),
-                    self.this.clone(),
+        let mut network_isolation_key = request.network_isolation_key;
+        let mut same_site_context = request.same_site_context;
+        if let Some(key) = &mut network_isolation_key {
+            if !client.may_use_network_isolation_key(key, server.process_top_level_site.borrow().as_ref()) {
+                ak::warnln!(
+                    "RequestServer: Client {} is not bound to the network isolation key of its request for {}",
+                    client.id,
+                    url.as_str()
                 );
-                listen_for_arrivals(&client.transport, self.arrivals.clone(), Some(client_id));
-                self.clients.borrow_mut().insert(client_id, client);
-
-                self.post_to_control(ConnectNewClientResponse {
-                    handle: IPC_TransportHandle(handle),
-                    client_id,
-                });
+                client.post(failed_request(request_id, Requests_NetworkError::Unknown));
+                return Ok(());
             }
-            Message::BindClientToSite(binding) => {
-                // A client that has disconnected meanwhile needs no binding.
-                if let Some(client) = self.clients.borrow().get(&binding.client_id) {
-                    client.bind_to_site(
-                        binding.top_level_site,
-                        binding.frame_site,
-                        binding.may_be_without_cross_site_ancestor,
-                        binding.may_be_same_site,
-                    );
-                }
-                self.post_to_control(BindClientToSiteResponse);
-            }
-            Message::TrustCertificate(message) => {
-                add_certificate_exception(
-                    &String::from_utf8_lossy(&message.host.0),
-                    message.port,
-                    String::from_utf8_lossy(&message.fingerprint.0).into_owned(),
-                    message.errors,
-                    String::from_utf8_lossy(&message.error_details.0).into_owned(),
-                );
-                self.post_to_control(TrustCertificateResponse);
-            }
-            Message::DesignateRequestAdopter(designation) => {
-                let key = (designation.source_client_id, designation.source_request_id);
-                if let Some(lease) = self.transfer_leases.borrow_mut().get_mut(&key)
-                    && self.clients.borrow().contains_key(&designation.adopter_client_id)
-                {
-                    lease.adopter_client_id = Some(designation.adopter_client_id);
-                }
-                self.post_to_control(request_server_control_client::messages::RequestAdopterDesignated {
-                    designation_id: designation.designation_id,
-                });
-            }
-            Message::ReadResponseBodyPrefix(read) => {
-                let request = self
-                    .transfer_leases
-                    .borrow()
-                    .get(&(read.source_client_id, read.source_request_id))
-                    .and_then(|lease| lease.owner.requests.borrow().get(&lease.request_id).cloned());
-                match request {
-                    Some(request) => request
-                        .borrow_mut()
-                        .read_response_body_prefix(read.byte_count as usize, read.read_id),
-                    None => {
-                        self.post_to_control(request_server_control_client::messages::ResponseBodyPrefixRead {
-                            read_id: read.read_id,
-                            prefix: None,
-                            timing_info: None,
-                        });
-                    }
-                }
-            }
-            Message::RetrievedHttpCookie(retrieved) => {
-                self.event_loop_watch.note_event_tick("ipc-retrieved-cookie");
-                let Some(client) = self.clients.borrow().get(&retrieved.client_id).cloned() else {
-                    return;
-                };
-                let requests = match retrieved.request_type {
-                    RequestServer_RequestType::Fetch | RequestServer_RequestType::Imported => &client.requests,
-                    RequestServer_RequestType::BackgroundRevalidation => &client.revalidation_requests,
-                    RequestServer_RequestType::WebSocket => {
-                        if !client.websocket_retrieved_http_cookie(
-                            self,
-                            retrieved.request_id,
-                            retrieved.cookie_request_id,
-                            retrieved.cookie.as_bytes(),
-                        ) {
-                            self.control_did_misbehave("Duplicate or unexpected HTTP cookie response");
-                        }
-                        return;
-                    }
-                    RequestServer_RequestType::Connect => {
-                        self.control_did_misbehave("HTTP cookie response has an invalid request type");
-                        return;
-                    }
-                };
-                let request = requests.borrow().get(&retrieved.request_id).cloned();
-                if let Some(request) = request
-                    && !request
-                        .borrow_mut()
-                        .notify_retrieved_http_cookie(retrieved.cookie_request_id, retrieved.cookie.as_bytes())
-                {
-                    self.control_did_misbehave("Duplicate or unexpected HTTP cookie response");
-                }
-            }
-            Message::StoredResponseCookiesAndHstsPolicy(stored) => {
-                let Some(client) = self.clients.borrow().get(&stored.client_id).cloned() else {
-                    return;
-                };
-                // Request IDs can collide with background revalidations; the storage request ID disambiguates
-                // acknowledgements.
-                for requests in [&client.requests, &client.revalidation_requests] {
-                    let request = requests.borrow().get(&stored.request_id).cloned();
-                    if let Some(request) = request
-                        && !request
-                            .borrow_mut()
-                            .notify_stored_response_cookies_and_hsts_policy(stored.store_request_id)
-                    {
-                        self.control_did_misbehave("Duplicate or unexpected response cookie storage acknowledgement");
-                        return;
-                    }
-                }
-                let websocket = client.websockets.borrow().get(&stored.request_id).cloned();
-                if let Some(websocket) = websocket {
-                    websocket.notify_stored_cookies(stored.store_request_id);
-                }
-            }
-            Message::SetProxyConfiguration(message) => {
-                let to_proxy = |proxy: HTTP_Proxy| Proxy {
-                    kind: match proxy.kind {
-                        HTTP_ProxyType::HTTP => ProxyType::Http,
-                        HTTP_ProxyType::HTTPS => ProxyType::Https,
-                        HTTP_ProxyType::SOCKS4 => ProxyType::Socks4,
-                        HTTP_ProxyType::SOCKS4A => ProxyType::Socks4a,
-                        HTTP_ProxyType::SOCKS5 => ProxyType::Socks5,
-                        HTTP_ProxyType::SOCKS5Hostname => ProxyType::Socks5Hostname,
-                    },
-                    host: proxy.host.0,
-                    port: proxy.port,
-                    userinfo: proxy.userinfo.0,
-                };
-                let configuration = message.proxy_configuration;
-                *self.proxy_configuration.borrow_mut() = ProxyConfiguration {
-                    http_proxy: configuration.http_proxy.map(to_proxy),
-                    https_proxy: configuration.https_proxy.map(to_proxy),
-                    no_proxy: configuration.no_proxy.into_iter().map(|entry| entry.0).collect(),
-                };
-            }
-            Message::SetDnsServer(server) => {
-                let mut settings = self.dns_settings.borrow().clone();
-                settings.server_hostname = Some(String::from_utf8_lossy(&server.host_or_address.0).into_owned());
-                settings.port = server.port;
-                settings.transport = if server.use_tls {
-                    ServerTransport::Tls
-                } else {
-                    ServerTransport::Udp
-                };
-                settings.https_path = String::new();
-                settings.validate_dnssec_locally = server.validate_dnssec_locally;
-                if settings == *self.dns_settings.borrow() {
-                    return;
-                }
-                *self.dns_settings.borrow_mut() = settings;
-                self.reset_resolvers();
-            }
-            Message::SetDnsOverHttpsServer(server) => {
-                let mut settings = self.dns_settings.borrow().clone();
-                settings.server_hostname = Some(String::from_utf8_lossy(&server.host_or_address.0).into_owned());
-                settings.port = server.port;
-                settings.transport = ServerTransport::Https;
-                settings.https_path = String::from_utf8_lossy(&server.path.0).into_owned();
-                settings.validate_dnssec_locally = server.validate_dnssec_locally;
-                if settings == *self.dns_settings.borrow() {
-                    return;
-                }
-                *self.dns_settings.borrow_mut() = settings;
-                self.reset_resolvers();
-            }
-            Message::SetDnsExceptions(message) => {
-                let domains: Vec<String> = message
-                    .domains
-                    .iter()
-                    .map(|domain| String::from_utf8_lossy(&domain.0).into_owned())
-                    .collect();
-                if domains == self.dns_settings.borrow().system_resolver_domains {
-                    return;
-                }
-                self.dns_settings.borrow_mut().system_resolver_domains = domains;
-                self.reset_resolvers();
-            }
-            Message::DetectDnsServer(message) => {
-                let detection_id = message.detection_id;
-                let host = String::from_utf8_lossy(&message.host.0).into_owned();
-                let port = message.port;
-                // Preserve local name overrides during detection.
-                let loopback_domains = self.dns_settings.borrow().loopback_domains.clone();
-                let this = Rc::downgrade(self);
-                tokio::task::spawn_local(async move {
-                    let Some(this) = this.upgrade() else {
-                        return;
-                    };
-                    let server = dns::detect_server(&this, &host, port, &loopback_domains).await;
-                    this.post_to_control(request_server_control_client::messages::DetectedDnsServer {
-                        detection_id,
-                        server: ByteString(server.unwrap_or_default().into_bytes()),
-                    });
-                });
-            }
-            Message::SetUseSystemDns(_) => {
-                self.dns_settings.borrow_mut().server_hostname = None;
-                self.reset_resolvers();
-            }
-            Message::ResolvedHostWithSystemResolver(resolved) => {
-                let Some(resolution) = self.system_resolutions.borrow_mut().remove(&resolved.resolution_id) else {
-                    // The answer to a canceled lookup still arrives, and is dropped.
-                    if !self
-                        .cancelled_system_resolutions
-                        .borrow_mut()
-                        .remove(&resolved.resolution_id)
-                    {
-                        self.control_did_misbehave("Unexpected system resolver answer");
-                    }
-                    return;
-                };
-                let addresses = resolved.addresses.map(|addresses| {
-                    addresses
-                        .into_iter()
-                        .filter_map(|address| {
-                            let address = String::from_utf8_lossy(&address.0).into_owned();
-                            let parsed_address = address.parse::<IpAddr>().ok();
-                            if parsed_address.is_none() {
-                                ak::warnln!(
-                                    "RequestServer: Ignoring an address the system resolver returned that does not parse: {address}"
-                                );
-                            }
-                            parsed_address
-                        })
-                        .collect()
-                });
-                // NB: A host name is at most 253 characters long.
-                let canonical_name = resolved
-                    .canonical_name
-                    .and_then(|name| String::from_utf8(name.0).ok())
-                    .filter(|name| !name.is_empty() && name.len() <= 253);
-                // NB: The receiver is gone if the resolver was dropped in the meantime.
-                let _ = resolution.send(addresses.map(|addresses| (addresses, canonical_name)));
-            }
-            Message::LookedUpKnownHstsHost(looked_up) => {
-                let Some(client) = self.clients.borrow().get(&looked_up.client_id).cloned() else {
-                    return;
-                };
-                if !client
-                    .pending_known_hsts_host_lookups
-                    .borrow_mut()
-                    .remove(&looked_up.lookup_id)
-                {
-                    self.control_did_misbehave("Duplicate or unexpected HSTS lookup response");
-                    return;
-                }
-                client.post(request_client::messages::LookedUpKnownHstsHost {
-                    lookup_id: looked_up.lookup_id,
-                    is_known: looked_up.is_known,
-                });
-            }
-            Message::RemoveCacheEntriesAccessedSince(message) => {
-                if let Some(disk_cache) = &self.options.disk_cache {
-                    disk_cache.remove_entries_accessed_since(message.since);
-                }
-                self.alternative_services
-                    .borrow_mut()
-                    .remove_entries_received_since(message.since);
-                self.post_to_control(request_server_control_client::messages::RemovedCacheEntries {
-                    clear_cache_request_id: message.clear_cache_request_id,
-                });
-            }
-            Message::SetWebRequestInterception(message) => {
-                self.web_request_interception.set(WebRequestInterception {
-                    before_request: message.before_request,
-                    before_send_headers: message.before_send_headers,
-                    headers_received: message.headers_received,
-                    finished: message.finished,
-                });
-                // NB: A list that does not parse matches nothing, so that no body is copied that nothing asked for.
-                let patterns: Vec<&str> = message
-                    .request_body_url_patterns
-                    .iter()
-                    .filter_map(|pattern| pattern.as_str().ok())
-                    .collect();
-                *self.request_body_urls.borrow_mut() = (!patterns.is_empty())
-                    .then(|| MatchPatternSet::parse(patterns).ok())
-                    .flatten();
-            }
-            Message::FilterResponseBody(message) => {
-                let is_in_use = self.response_body_filters.borrow().contains_key(&message.filter_id)
-                    || self
-                        .pending_response_body_filters
-                        .borrow()
-                        .values()
-                        .any(|filter_id| *filter_id == message.filter_id);
-                if is_in_use
-                    || !self
-                        .web_requests_awaiting_decision
-                        .borrow()
-                        .contains_key(&message.web_request_id)
-                    || self
-                        .pending_response_body_filters
-                        .borrow()
-                        .contains_key(&message.web_request_id)
-                {
-                    self.control_did_misbehave("Unexpected response body filter");
-                    return;
-                }
-                self.pending_response_body_filters
-                    .borrow_mut()
-                    .insert(message.web_request_id, message.filter_id);
-            }
-            // NB: Messages for a filter that already ended are dropped, as the UI process may not have learned of its
-            //     end yet.
-            Message::WriteFilteredResponseBody(message) => {
-                if let Some(request) = self.response_body_filter_request(message.filter_id) {
-                    request.borrow_mut().write_filtered_response_body(&message.data);
-                }
-            }
-            Message::AcknowledgeResponseBodyFilterData(message) => {
-                if let Some(request) = self.response_body_filter_request(message.filter_id)
-                    && !request
-                        .borrow_mut()
-                        .acknowledge_response_body_filter_data(message.byte_count as usize)
-                {
-                    self.control_did_misbehave("Unexpected response body filter acknowledgement");
-                }
-            }
-            Message::CloseResponseBodyFilter(message) => {
-                if let Some(request) = self.response_body_filter_request(message.filter_id) {
-                    request.borrow_mut().close_response_body_filter();
-                }
-            }
-            Message::DisconnectResponseBodyFilter(message) => {
-                if let Some(request) = self.response_body_filter_request(message.filter_id) {
-                    request.borrow_mut().disconnect_response_body_filter();
-                }
-            }
-            Message::DecidedWebRequest(decided) => {
-                let Some(awaiting) = self
-                    .web_requests_awaiting_decision
-                    .borrow_mut()
-                    .remove(&decided.web_request_id)
-                else {
-                    self.control_did_misbehave("Unexpected webRequest decision");
-                    return;
-                };
-                let response_body_filter_id = self
-                    .pending_response_body_filters
-                    .borrow_mut()
-                    .remove(&decided.web_request_id);
-                let decision = WebRequestDecision {
-                    web_request_id: decided.web_request_id,
-                    cancel: decided.cancel,
-                    redirect_url: decided.redirect_url,
-                    response_body: decided.response_body,
-                    response_content_type: decided.response_content_type.0,
-                    headers: decided.replaces_headers.then_some(decided.headers),
-                    extension_request_id: decided.extension_request_id,
-                    response_body_filter_id,
-                    supplied_credentials: decided
-                        .supplied_username
-                        .and_then(|username| SuppliedCredentials::new(username.0, decided.supplied_password.0)),
-                };
-                // NB: The request or WebSocket may have stopped while it waited.
-                match awaiting {
-                    WebRequestAwaitingDecision::Request { client_id, request_id } => {
-                        let request = self
-                            .clients
-                            .borrow()
-                            .get(&client_id)
-                            .and_then(|client| client.requests.borrow().get(&request_id).cloned());
-                        if let Some(request) = request {
-                            request.borrow_mut().notify_web_request_decided(decision);
-                        } else if let Some(filter_id) = response_body_filter_id {
-                            self.post_response_body_filter_failed(filter_id, FilterFailure::Failed);
-                        }
-                    }
-                    WebRequestAwaitingDecision::WebSocket {
-                        client_id,
-                        websocket_id,
-                    } => {
-                        if let Some(filter_id) = response_body_filter_id {
-                            self.post_response_body_filter_failed(filter_id, FilterFailure::Failed);
-                        }
-                        let client = self.clients.borrow().get(&client_id).cloned();
-                        if let Some(client) = client {
-                            client.websocket_web_request_decided(self, websocket_id, decision);
-                        }
-                    }
-                }
-            }
-            Message::SetDiskCacheSettings(message) => {
-                if let Some(disk_cache) = &self.options.disk_cache {
-                    disk_cache.set_maximum_disk_cache_size(message.disk_cache_settings.maximum_size);
-                }
-            }
-            Message::EstimateCacheSizeAccessedSince(message) => {
-                let sizes = self
-                    .options
-                    .disk_cache
-                    .as_ref()
-                    .map(|disk_cache| disk_cache.estimate_cache_size_accessed_since(message.since))
-                    .unwrap_or_default();
-                self.post_to_control(request_server_control_client::messages::EstimatedCacheSize {
-                    cache_size_estimation_id: message.cache_size_estimation_id,
-                    sizes: Requests_CacheSizes {
-                        since_requested_time: sizes.since_requested_time,
-                        total: sizes.total,
-                    },
-                });
-            }
-            Message::RetrieveCacheAccessProfile(message) => {
-                let buckets = self
-                    .options
-                    .disk_cache
-                    .as_ref()
-                    .map(|disk_cache| disk_cache.access_profile(message.granularity))
-                    .unwrap_or_default();
-                self.post_to_control(request_server_control_client::messages::RetrievedCacheAccessProfile {
-                    access_profile_request_id: message.access_profile_request_id,
-                    buckets: buckets
-                        .into_iter()
-                        .map(|bucket| Requests_CacheAccessBucket {
-                            last_access_time: bucket.last_access_time,
-                            size: bucket.size,
-                        })
-                        .collect(),
-                });
-            }
-            Message::RemoveCacheEntriesAccessedBefore(message) => {
-                if let Some(disk_cache) = &self.options.disk_cache {
-                    disk_cache.remove_entries_accessed_before(message.before);
-                }
-            }
-            Message::SetPerformanceMonitorEnabled(message) => self.set_performance_monitor_enabled(message.enabled),
-            // Only this side answers.
-            Message::ConnectNewClientResponse(_)
-            | Message::BindClientToSiteResponse(_)
-            | Message::TrustCertificateResponse(_) => self.control_did_misbehave("Unexpected response"),
+            client.restrict_to_the_grants_of_its_bindings(key, &mut same_site_context);
         }
-    }
 
-    fn create_transfer_lease(&self, client: &Rc<Client>, request_id: u64) -> TransferLeaseKey {
-        let key = (client.id, request_id);
-        self.transfer_leases.borrow_mut().insert(
-            key,
-            TransferLease {
-                owner: client.clone(),
+        client.request_bursts.note_request_started(client.id);
+
+        let transfer_lease = request
+            .create_transfer_lease
+            .then(|| server.create_transfer_lease(client, request_id));
+
+        let fetch = Request::fetch(
+            server,
+            client,
+            FetchParameters {
                 request_id,
-                adopter_client_id: None,
+                url,
+                wire_url: request.url,
+                method: request.method.0,
+                request_headers: request
+                    .request_headers
+                    .into_iter()
+                    .map(|header| Header::new(header.name.0, header.value.0))
+                    .collect::<Vec<_>>()
+                    .into(),
+                request_body: request.request_body,
+                cache_mode: request.cache_mode.0,
+                network_isolation_key,
+                include_credentials: request.include_credentials,
+                same_site_context,
+                transfer_lease,
+                address_selection_hint: request.address_selection_hint,
+                notify_on_cache_miss: request.notify_on_cache_miss,
+                originating_page_id: Some(request.originating_page_id),
+                strict: false,
+                web_request: (!request.web_request_type.0.is_empty()).then_some(WebRequestHints {
+                    resource_type: request.web_request_type.0,
+                    document_url: request.web_request_document_url,
+                    document_id: request
+                        .web_request_document_namespace_id
+                        .zip(request.web_request_document_local_id),
+                    chain_id: request.web_request_chain_id,
+                    allows_http_authentication: request.allows_http_authentication,
+                }),
+                authentication_entry_id: request.authentication_entry_id,
             },
         );
-        key
+        server.keep_request(client, request_id, fetch);
+        Ok(())
     }
 
-    // Transfer leases outlive request-map entries during handoff.
-    fn is_live_request_id(&self, client: &Client, request_id: u64) -> bool {
-        client.requests.borrow().contains_key(&request_id)
-            || self.transfer_leases.borrow().contains_key(&(client.id, request_id))
+    /// Starts a request that carries a secret of the browser's own, such as a sync token.
+    fn start_strict_request(&mut self, request: messages::StartStrictRequest) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let request_id = request.request_id;
+        server.event_loop_watch.note_event_tick("ipc-start-strict-request");
+
+        // Strict requests are for the browser's own secrets, so pages can't make them.
+        if client.site_binding != RequestServer_SiteBinding::Unrestricted {
+            return Err(Misbehavior("strict request by a bound client"));
+        }
+        if server.is_live_request_id(client, request_id) {
+            return Err(Misbehavior("reused live request ID"));
+        }
+        if !is_method(&request.method.0) || is_forbidden_method(&request.method.0) {
+            return Err(Misbehavior("invalid or forbidden request method"));
+        }
+        if !are_valid_headers(&request.request_headers) {
+            return Err(Misbehavior("invalid request header"));
+        }
+
+        // Only TLS protects the secret, apart from on this machine.
+        let Some(url) = parse_url(&request.url).filter(is_fetchable_url).filter(is_strict_url) else {
+            client.post(failed_request(request_id, Requests_NetworkError::MalformedUrl));
+            return Ok(());
+        };
+
+        let fetch = Request::fetch(
+            server,
+            client,
+            FetchParameters {
+                request_id,
+                url,
+                wire_url: request.url,
+                method: request.method.0,
+                request_headers: request
+                    .request_headers
+                    .into_iter()
+                    .map(|header| Header::new(header.name.0, header.value.0))
+                    .collect::<Vec<_>>()
+                    .into(),
+                request_body: request.request_body,
+                cache_mode: CacheMode::NoStore,
+                network_isolation_key: None,
+                include_credentials: HTTP_Cookie_IncludeCredentials::No,
+                same_site_context: CROSS_SITE_CONTEXT,
+                transfer_lease: None,
+                address_selection_hint: None,
+                notify_on_cache_miss: false,
+                originating_page_id: None,
+                strict: true,
+                web_request: None,
+                authentication_entry_id: None,
+            },
+        );
+        server.keep_request(client, request_id, fetch);
+        Ok(())
     }
 
-    fn handle_client_message(self: &Rc<Self>, client: Rc<Client>, message: request_server::Message) {
-        use request_server::Message;
-        use request_server::messages::{ExportRequestResponse, GetClientIdResponse, StopRequestResponse};
+    /// Hands a request that has a transfer lease to the client that asks for it, if that client may have it.
+    fn adopt_request(&mut self, request: messages::AdoptRequest) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let target_request_id = request.target_request_id;
+        if server.is_live_request_id(client, target_request_id) {
+            return Err(Misbehavior("reused live request ID"));
+        }
 
-        match message {
-            Message::GetClientId(_) => client.post(GetClientIdResponse { client_id: client.id }),
-            Message::StartRequest(request) => self.start_request(&client, request),
-            Message::StartStrictRequest(request) => self.start_strict_request(&client, request),
-            Message::AdoptRequest(request) => self.adopt_request(&client, &request),
-            Message::ReleaseRequestTransferLease(request) => {
-                let key = (request.source_client_id, request.source_request_id);
-                let request_id = match self.transfer_leases.borrow().get(&key) {
-                    Some(lease) if Rc::ptr_eq(&lease.owner, &client) => lease.request_id,
-                    _ => return,
-                };
-                self.transfer_leases.borrow_mut().remove(&key);
+        let key = (request.source_client_id, request.source_request_id);
 
-                let request = client.requests.borrow().get(&request_id).cloned();
-                if let Some(request) = request {
-                    let mut request = request.borrow_mut();
-                    request.release_transfer_lease();
-                    if request.is_complete() {
-                        client.remove_completed_request_later(request_id, RequestServer_RequestType::Fetch);
+        let adopt = || {
+            let (owner, current_request_id, adopter_client_id) = {
+                let leases = server.transfer_leases.borrow();
+                let lease = leases.get(&key)?;
+                (lease.owner.clone(), lease.request_id, lease.adopter_client_id)
+            };
+
+            // The UI process adopts from the owner it names, or from the lease's owner when it names the client it
+            // designated, which has not adopted it. A bound client adopts only what it was designated for.
+            let may_adopt = if client.site_binding == RequestServer_SiteBinding::Unrestricted {
+                request.owner_client_id.is_some_and(|owner_client_id| {
+                    owner_client_id == owner.id || adopter_client_id == Some(owner_client_id)
+                })
+            } else {
+                adopter_client_id == Some(client.id)
+            };
+            if !may_adopt {
+                return None;
+            }
+
+            let adopted_request = owner.requests.borrow().get(&current_request_id).cloned()?;
+            let is_complete = {
+                let mut adopted_request = adopted_request.borrow_mut();
+                if adopted_request.transfer_lease() != Some(key) {
+                    return None;
+                }
+
+                let transfer_lease_to_preserve = request.preserve_transfer_lease.then_some(key);
+                if let Err(error) =
+                    adopted_request.transfer_to_client(client, target_request_id, transfer_lease_to_preserve)
+                {
+                    ak::warnln!(
+                        "RequestServer: Failed to transfer request {} from client {} to client {}: {error}",
+                        request.source_request_id,
+                        request.source_client_id,
+                        client.id
+                    );
+                    return None;
+                }
+                adopted_request.is_complete()
+            };
+
+            owner.requests.borrow_mut().remove(&current_request_id);
+            client.requests.borrow_mut().insert(target_request_id, adopted_request);
+
+            {
+                let mut leases = server.transfer_leases.borrow_mut();
+                if request.preserve_transfer_lease {
+                    if let Some(lease) = leases.get_mut(&key) {
+                        lease.owner = client.clone();
+                        lease.request_id = target_request_id;
+                        lease.adopter_client_id = None;
                     }
+                } else {
+                    leases.remove(&key);
                 }
             }
-            Message::StopRequest(message) => {
-                let request = client.requests.borrow_mut().remove(&message.request_id);
-                // NB: A request that another client adopted goes on.
-                if let Some(request) = request.as_ref().filter(|request| Rc::strong_count(request) == 1) {
-                    request
-                        .borrow_mut()
-                        .report_web_request_stopped(message.follows_redirect);
-                }
-                if let Some(transfer_lease) = request.as_ref().and_then(|request| request.borrow().transfer_lease()) {
-                    self.transfer_leases.borrow_mut().remove(&transfer_lease);
-                }
-                client.post(StopRequestResponse {
-                    success: request.is_some(),
-                });
-            }
-            Message::ExportRequest(message) => {
-                let exported_request = self.export_request(&client, message.request_id);
-                client.post(ExportRequestResponse { exported_request });
-            }
-            Message::ImportRequest(message) => {
-                if client.site_binding != RequestServer_SiteBinding::Unrestricted {
-                    client.did_misbehave("import of a request by a bound client");
-                    return;
-                }
-                let request_id = message.request_id;
-                if self.is_live_request_id(&client, request_id) {
-                    client.did_misbehave("reused live request ID");
-                    return;
-                }
-                let Some(url) = parse_url(&message.exported_request.url) else {
-                    client.did_misbehave("import of a request with an invalid URL");
-                    return;
-                };
 
-                let transfer_lease = message
-                    .create_transfer_lease
-                    .then(|| self.create_transfer_lease(&client, request_id));
+            if is_complete && !request.preserve_transfer_lease {
+                client.remove_completed_request_later(target_request_id, RequestType::Fetch);
+            }
+            Some(())
+        };
 
-                let request = Request::import(self, &client, request_id, url, message.exported_request, transfer_lease);
-                client.requests.borrow_mut().insert(request_id, request);
-            }
-            Message::EnsureConnection(request) => {
-                if self.is_live_request_id(&client, request.request_id) {
-                    client.did_misbehave("reused live request ID");
-                    return;
-                }
-                let Some(url) = parse_url(&request.url).filter(is_fetchable_url) else {
-                    return;
-                };
-                let connect_request =
-                    Request::connect(self, &client, request.request_id, url, request.url, request.cache_level);
-                self.keep_request(&client, request.request_id, connect_request);
-            }
-            Message::ResolveHost(request) => {
-                let options = LookupOptions {
-                    cache_only: request.cache_only,
-                    bypass_cache: request.bypass_cache,
-                    ..self.lookup_options()
-                };
-                // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
-                // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
-                // nothing, so it is answered then too.
-                let is_proxied = !self.proxy_configuration.borrow().is_empty() && !options.cache_only;
-                // NB: The task holds the client weakly, so that a slow lookup does not keep a disconnected client and
-                //     its multi handles alive.
-                let (client, resolver) = (Rc::downgrade(&client), client.resolver.clone());
-                tokio::task::spawn_local(async move {
-                    let host = String::from_utf8(request.host.0)
-                        .ok()
-                        .filter(|host| !is_proxied && !host.is_empty() && host.len() <= 253);
-                    // NB: The canonical name is the one that the aliases of the host lead to, or the host itself.
-                    let (addresses, canonical_name) = match host {
-                        Some(host) => match resolver.lookup(&host, options).await {
-                            Ok(result) => {
-                                let name = result.canonical_name().to_string();
-                                let name = name.strip_suffix('.').unwrap_or(&name).to_owned();
-                                (result.addresses(), name)
-                            }
-                            Err(_) => (Vec::new(), host),
-                        },
-                        None => (Vec::new(), String::new()),
-                    };
-                    let Some(client) = client.upgrade() else {
-                        return;
-                    };
-                    client.post(request_client::messages::HostResolved {
-                        lookup_id: request.lookup_id,
-                        addresses: addresses
-                            .into_iter()
-                            .map(|address| ByteString(address.to_string().into_bytes()))
-                            .collect(),
-                        canonical_name: ByteString(canonical_name.into_bytes()),
-                    });
-                });
-            }
-            Message::LookUpKnownHstsHost(request) => {
-                if client
-                    .pending_known_hsts_host_lookups
-                    .borrow()
-                    .contains(&request.lookup_id)
-                {
-                    client.did_misbehave("reused live HSTS lookup ID");
-                    return;
-                }
-                if !self.has_control_connection() {
-                    client.post(request_client::messages::LookedUpKnownHstsHost {
-                        lookup_id: request.lookup_id,
-                        is_known: true,
-                    });
-                    return;
-                }
-                client
-                    .pending_known_hsts_host_lookups
-                    .borrow_mut()
-                    .insert(request.lookup_id);
-                self.post_to_control(request_server_control_client::messages::LookUpKnownHstsHost {
-                    client_id: client.id,
-                    lookup_id: request.lookup_id,
-                    host: request.host,
-                });
-            }
-            Message::WebsocketConnect(connect) => self.websocket_connect(&client, connect),
-            Message::WebsocketSend(send) => {
-                let websocket = client.websockets.borrow().get(&send.websocket_id).cloned();
-                if let Some(websocket) = websocket
-                    && websocket.ready_state() == ReadyState::Open
-                {
-                    websocket.send(&WebSocketMessage::new(send.data, send.is_text));
-                }
-            }
-            Message::WebsocketSendShared(send) => {
-                let websocket = client.websockets.borrow().get(&send.websocket_id).cloned();
-                let Some(websocket) = websocket.filter(|websocket| websocket.ready_state() == ReadyState::Open) else {
-                    return;
-                };
-                let Some((size, file)) = send.data.shared_memory else {
-                    websocket.send(&WebSocketMessage::new(Vec::new(), send.is_text));
-                    return;
-                };
+        if adopt().is_none() {
+            client.post(failed_request(target_request_id, Requests_NetworkError::Unknown));
+        }
+        Ok(())
+    }
 
-                // Bound client-controlled allocations for copying and framing the message.
-                let size = usize::try_from(size)
-                    .ok()
-                    .filter(|&size| size <= libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE);
-                let Some(size) = size else {
-                    ak::warnln!("websocket_send_shared: refusing to send a message that is too big");
-                    websocket.close(CloseStatusCode::MessageTooBig as u16, b"Message too big");
-                    return;
-                };
-                let data = match crate::websocket::copy_from_shared_memory(file, size) {
-                    Ok(data) => data,
-                    Err(error) => {
-                        ak::warnln!("websocket_send_shared: failed to copy {size} bytes from shared memory: {error}");
-                        return;
-                    }
-                };
-                websocket.send(&WebSocketMessage::new(data, send.is_text));
-            }
-            Message::WebsocketClose(close) => {
-                client.forget_websocket_before_connecting(self, close.websocket_id);
-                if client.pending_websockets.borrow_mut().remove(&close.websocket_id) {
-                    client.fail_websocket(close.websocket_id, WebSocketError::CouldNotEstablishConnection);
-                    return;
-                }
-                let websocket = client.websockets.borrow().get(&close.websocket_id).cloned();
-                if let Some(websocket) = websocket
-                    && websocket.ready_state() != ReadyState::Closed
-                {
-                    websocket.close(close.code, &close.reason.0);
-                }
-            }
-            // Only this side answers.
-            Message::GetClientIdResponse(_) | Message::StopRequestResponse(_) | Message::ExportRequestResponse(_) => {
-                client.did_misbehave("unexpected response");
+    fn release_request_transfer_lease(
+        &mut self,
+        request: messages::ReleaseRequestTransferLease,
+    ) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let key = (request.source_client_id, request.source_request_id);
+        let request_id = match server.transfer_leases.borrow().get(&key) {
+            Some(lease) if Rc::ptr_eq(&lease.owner, client) => lease.request_id,
+            _ => return Ok(()),
+        };
+        server.transfer_leases.borrow_mut().remove(&key);
+
+        let request = client.requests.borrow().get(&request_id).cloned();
+        if let Some(request) = request {
+            let mut request = request.borrow_mut();
+            request.release_transfer_lease();
+            if request.is_complete() {
+                client.remove_completed_request_later(request_id, RequestType::Fetch);
             }
         }
+        Ok(())
     }
 
-    fn websocket_connect(self: &Rc<Self>, client: &Rc<Client>, connect: request_server::messages::WebsocketConnect) {
+    fn stop_request(&mut self, message: messages::StopRequest) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let request = client.requests.borrow_mut().remove(&message.request_id);
+        // NB: A request that another client adopted goes on.
+        if let Some(request) = request.as_ref().filter(|request| Rc::strong_count(request) == 1) {
+            request
+                .borrow_mut()
+                .report_web_request_stopped(message.follows_redirect);
+        }
+        if let Some(transfer_lease) = request.as_ref().and_then(|request| request.borrow().transfer_lease()) {
+            server.transfer_leases.borrow_mut().remove(&transfer_lease);
+        }
+        Ok(())
+    }
+
+    fn export_request(
+        &mut self,
+        message: messages::ExportRequest,
+    ) -> Result<messages::ExportRequestResponse, Misbehavior> {
+        let Self { server, client } = self;
+        if client.site_binding != RequestServer_SiteBinding::Unrestricted {
+            return Err(Misbehavior("export of a request by a bound client"));
+        }
+        let exported_request = server.export_request(client, message.request_id);
+        Ok(messages::ExportRequestResponse { exported_request })
+    }
+
+    fn import_request(&mut self, message: messages::ImportRequest) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if client.site_binding != RequestServer_SiteBinding::Unrestricted {
+            return Err(Misbehavior("import of a request by a bound client"));
+        }
+        let request_id = message.request_id;
+        if server.is_live_request_id(client, request_id) {
+            return Err(Misbehavior("reused live request ID"));
+        }
+        let Some(url) = parse_url(&message.exported_request.url) else {
+            return Err(Misbehavior("import of a request with an invalid URL"));
+        };
+
+        let transfer_lease = message
+            .create_transfer_lease
+            .then(|| server.create_transfer_lease(client, request_id));
+
+        let request = Request::import(
+            server,
+            client,
+            request_id,
+            url,
+            message.exported_request,
+            transfer_lease,
+        );
+        client.requests.borrow_mut().insert(request_id, request);
+        Ok(())
+    }
+
+    fn ensure_connection(&mut self, request: messages::EnsureConnection) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if server.is_live_request_id(client, request.request_id) {
+            return Err(Misbehavior("reused live request ID"));
+        }
+        let Some(url) = parse_url(&request.url).filter(is_fetchable_url) else {
+            return Ok(());
+        };
+        let connect_request = Request::connect(
+            server,
+            client,
+            request.request_id,
+            url,
+            request.url,
+            request.cache_level,
+        );
+        server.keep_request(client, request.request_id, connect_request);
+        Ok(())
+    }
+
+    fn probe_host(
+        &mut self,
+        request: messages::ProbeHost,
+        reply: Reply<messages::ProbeHostResponse>,
+    ) -> Result<(), Misbehavior> {
+        self.server.probe_host(&self.client, request, reply);
+        Ok(())
+    }
+
+    fn resolve_host(
+        &mut self,
+        request: messages::ResolveHost,
+        reply: Reply<messages::ResolveHostResponse>,
+    ) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        let options = LookupOptions {
+            cache_only: request.cache_only,
+            bypass_cache: request.bypass_cache,
+            ..server.lookup_options()
+        };
+        // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
+        // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
+        // nothing, so it is answered then too.
+        let is_proxied = !server.proxy_configuration.borrow().is_empty() && !options.cache_only;
+        let resolver = client.resolver.clone();
+        tokio::task::spawn_local(async move {
+            let host = String::from_utf8(request.host.0)
+                .ok()
+                .filter(|host| !is_proxied && !host.is_empty() && host.len() <= 253);
+            // NB: The canonical name is the one that the aliases of the host lead to, or the host itself.
+            let (addresses, canonical_name) = match host {
+                Some(host) => match resolver.lookup(&host, options).await {
+                    Ok(result) => {
+                        let name = result.canonical_name().to_string();
+                        (result.addresses(), name.strip_suffix('.').unwrap_or(&name).to_owned())
+                    }
+                    Err(_) => (Vec::new(), host),
+                },
+                None => (Vec::new(), String::new()),
+            };
+            reply.send(messages::ResolveHostResponse {
+                addresses: addresses
+                    .into_iter()
+                    .map(|address| ByteString(address.to_string().into_bytes()))
+                    .collect(),
+                canonical_name: ByteString(canonical_name.into_bytes()),
+            });
+        });
+        Ok(())
+    }
+
+    fn look_up_known_hsts_host(
+        &mut self,
+        request: messages::LookUpKnownHstsHost,
+        reply: Reply<messages::LookUpKnownHstsHostResponse>,
+    ) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if !server.has_control_connection() {
+            reply.send(messages::LookUpKnownHstsHostResponse { is_known: true });
+            return Ok(());
+        }
+        let _ = server.control.call(
+            request_server_control_client::messages::LookUpKnownHstsHost {
+                client_id: client.id,
+                host: request.host,
+            },
+            move |response| {
+                reply.send(messages::LookUpKnownHstsHostResponse {
+                    is_known: response.map_or(true, |answer| answer.is_known),
+                });
+            },
+        );
+        Ok(())
+    }
+
+    fn look_up_authentication_entry(
+        &mut self,
+        mut request: messages::LookUpAuthenticationEntry,
+        reply: Reply<messages::LookUpAuthenticationEntryResponse>,
+    ) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if !is_http_url(&request.url) {
+            return Err(Misbehavior(
+                "looked up an authentication entry for a URL that is not an HTTP(S) URL",
+            ));
+        }
+        if !server.has_control_connection()
+            || !server.may_use_credentials_under(client, request.network_isolation_key.as_mut())
+        {
+            reply.send(messages::LookUpAuthenticationEntryResponse { entry_id: None });
+            return Ok(());
+        }
+        let _ = server.control.call(
+            request_server_control_client::messages::LookUpAuthenticationEntry {
+                client_id: client.id,
+                url: request.url,
+                partition_context: cookie_partition_context(request.network_isolation_key.as_ref()),
+                realm: request.realm,
+            },
+            move |response| {
+                reply.send(messages::LookUpAuthenticationEntryResponse {
+                    entry_id: response.ok().and_then(|answer| answer.entry_id),
+                });
+            },
+        );
+        Ok(())
+    }
+
+    fn prompt_for_credentials(
+        &mut self,
+        mut request: messages::PromptForCredentials,
+        reply: Reply<messages::PromptForCredentialsResponse>,
+    ) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if !is_http_url(&request.url) {
+            return Err(Misbehavior(
+                "prompted for the credentials of a URL that is not an HTTP(S) URL",
+            ));
+        }
+        if !server.has_control_connection()
+            || !server.may_use_credentials_under(client, request.network_isolation_key.as_mut())
+        {
+            reply.send(messages::PromptForCredentialsResponse { entry_id: None });
+            return Ok(());
+        }
+        // A client that cancels its request, or goes, has the UI process close the prompt.
+        let call = Rc::new(Cell::new(None));
+        reply.on_cancelled_local({
+            let call = Rc::clone(&call);
+            let control = Arc::clone(&server.control);
+            move || {
+                if let Some(call) = call.get() {
+                    control.cancel_call(call);
+                }
+            }
+        });
+        let request = request_server_control_client::messages::PromptForCredentials {
+            client_id: client.id,
+            page_id: request.page_id,
+            url: request.url,
+            partition_context: cookie_partition_context(request.network_isolation_key.as_ref()),
+            realm: request.realm,
+        };
+        let sent = server.control.call_local(request, move |response| {
+            reply.send(messages::PromptForCredentialsResponse {
+                entry_id: response.ok().and_then(|answer| answer.entry_id),
+            });
+        });
+        call.set(sent.ok());
+        Ok(())
+    }
+
+    fn store_url_credentials(&mut self, mut request: messages::StoreUrlCredentials) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        if !is_http_url(&request.url) {
+            return Err(Misbehavior(
+                "stored the credentials of a URL that is not an HTTP(S) URL",
+            ));
+        }
+        if !server.may_use_credentials_under(client, request.network_isolation_key.as_mut()) {
+            return Ok(());
+        }
+        server.post_to_control(request_server_control_client::messages::StoreUrlCredentials {
+            client_id: client.id,
+            url: request.url,
+            partition_context: cookie_partition_context(request.network_isolation_key.as_ref()),
+            realm: request.realm,
+        });
+        Ok(())
+    }
+
+    fn websocket_connect(&mut self, connect: messages::WebsocketConnect) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
         let websocket_id = connect.websocket_id;
 
         // NB: A WebSocket that was closed while its hosts were looked up keeps its ID until the lookup ends.
-        if client.pending_websockets.borrow().contains(&websocket_id)
+        if client.pending_websockets.borrow().contains_key(&websocket_id)
             || client.websockets.borrow().contains_key(&websocket_id)
             || client
                 .websocket_lookup_web_requests
                 .borrow()
                 .contains_key(&websocket_id)
         {
-            client.did_misbehave("reused live WebSocket ID");
-            return;
+            return Err(Misbehavior("reused live WebSocket ID"));
         }
 
         // The origin, protocols and extensions all become header values in the handshake.
@@ -1289,15 +1459,16 @@ impl Server {
             || !connect.protocols.iter().all(|protocol| is_header_value(&protocol.0))
             || !connect.extensions.iter().all(|extension| is_header_value(&extension.0))
         {
-            client.did_misbehave("invalid WebSocket handshake header");
-            return;
+            return Err(Misbehavior("invalid WebSocket handshake header"));
         }
 
-        let fail = || client.fail_websocket(websocket_id, WebSocketError::CouldNotEstablishConnection);
+        let fail = || {
+            client.fail_websocket(websocket_id, WebSocketError::CouldNotEstablishConnection);
+            Ok(())
+        };
 
         if !connect.web_request_type.0.is_empty() && connect.web_request_type.0 != b"websocket" {
-            client.did_misbehave("invalid webRequest type of a WebSocket");
-            return;
+            return Err(Misbehavior("invalid webRequest type of a WebSocket"));
         }
 
         // https://websockets.spec.whatwg.org/#concept-websocket-establish
@@ -1314,7 +1485,7 @@ impl Server {
         };
 
         // Bound shared descriptor usage, including pending WebSockets.
-        let total_websocket_count: usize = self
+        let total_websocket_count: usize = server
             .clients
             .borrow()
             .values()
@@ -1330,7 +1501,7 @@ impl Server {
         let mut network_isolation_key = connect.network_isolation_key;
         let mut same_site_context = connect.same_site_context;
         if let Some(key) = &mut network_isolation_key {
-            if !client.may_use_network_isolation_key(key, self.process_top_level_site.borrow().as_ref()) {
+            if !client.may_use_network_isolation_key(key, server.process_top_level_site.borrow().as_ref()) {
                 ak::warnln!(
                     "RequestServer: Client {} is not bound to the network isolation key of its WebSocket for {}",
                     client.id,
@@ -1391,8 +1562,160 @@ impl Server {
             web_request,
         };
 
-        client.pending_websockets.borrow_mut().insert(websocket_id);
-        client.open_pending_websocket(self, websocket_id, pending, WebSocketWebRequestStep::BeforeRequest);
+        client
+            .pending_websockets
+            .borrow_mut()
+            .insert(websocket_id, Rc::default());
+        client.open_pending_websocket(server, websocket_id, pending, WebSocketWebRequestStep::BeforeRequest);
+        Ok(())
+    }
+
+    fn websocket_send(&mut self, send: messages::WebsocketSend) -> Result<(), Misbehavior> {
+        let websocket = self.client.websockets.borrow().get(&send.websocket_id).cloned();
+        if let Some(websocket) = websocket
+            && websocket.ready_state() == ReadyState::Open
+        {
+            websocket.send(&WebSocketMessage::new(send.data, send.is_text));
+        }
+        Ok(())
+    }
+
+    fn websocket_send_shared(&mut self, send: messages::WebsocketSendShared) -> Result<(), Misbehavior> {
+        let websocket = self.client.websockets.borrow().get(&send.websocket_id).cloned();
+        let Some(websocket) = websocket.filter(|websocket| websocket.ready_state() == ReadyState::Open) else {
+            return Ok(());
+        };
+        let Some((size, file)) = send.data.shared_memory else {
+            websocket.send(&WebSocketMessage::new(Vec::new(), send.is_text));
+            return Ok(());
+        };
+
+        // Bound client-controlled allocations for copying and framing the message.
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|&size| size <= libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE);
+        let Some(size) = size else {
+            ak::warnln!("websocket_send_shared: refusing to send a message that is too big");
+            websocket.close(CloseStatusCode::MessageTooBig as u16, b"Message too big");
+            return Ok(());
+        };
+        let data = match crate::websocket::copy_from_shared_memory(file, size) {
+            Ok(data) => data,
+            Err(error) => {
+                ak::warnln!("websocket_send_shared: failed to copy {size} bytes from shared memory: {error}");
+                return Ok(());
+            }
+        };
+        websocket.send(&WebSocketMessage::new(data, send.is_text));
+        Ok(())
+    }
+
+    fn websocket_close(&mut self, close: messages::WebsocketClose) -> Result<(), Misbehavior> {
+        let Self { server, client } = self;
+        client.forget_websocket_before_connecting(server, close.websocket_id);
+        if client
+            .pending_websockets
+            .borrow_mut()
+            .remove(&close.websocket_id)
+            .is_some()
+        {
+            client.fail_websocket(close.websocket_id, WebSocketError::CouldNotEstablishConnection);
+            return Ok(());
+        }
+        let websocket = client.websockets.borrow().get(&close.websocket_id).cloned();
+        if let Some(websocket) = websocket
+            && websocket.ready_state() != ReadyState::Closed
+        {
+            websocket.close(close.code, &close.reason.0);
+        }
+        Ok(())
+    }
+
+    fn peer_disconnected(&mut self) {
+        self.server.client_disconnected(self.client.id);
+    }
+}
+
+impl Server {
+    fn create_transfer_lease(&self, client: &Rc<Client>, request_id: u64) -> TransferLeaseKey {
+        let key = (client.id, request_id);
+        self.transfer_leases.borrow_mut().insert(
+            key,
+            TransferLease {
+                owner: client.clone(),
+                request_id,
+                adopter_client_id: None,
+            },
+        );
+        key
+    }
+
+    // Transfer leases outlive request-map entries during handoff.
+    fn is_live_request_id(&self, client: &Client, request_id: u64) -> bool {
+        client.requests.borrow().contains_key(&request_id)
+            || self.transfer_leases.borrow().contains_key(&(client.id, request_id))
+    }
+
+    fn probe_host(
+        self: &Rc<Self>,
+        client: &Rc<Client>,
+        request: messages::ProbeHost,
+        reply: Reply<messages::ProbeHostResponse>,
+    ) {
+        let host = &request.host.0;
+        if client.site_binding != RequestServer_SiteBinding::Unrestricted
+            || self.process_top_level_site.borrow().is_some()
+            || !self.proxy_configuration.borrow().is_empty()
+            || host.is_empty()
+            || host.len() > 63
+            || host.starts_with(b"-")
+            || host.ends_with(b"-")
+            || !host.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        {
+            reply.send(messages::ProbeHostResponse {
+                addresses: Vec::new(),
+                canonical_name: ByteString(Vec::new()),
+            });
+            return;
+        }
+        if client.host_probe_in_flight.replace(true) {
+            if let Some((_, superseded)) = client.queued_host_probe.replace(Some((request, reply))) {
+                superseded.send(messages::ProbeHostResponse {
+                    addresses: Vec::new(),
+                    canonical_name: ByteString(Vec::new()),
+                });
+            }
+            return;
+        }
+        let host = String::from_utf8(request.host.0).expect("ASCII hostname");
+        let settings = self.dns_settings.borrow().clone();
+        let options = self.lookup_options();
+        let client = Rc::downgrade(client);
+        let server = self.clone();
+        tokio::task::spawn_local(async move {
+            let can_probe =
+                || server.proxy_configuration.borrow().is_empty() && settings == *server.dns_settings.borrow();
+            let answer = if can_probe() {
+                Resolver::probe_host(&server, &settings, &host, options).await
+            } else {
+                None
+            };
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            client.host_probe_in_flight.set(false);
+            let addresses = answer.filter(|_| can_probe()).unwrap_or_default();
+            reply.send(messages::ProbeHostResponse {
+                addresses: addresses
+                    .into_iter()
+                    .map(|address| ByteString(address.to_string().into_bytes()))
+                    .collect(),
+                canonical_name: ByteString(host.into_bytes()),
+            });
+            if let Some((next, reply)) = client.queued_host_probe.take() {
+                server.probe_host(&client, next, reply);
+            }
+        });
     }
 
     /// Stores a request that a client started, unless it has completed already.
@@ -1407,12 +1730,7 @@ impl Server {
         }
     }
 
-    fn export_request(&self, client: &Rc<Client>, request_id: u64) -> Option<Requests_ExportedRequest> {
-        if client.site_binding != RequestServer_SiteBinding::Unrestricted {
-            client.did_misbehave("export of a request by a bound client");
-            return None;
-        }
-
+    fn export_request(&self, client: &Client, request_id: u64) -> Option<Requests_ExportedRequest> {
         let request = client.requests.borrow().get(&request_id).cloned()?;
         let mut request = request.borrow_mut();
 
@@ -1434,251 +1752,40 @@ impl Server {
         Some(exported)
     }
 
-    fn start_request(self: &Rc<Self>, client: &Rc<Client>, request: request_server::messages::StartRequest) {
-        let request_id = request.request_id;
-        self.event_loop_watch.note_event_tick("ipc-start-request");
-        if REQUESTSERVER_DEBUG {
-            ak::dbgln!(
-                "RequestServer: start_request({request_id}, {})",
-                String::from_utf8_lossy(&request.url.serialized.0)
-            );
-        }
-
-        if self.is_live_request_id(client, request_id) {
-            client.did_misbehave("reused live request ID");
-            return;
-        }
-
-        // https://fetch.spec.whatwg.org/#dom-request
-        // 25.2. If method is not a method or method is a forbidden method, then throw a TypeError.
-        if !is_method(&request.method.0) || is_forbidden_method(&request.method.0) {
-            client.did_misbehave("invalid or forbidden request method");
-            return;
-        }
-
-        if !are_valid_headers(&request.request_headers) {
-            client.did_misbehave("invalid request header");
-            return;
-        }
-
-        // Validate again at the boundary that grants network access.
-        let Some(url) = parse_url(&request.url).filter(is_fetchable_url) else {
-            client.post(failed_request(request_id, Requests_NetworkError::MalformedUrl));
-            return;
+    /// Narrows the key to what the bindings of the client grant, like that of a request.
+    fn may_use_credentials_under(&self, client: &Client, key: Option<&mut HTTP_NetworkIsolationKey>) -> bool {
+        let Some(key) = key else {
+            return true;
         };
-
-        let mut network_isolation_key = request.network_isolation_key;
-        let mut same_site_context = request.same_site_context;
-        if let Some(key) = &mut network_isolation_key {
-            if !client.may_use_network_isolation_key(key, self.process_top_level_site.borrow().as_ref()) {
-                ak::warnln!(
-                    "RequestServer: Client {} is not bound to the network isolation key of its request for {}",
-                    client.id,
-                    url.as_str()
-                );
-                client.post(failed_request(request_id, Requests_NetworkError::Unknown));
-                return;
-            }
-            client.restrict_to_the_grants_of_its_bindings(key, &mut same_site_context);
+        if !client.may_use_network_isolation_key(key, self.process_top_level_site.borrow().as_ref()) {
+            return false;
         }
+        let mut same_site_context = HTTP_Cookie_SameSiteContext {
+            status: HTTP_Cookie_SameSiteStatus::CrossSite,
+            is_top_level_navigation: false,
+            is_safe_method: false,
+        };
+        client.restrict_to_the_grants_of_its_bindings(key, &mut same_site_context);
+        true
+    }
 
-        client.request_bursts.note_request_started(client.id);
-
-        let transfer_lease = request
-            .create_transfer_lease
-            .then(|| self.create_transfer_lease(client, request_id));
-
-        let fetch = Request::fetch(
-            self,
-            client,
-            FetchParameters {
-                request_id,
-                url,
-                wire_url: request.url,
-                method: request.method.0,
-                request_headers: request
-                    .request_headers
-                    .into_iter()
-                    .map(|header| Header::new(header.name.0, header.value.0))
-                    .collect::<Vec<_>>()
-                    .into(),
-                request_body: request.request_body,
-                cache_mode: request.cache_mode.0,
-                network_isolation_key,
-                include_credentials: request.include_credentials,
-                same_site_context,
-                transfer_lease,
-                address_selection_hint: request.address_selection_hint,
-                notify_on_cache_miss: request.notify_on_cache_miss,
-                originating_page_id: Some(request.originating_page_id),
-                strict: false,
-                web_request: (!request.web_request_type.0.is_empty()).then_some(WebRequestHints {
-                    resource_type: request.web_request_type.0,
-                    document_url: request.web_request_document_url,
-                    document_id: request
-                        .web_request_document_namespace_id
-                        .zip(request.web_request_document_local_id),
-                    chain_id: request.web_request_chain_id,
-                    allows_http_authentication: request.allows_http_authentication,
-                }),
-            },
+    fn grant_site(&self, client: &Client, site: RequestServer_SiteGrant) {
+        if client.site_binding != RequestServer_SiteBinding::Bound
+            || !self.process_keeps_responses_under(&site.top_level_site)
+        {
+            return;
+        }
+        let connections = self.connections_for_site(&site.top_level_site, client.is_private);
+        if connections.is_none() {
+            ak::warnln!("RequestServer: Failed to create the site's multi handles, using the client's own");
+        }
+        client.bind_to_site(
+            site.top_level_site,
+            connections,
+            site.frame_site,
+            site.may_be_without_cross_site_ancestor,
+            site.may_be_same_site,
         );
-        self.keep_request(client, request_id, fetch);
-    }
-
-    /// Starts a request that carries a secret of the browser's own, such as a sync token.
-    fn start_strict_request(
-        self: &Rc<Self>,
-        client: &Rc<Client>,
-        request: request_server::messages::StartStrictRequest,
-    ) {
-        let request_id = request.request_id;
-        self.event_loop_watch.note_event_tick("ipc-start-strict-request");
-
-        // Strict requests are for the browser's own secrets, so pages can't make them.
-        if client.site_binding != RequestServer_SiteBinding::Unrestricted {
-            client.did_misbehave("strict request by a bound client");
-            return;
-        }
-        if self.is_live_request_id(client, request_id) {
-            client.did_misbehave("reused live request ID");
-            return;
-        }
-        if !is_method(&request.method.0) || is_forbidden_method(&request.method.0) {
-            client.did_misbehave("invalid or forbidden request method");
-            return;
-        }
-        if !are_valid_headers(&request.request_headers) {
-            client.did_misbehave("invalid request header");
-            return;
-        }
-
-        // Only TLS protects the secret, apart from on this machine.
-        let Some(url) = parse_url(&request.url).filter(is_fetchable_url).filter(is_strict_url) else {
-            client.post(failed_request(request_id, Requests_NetworkError::MalformedUrl));
-            return;
-        };
-
-        let fetch = Request::fetch(
-            self,
-            client,
-            FetchParameters {
-                request_id,
-                url,
-                wire_url: request.url,
-                method: request.method.0,
-                request_headers: request
-                    .request_headers
-                    .into_iter()
-                    .map(|header| Header::new(header.name.0, header.value.0))
-                    .collect::<Vec<_>>()
-                    .into(),
-                request_body: request.request_body,
-                cache_mode: CacheMode::NoStore,
-                network_isolation_key: None,
-                include_credentials: HTTP_Cookie_IncludeCredentials::No,
-                same_site_context: CROSS_SITE_CONTEXT,
-                transfer_lease: None,
-                address_selection_hint: None,
-                notify_on_cache_miss: false,
-                originating_page_id: None,
-                strict: true,
-                web_request: None,
-            },
-        );
-        self.keep_request(client, request_id, fetch);
-    }
-
-    /// Hands a request that has a transfer lease to the client that asks for it, if that client may have it.
-    fn adopt_request(&self, client: &Rc<Client>, request: &request_server::messages::AdoptRequest) {
-        let target_request_id = request.target_request_id;
-        if self.is_live_request_id(client, target_request_id) {
-            client.did_misbehave("reused live request ID");
-            return;
-        }
-
-        let key = (request.source_client_id, request.source_request_id);
-
-        let adopt = || {
-            let (owner, current_request_id, adopter_client_id) = {
-                let leases = self.transfer_leases.borrow();
-                let lease = leases.get(&key)?;
-                (lease.owner.clone(), lease.request_id, lease.adopter_client_id)
-            };
-
-            // The UI process adopts from the owner it names, or from the lease's owner when it names the client it
-            // designated, which has not adopted it. A bound client adopts only what it was designated for.
-            let may_adopt = if client.site_binding == RequestServer_SiteBinding::Unrestricted {
-                request.owner_client_id.is_some_and(|owner_client_id| {
-                    owner_client_id == owner.id || adopter_client_id == Some(owner_client_id)
-                })
-            } else {
-                adopter_client_id == Some(client.id)
-            };
-            if !may_adopt {
-                return None;
-            }
-
-            let adopted_request = owner.requests.borrow().get(&current_request_id).cloned()?;
-            let is_complete = {
-                let mut adopted_request = adopted_request.borrow_mut();
-                if adopted_request.transfer_lease() != Some(key) {
-                    return None;
-                }
-
-                let transfer_lease_to_preserve = request.preserve_transfer_lease.then_some(key);
-                if let Err(error) =
-                    adopted_request.transfer_to_client(client, target_request_id, transfer_lease_to_preserve)
-                {
-                    ak::warnln!(
-                        "RequestServer: Failed to transfer request {} from client {} to client {}: {error}",
-                        request.source_request_id,
-                        request.source_client_id,
-                        client.id
-                    );
-                    return None;
-                }
-                adopted_request.is_complete()
-            };
-
-            owner.requests.borrow_mut().remove(&current_request_id);
-            client.requests.borrow_mut().insert(target_request_id, adopted_request);
-
-            {
-                let mut leases = self.transfer_leases.borrow_mut();
-                if request.preserve_transfer_lease {
-                    if let Some(lease) = leases.get_mut(&key) {
-                        lease.owner = client.clone();
-                        lease.request_id = target_request_id;
-                        lease.adopter_client_id = None;
-                    }
-                } else {
-                    leases.remove(&key);
-                }
-            }
-
-            if is_complete && !request.preserve_transfer_lease {
-                client.remove_completed_request_later(target_request_id, RequestServer_RequestType::Fetch);
-            }
-            Some(())
-        };
-
-        if adopt().is_none() {
-            client.post(failed_request(target_request_id, Requests_NetworkError::Unknown));
-        }
-    }
-
-    /// Picks a random ID for a new client. The UI process tells the clients of all of its RequestServers apart by ID,
-    /// so the IDs have to be unlikely to collide across processes.
-    fn allocate_client_id(&self) -> i32 {
-        loop {
-            let mut bytes = [0; 4];
-            getrandom::fill(&mut bytes).expect("the system has random bytes to give");
-            let client_id = i32::from_ne_bytes(bytes) & i32::MAX;
-            if client_id != 0 && !self.clients.borrow().contains_key(&client_id) {
-                return client_id;
-            }
-        }
     }
 
     /// Drops a client whose connection is over. The UI process is told once the `Client` itself is dropped, which is
@@ -1696,7 +1803,6 @@ impl Server {
             !Rc::ptr_eq(&lease.owner, &client)
         });
 
-        // NB: Requests that other clients adopted still run in this client's multi handle, and keep the client alive.
         let requests = std::mem::take(&mut *client.requests.borrow_mut());
         for request in requests.values() {
             // NB: A request that another client adopted goes on.
@@ -1708,26 +1814,19 @@ impl Server {
         let revalidation_requests = std::mem::take(&mut *client.revalidation_requests.borrow_mut());
         drop(revalidation_requests);
         // NB: The extensions that saw the request of a WebSocket that did not connect yet learn that it stopped.
-        client.pending_websockets.borrow_mut().clear();
         client.stop_lookup_web_requests(self);
-        let waiting_websockets: Vec<u64> = client
-            .websocket_cookie_requests
-            .borrow()
-            .keys()
-            .chain(client.websocket_web_requests.borrow().keys())
-            .copied()
-            .collect();
+        let waiting_websockets: Vec<_> = client.pending_websockets.borrow().keys().copied().collect();
         for websocket_id in waiting_websockets {
             client.forget_websocket_before_connecting(self, websocket_id);
         }
+        client.pending_websockets.borrow_mut().clear();
         let websockets = std::mem::take(&mut *client.websockets.borrow_mut());
         for websocket in websockets.values() {
             websocket.stop_web_request();
         }
         drop(websockets);
         client.cancel_aia_fetches(self);
-        client.pending_known_hsts_host_lookups.borrow_mut().clear();
-        client.transport.close();
+        client.connection.close();
 
         if client.is_private {
             self.private_client_count.set(self.private_client_count.get() - 1);
@@ -1806,35 +1905,44 @@ impl Server {
         }
     }
 
-    /// Asks the UI process to look a name up with the system resolver. Returns the ID of the lookup and a receiver for
-    /// its addresses and canonical name (`None` if the lookup failed), or `None` if the UI process is gone.
     pub fn resolve_with_system_resolver(
         &self,
         host: &str,
         ipv6: bool,
-    ) -> Option<(u64, oneshot::Receiver<Option<SystemResolution>>)> {
-        let resolution_id = self
-            .next_system_resolution_id
-            .replace(self.next_system_resolution_id.get() + 1);
-
-        let is_sent = self.post_to_control(request_server_control_client::messages::ResolveHostWithSystemResolver {
-            resolution_id,
+    ) -> Option<oneshot::Receiver<Option<SystemResolution>>> {
+        let (sender, receiver) = oneshot::channel();
+        let request = request_server_control_client::messages::ResolveHostWithSystemResolver {
             host: ByteString(host.as_bytes().to_vec()),
             ipv6,
-        });
-        if !is_sent {
-            return None;
-        }
-
-        let (sender, receiver) = oneshot::channel();
-        self.system_resolutions.borrow_mut().insert(resolution_id, sender);
-        Some((resolution_id, receiver))
-    }
-
-    pub fn cancel_system_resolution(&self, resolution_id: u64) {
-        if self.system_resolutions.borrow_mut().remove(&resolution_id).is_some() {
-            self.cancelled_system_resolutions.borrow_mut().insert(resolution_id);
-        }
+        };
+        self.control
+            .call(request, move |response| {
+                let Ok(resolved) = response else { return };
+                if sender.is_closed() {
+                    return;
+                }
+                let addresses = resolved.addresses.map(|addresses| {
+                    addresses
+                        .into_iter()
+                        .filter_map(|address| {
+                            let address = String::from_utf8_lossy(&address.0);
+                            let parsed = address.parse().ok();
+                            if parsed.is_none() {
+                                ak::warnln!("RequestServer: Ignoring invalid system resolver address: {address}");
+                            }
+                            parsed
+                        })
+                        .collect()
+                });
+                // NB: A host name is at most 253 characters long.
+                let canonical_name = resolved
+                    .canonical_name
+                    .and_then(|name| String::from_utf8(name.0).ok())
+                    .filter(|name| !name.is_empty() && name.len() <= 253);
+                let _ = sender.send(addresses.map(|addresses| (addresses, canonical_name)));
+            })
+            .ok()?;
+        Some(receiver)
     }
 }
 
@@ -1873,21 +1981,26 @@ pub async fn run(control: Transport, options: Options) {
     const _: () = assert!(MAX_MESSAGE_ATTACHMENT_COUNT > 2);
 
     let (arrivals, mut received_arrivals) = unbounded_channel();
-    let control = Arc::new(control);
-    listen_for_arrivals(&control, arrivals.clone(), None);
+    let (control, mut control_dispatcher) = Connection::new(control, {
+        let arrivals = arrivals.clone();
+        move |arrival| {
+            let _ = arrivals.send(Incoming::Control(arrival));
+        }
+    });
 
     let mut dns_settings = DnsSettings::default();
     if options.is_test_mode {
         dns_settings.loopback_domains.push("test".to_owned());
     }
 
-    let server = Rc::new_cyclic(|this| Server {
+    let mut server = Rc::new_cyclic(|this| Server {
         control,
         is_control_open: Cell::new(true),
         arrivals,
         options,
         this: this.clone(),
         process_top_level_site: RefCell::default(),
+        site_connections: RefCell::default(),
         disk_cache_size_report_timer: RefCell::default(),
         network_usage: NetworkUsageMonitor::default(),
         performance_timer: RefCell::default(),
@@ -1896,14 +2009,11 @@ pub async fn run(control: Transport, options: Options) {
         transfer_leases: RefCell::default(),
         transfers: RefCell::default(),
         event_loop_watch: Rc::default(),
-        next_cookie_request_id: Cell::new(0),
         web_request_interception: Cell::new(WebRequestInterception::default()),
+        observed_urls: RefCell::new(None),
         request_body_urls: RefCell::new(None),
         next_web_request_id: Cell::new(0),
-        web_requests_awaiting_decision: RefCell::new(HashMap::new()),
-        pending_response_body_filters: RefCell::default(),
         response_body_filters: RefCell::default(),
-        next_response_storage_request_id: Cell::new(0),
         proxy_configuration: RefCell::default(),
         proxy_resolve_entries: RefCell::default(),
         system_resolver: RefCell::default(),
@@ -1912,9 +2022,6 @@ pub async fn run(control: Transport, options: Options) {
         dns_settings: RefCell::new(dns_settings),
         default_resolver: RefCell::default(),
         private_resolver: RefCell::default(),
-        system_resolutions: RefCell::default(),
-        cancelled_system_resolutions: RefCell::default(),
-        next_system_resolution_id: Cell::new(0),
     });
 
     if let Some(disk_cache) = &server.options.disk_cache {
@@ -1951,69 +2058,27 @@ pub async fn run(control: Transport, options: Options) {
 
     let mut asked_to_quit = std::pin::pin!(wait_until_asked_to_quit());
 
-    let mut taken_messages: HashMap<Option<i32>, TakenMessages> = HashMap::new();
-
     // NB: The service outlives the UI process's connection to it for as long as it has clients.
-    while server.is_control_open.get() || !server.clients.borrow().is_empty() {
+    while server.has_control_connection() || !server.clients.borrow().is_empty() {
         let arrival = tokio::select! {
             arrival = received_arrivals.recv() => arrival,
             () = &mut asked_to_quit => None,
         };
-        let Some(arrival) = arrival else {
-            break;
-        };
-
-        let Some(client_id) = arrival.client_id else {
-            for _ in 0..arrival.message_count {
-                let Some(message) = taken_messages.entry(None).or_default().next(&server.control) else {
-                    break;
-                };
-                let Some(message) = decode_message(&server.control, message, request_server_control::Message::decode)
-                else {
-                    // NB: The connection is closed over a message that cannot be read, so the ones after it are not
-                    //     acted on either.
-                    taken_messages.remove(&None);
-                    break;
-                };
-                server.handle_control_message(message);
+        match arrival {
+            Some(Incoming::Control(arrival)) => {
+                control_dispatcher.dispatch(arrival, &mut server);
             }
-            if arrival.is_over {
-                taken_messages.remove(&None);
-                server.is_control_open.set(false);
-                server.disconnect_response_body_filters();
-                server.set_performance_monitor_enabled(false);
-                // Lookups that are still waiting on the UI process will never be answered.
-                server.system_resolutions.borrow_mut().clear();
+            Some(Incoming::Client(client_id, arrival)) => {
+                let client = server.clients.borrow().get(&client_id).cloned();
+                if let Some(client) = client {
+                    let mut handler = ClientHandler {
+                        server: server.clone(),
+                        client: client.clone(),
+                    };
+                    client.dispatcher.borrow_mut().dispatch(arrival, &mut handler);
+                }
             }
-            continue;
-        };
-
-        for _ in 0..arrival.message_count {
-            // NB: Handling a message may disconnect its client, in which case the rest of its messages are dropped.
-            let client = server.clients.borrow().get(&client_id).cloned();
-            let Some(client) = client else {
-                break;
-            };
-            let Some(message) = taken_messages
-                .entry(Some(client_id))
-                .or_default()
-                .next(&client.transport)
-            else {
-                break;
-            };
-            match decode_message(&client.transport, message, request_server::Message::decode) {
-                Some(message) => server.handle_client_message(client.clone(), message),
-                None => client.has_misbehaved.set(true),
-            }
-            if client.has_misbehaved.get() {
-                taken_messages.remove(&Some(client_id));
-                server.client_disconnected(client_id);
-                break;
-            }
-        }
-        if arrival.is_over {
-            taken_messages.remove(&Some(client_id));
-            server.client_disconnected(client_id);
+            None => break,
         }
     }
 

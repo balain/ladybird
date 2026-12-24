@@ -23,12 +23,12 @@ use crate::css::value_codes::VALUE_TYPE_LENGTH;
 use crate::dom::element::Element;
 use crate::dom::element_steps::ElementSteps;
 use crate::dom::element_steps::PresentationalHints;
+use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::integer_digits_value;
 use crate::html::microsyntaxes::is_ascii_digit;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attributes;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::in_quirks_mode;
 use crate::html::presentational_hints::keyword_value;
 
@@ -52,6 +52,8 @@ fn mathml_element_is_presentational_hint(element: Element<'_>, name: usize) -> b
 pub(crate) const MATHML_ELEMENT: ElementSteps = ElementSteps {
     is_presentational_hint: Some(mathml_element_is_presentational_hint),
     presentational_hints: Some(mathml_element_presentational_hints),
+    attribute_change_steps: Some(super::attribute_change_steps),
+    insertion_steps: Some(html_or_svg_element::insertion_steps),
     ..ElementSteps::NONE
 };
 
@@ -78,9 +80,9 @@ fn mathml_element_presentational_hints(element: Element<'_>, hints: &mut Present
             // user agent is expected to treat the attribute as a presentational hint setting the element's direction
             // property to the corresponding value. More precisely, an ASCII case-insensitive match to rtl is mapped to
             // rtl while an ASCII case-insensitive match to ltr is mapped to ltr.
-            if equals_ignoring_case(value, "ltr") {
+            if value.eq_ignore_ascii_case("ltr") {
                 hints.set(property_id::DIRECTION, keyword_value(keyword::LTR));
-            } else if equals_ignoring_case(value, "rtl") {
+            } else if value.eq_ignore_ascii_case("rtl") {
                 hints.set(property_id::DIRECTION, keyword_value(keyword::RTL));
             }
         } else if name == ak::fly_string_raw!("mathcolor") || name == ak::fly_string_raw!("mathbackground") {
@@ -122,9 +124,9 @@ fn mathml_element_presentational_hints(element: Element<'_>, hints: &mut Present
             // is expected to treat the attribute as a presentational hint setting the element's math-style property to
             // the corresponding value. More precisely, an ASCII case-insensitive match to true is mapped to normal while
             // an ASCII case-insensitive match to false is mapped to compact.
-            if equals_ignoring_case(value, "true") {
+            if value.eq_ignore_ascii_case("true") {
                 hints.set(property_id::MATH_STYLE, keyword_value(keyword::NORMAL));
-            } else if equals_ignoring_case(value, "false") {
+            } else if value.eq_ignore_ascii_case("false") {
                 hints.set(property_id::MATH_STYLE, keyword_value(keyword::COMPACT));
             }
         } else if name == ak::fly_string_raw!("scriptlevel") {
@@ -169,7 +171,7 @@ pub(crate) const MI: ElementSteps = ElementSteps {
         mathml_element_is_presentational_hint(element, name) || name == ak::fly_string_raw!("mathvariant")
     }),
     presentational_hints: Some(mi_presentational_hints),
-    ..ElementSteps::NONE
+    ..MATHML_ELEMENT
 };
 
 fn mi_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
@@ -179,7 +181,7 @@ fn mi_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
     // agent is expected to treat the attribute as a presentational hint setting the element's text-transform property
     // to none. Otherwise it has no effects.
     if attribute(element, ak::fly_string_raw!("mathvariant"))
-        .is_some_and(|mathvariant| equals_ignoring_case(mathvariant.units(), "normal"))
+        .is_some_and(|mathvariant| mathvariant.units().eq_ignore_ascii_case("normal"))
     {
         hints.set(property_id::TEXT_TRANSFORM, keyword_value(keyword::NONE));
     }
@@ -194,7 +196,7 @@ pub(crate) const MSPACE: ElementSteps = ElementSteps {
             )
     }),
     presentational_hints: Some(mspace_presentational_hints),
-    ..ElementSteps::NONE
+    ..MATHML_ELEMENT
 };
 
 fn mspace_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {

@@ -9,6 +9,7 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -43,6 +44,17 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
     virtual Optional<URL::Origin> top_level_origin() const = 0;
 
+    virtual bool is_secure_context() const = 0;
+    virtual bool has_cross_site_ancestor() const = 0;
+    virtual URL::Origin site_for_cookies() const = 0;
+    virtual Web::MixedContent::ProhibitsMixedSecurityContexts prohibits_mixed_security_contexts() const = 0;
+
+    // Whether the environment is one of a page that the browser made itself.
+    virtual bool is_part_of_the_browser() const = 0;
+
+    // The settings that a worker or a service worker job takes from this environment.
+    virtual Web::HTML::SerializedEnvironmentSettingsObject serialize(Web::HTML::HostedEnvironmentSettings const&) const = 0;
+
     bool may_use_cookies_of(URL::URL const&) const;
 
 protected:
@@ -63,6 +75,12 @@ public:
     virtual Optional<URL::URL> creation_url() const override;
     virtual Optional<URL::URL> top_level_creation_url() const override { return m_top_level_creation_url; }
     virtual Optional<URL::Origin> top_level_origin() const override;
+    virtual bool is_secure_context() const override;
+    virtual bool has_cross_site_ancestor() const override;
+    virtual URL::Origin site_for_cookies() const override;
+    virtual Web::MixedContent::ProhibitsMixedSecurityContexts prohibits_mixed_security_contexts() const override;
+    virtual bool is_part_of_the_browser() const override;
+    virtual Web::HTML::SerializedEnvironmentSettingsObject serialize(Web::HTML::HostedEnvironmentSettings const&) const override;
 
 private:
     CanonicalWindow& m_window;
@@ -72,16 +90,30 @@ private:
 // https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers
 class WEBVIEW_API CanonicalWorkerEnvironmentSettingsObject final : public CanonicalEnvironmentSettingsObject {
 public:
-    CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
+    struct Records {
+        URL::Origin origin;
+        URL::URL creation_url;
+        Optional<URL::Origin> top_level_origin;
+        bool has_cross_site_ancestor { false };
+        bool is_secure_context { false };
+        bool is_part_of_the_browser { false };
+        Web::MixedContent::ProhibitsMixedSecurityContexts prohibits_mixed_security_contexts { Web::MixedContent::ProhibitsMixedSecurityContexts::ProhibitsMixedSecurityContexts };
+        URL::Origin site_for_cookies;
+    };
+    CanonicalWorkerEnvironmentSettingsObject(Records, Web::HTML::EnvironmentId id);
 
     virtual URL::Origin const& origin() const override { return m_origin; }
     virtual Optional<URL::URL> creation_url() const override { return m_creation_url; }
     virtual Optional<URL::URL> top_level_creation_url() const override { return {}; }
     void set_creation_url(URL::URL url) { m_creation_url = move(url); }
     virtual Optional<URL::Origin> top_level_origin() const override { return m_top_level_origin; }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-has-cross-site-ancestor
-    bool has_cross_site_ancestor() const { return m_has_cross_site_ancestor; }
+    // NB: A worker is a secure context if the first of its owners is.
+    virtual bool is_secure_context() const override { return m_is_secure_context; }
+    virtual bool has_cross_site_ancestor() const override { return m_has_cross_site_ancestor; }
+    virtual URL::Origin site_for_cookies() const override { return m_site_for_cookies; }
+    virtual Web::MixedContent::ProhibitsMixedSecurityContexts prohibits_mixed_security_contexts() const override { return m_prohibits_mixed_security_contexts; }
+    virtual bool is_part_of_the_browser() const override { return m_is_part_of_the_browser; }
+    virtual Web::HTML::SerializedEnvironmentSettingsObject serialize(Web::HTML::HostedEnvironmentSettings const&) const override;
 
     // The id of the environment settings object that started the worker, which is the client of the request for the
     // worker's script.
@@ -90,10 +122,14 @@ public:
 
 private:
     URL::Origin m_origin;
-    Optional<URL::URL> m_creation_url;
+    URL::URL m_creation_url;
     Optional<Web::HTML::EnvironmentId> m_outside_settings_id;
     Optional<URL::Origin> m_top_level_origin;
     bool m_has_cross_site_ancestor { false };
+    bool m_is_secure_context { false };
+    bool m_is_part_of_the_browser { false };
+    Web::MixedContent::ProhibitsMixedSecurityContexts m_prohibits_mixed_security_contexts;
+    URL::Origin m_site_for_cookies;
 };
 
 // The serialized site of the environment's top-level origin, by which its network state is partitioned, or nothing if

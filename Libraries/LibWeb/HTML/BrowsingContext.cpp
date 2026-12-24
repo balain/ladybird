@@ -106,12 +106,24 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // 6. Let sandboxFlags be the result of determining the creation sandboxing flags given browsingContext and embedder.
     auto sandbox_flags = determine_the_creation_sandboxing_flags(*browsing_context, embedder);
 
+    // NB: The Hub derives the nonce of a child navigable's new opaque origin and the ID of its window's environment from
+    //     the document's ID, as it hears of the document only once it is created.
+    auto new_document_id = document_id.has_value() ? *document_id : page->client().allocate_cross_process_id();
+    if (embedder && !environment_id.has_value())
+        environment_id = page->client().derive_environment_id(new_document_id);
+
+    Optional<URL::Origin::OpaqueData::Nonce> sandboxed_origin_nonce;
+    if (embedder && !determined_origin.has_value())
+        sandboxed_origin_nonce = page->client().derive_sandboxed_origin_nonce(new_document_id);
+
     // 7. Let origin be the result of determining the origin given about:blank, sandboxFlags, and creatorOrigin.
-    // NB: The UI process determined the origin of a document it held first.
-    auto origin = determined_origin.has_value() ? determined_origin.release_value() : determine_the_origin(URL::about_blank(), sandbox_flags, creator_origin);
+    // NB: The Hub may have already determined the origin.
+    auto origin = determined_origin.has_value()
+        ? determined_origin.release_value()
+        : determine_the_origin(URL::about_blank(), sandbox_flags, creator_origin, sandboxed_origin_nonce);
 
     // 8. Let permissionsPolicy be the result of creating a permissions policy given embedder and origin. [PERMISSIONSPOLICY]
-    auto permissions_policy = NavigableContainer::create_a_permissions_policy(as_if<NavigableContainer>(embedder.ptr()), origin);
+    auto permissions_policy = create_a_permissions_policy(as_if<NavigableContainer>(embedder.ptr()), origin);
 
     // 9. Let agent be the result of obtaining a similar-origin window agent given origin, group, and false.
     // NB: The UI process obtains the agent. For creator's origin, that is creator's agent. Any other origin is a new
@@ -139,8 +151,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
             return relevant_settings_object(*embedder).top_level_creation_url.value();
 
         // 2. If creator is non-null, then return creator's relevant settings object's top-level creation URL.
-        if (creator)
-            return creator->relevant_settings_object().top_level_creation_url.value();
+        // AD-HOC: A popup does not take its creator's top-level creation URL: https://github.com/whatwg/html/pull/13110
 
         // 3. Return about:blank.
         return URL::about_blank();
@@ -181,12 +192,12 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
         as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).cross_origin_isolated_capability());
 
     // 15. Let document be a new Document, with:
-    auto document = HTML::HTMLDocument::create(page, *window);
+    auto document = DOM::Document::create<HTMLDocument>(page, *window);
 
     // Non-standard
     window->set_associated_document(*document);
     document->set_window(*window);
-    document->set_id(document_id.has_value() ? *document_id : page->client().allocate_cross_process_id());
+    document->set_id(new_document_id);
 
     // type: "html"
     document->set_document_type(DOM::Document::Type::HTML);
@@ -231,8 +242,19 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and iframeReferrerPolicy.
-    document->set_internal_ancestor_origin_objects_list(document->internal_ancestor_origin_objects_list_creation_steps(iframe_referrer_policy, embedder));
-    document->set_internal_ancestor_origin_objects_list_iframe_referrer_policy(iframe_referrer_policy);
+    // NB: embedder's node document is document's container document.
+    if (embedder) {
+        auto& container_document = embedder->document();
+        VERIFY(container_document.is_fully_active());
+
+        // AD-HOC: A document that was not created in a browsing context, such as the document of an SVG image, has no
+        //         list. We treat it as a document without ancestors.
+        document->set_container_document_origins(DOM::ContainerDocumentOrigins {
+            .origin = container_document.origin(),
+            .internal_ancestor_origin_objects_list = container_document.internal_ancestor_origin_objects_list().value_or({}),
+        });
+    }
+    document->set_internal_ancestor_origin_objects_list(DOM::internal_ancestor_origin_objects_list_creation_steps(document->origin(), document->container_document_origins(), iframe_referrer_policy));
 
     // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given document.
     document->set_ancestor_origins_list(document->ancestor_origins_list_creation_steps());
@@ -473,10 +495,8 @@ SandboxingFlagSet determine_the_creation_sandboxing_flags(BrowsingContext const&
         sandboxing_flags |= browsing_context.popup_sandboxing_flag_set();
     } else {
         // - If embedder is an element, then: the flags set on embedder's iframe sandboxing flag set.
-        if (is<HTMLIFrameElement>(embedder.ptr())) {
-            auto const& iframe_element = static_cast<HTMLIFrameElement const&>(*embedder);
-            sandboxing_flags |= iframe_element.iframe_sandboxing_flag_set();
-        }
+        if (auto const* iframe = as_if<HTMLIFrameElement>(*embedder))
+            sandboxing_flags |= iframe_sandboxing_flag_set(*iframe);
 
         // - If embedder is an element, then: the flags set on embedder's node document's active sandboxing flag set.
         sandboxing_flags |= embedder->document().active_sandboxing_flag_set();

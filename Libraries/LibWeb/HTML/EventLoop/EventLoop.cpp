@@ -16,7 +16,6 @@
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Document.h>
@@ -27,7 +26,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -36,7 +35,6 @@
 #include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/HighResolutionTime/Performance.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/Node.h>
@@ -55,6 +53,12 @@
 namespace Web::HTML {
 
 extern "C" {
+// Called by Bindings/Rust/src/html/event_loop.rs.
+EventLoop* web_html_responsible_event_loop(EnvironmentSettingsObject&);
+bool web_html_event_loop_execution_paused(EventLoop&);
+void web_html_event_loop_remove_all_tasks(EventLoop&);
+void web_html_event_loop_discard_further_tasks(EventLoop&);
+void web_html_event_loop_destroy_once_script_has_finished(EventLoop&);
 // Defined in Bindings/Rust/src/html/microtask_queue.rs.
 void web_html_set_aside_the_javascript_execution_context_stack();
 void web_html_restore_the_javascript_execution_context_stack();
@@ -598,7 +602,7 @@ void EventLoop::process_input_events() const
             if (auto const* mouse_event = event.event.get_pointer<Web::MouseEvent>(); mouse_event && (!mouse_event->pointer_data.ptr() || mouse_event->pointer_data.ptr()->pointer_type == PointerType::Mouse)) {
                 auto document = root->active_document();
                 auto* arena = document ? document->layout_node_arena_if_created() : nullptr;
-                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id);
+                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id, mouse_event->type == Web::MouseEvent::Type::MouseWheel);
                 // A move with a button held is a drag's, whose script hears every move: it is handled, as outdated.
                 if (input_is_outdated && mouse_event->buttons == 0 && first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseLeave)) {
                     finish_handling_coalesced_input_events(event);
@@ -619,15 +623,15 @@ void EventLoop::process_input_events() const
                 [&](Web::KeyEvent const& key_event) {
                     switch (key_event.type) {
                     case Web::KeyEvent::Type::KeyDown:
-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key, key_event.unmodified_key);
+                        return page.handle_keydown(key_event);
                     case Web::KeyEvent::Type::KeyUp:
-                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key, key_event.unmodified_key);
+                        return page.handle_keyup(key_event);
                     }
                     VERIFY_NOT_REACHED();
                 },
                 [&](Web::MouseEvent const& mouse_event) {
                     if (auto* pointer = mouse_event.pointer_data.ptr(); pointer && pointer->pointer_type != PointerType::Mouse)
-                        return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), &remote_target);
+                        return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), remote_target);
                     // NB: The event of a lock that ended before the UI heard of it is not where the pointer is. The
                     //     release of a button is the exception: the page would otherwise keep a press that never ends.
                     //     The UI sends it from where the pointer was locked, which is where the cursor shows again.
@@ -652,11 +656,7 @@ void EventLoop::process_input_events() const
                     case Web::MouseEvent::Type::MouseCancel:
                         return page.handle_mousecancel(*root);
                     case Web::MouseEvent::Type::MouseWheel:
-                        if (mouse_event.async_scroll_performed_default_action) {
-                            dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Main thread handling DOM wheel after async default action");
-                            return page.handle_mousewheel(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.wheel_delta_x, mouse_event.wheel_delta_y, mouse_event.wheel_tick_120ths_x, mouse_event.wheel_tick_120ths_y, mouse_event.wheel_delta_precision, mouse_event.scroll_gesture_phase, true, nullptr, &remote_target, mouse_event.wheel_gesture_mark);
-                        }
-                        return page.handle_mousewheel(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.wheel_delta_x, mouse_event.wheel_delta_y, mouse_event.wheel_tick_120ths_x, mouse_event.wheel_tick_120ths_y, mouse_event.wheel_delta_precision, mouse_event.scroll_gesture_phase, false, nullptr, &remote_target, mouse_event.wheel_gesture_mark);
+                        return page.handle_mousewheel(*root, mouse_event, nullptr, &remote_target);
                     }
                     VERIFY_NOT_REACHED();
                 },
@@ -866,7 +866,11 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     return HeldTasks::None;
 }
 
-static void update_style_and_layout_for_rendering(DOM::Document&, u64 update_serial);
+enum class SkipsRowsEnrolledSinceLastRecord : bool {
+    No,
+    Yes,
+};
+static void update_style_and_layout_for_rendering(DOM::Document&, u64 update_serial, SkipsRowsEnrolledSinceLastRecord = SkipsRowsEnrolledSinceLastRecord::No);
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
 // NB: The documents step 3 of update the rendering keeps.
@@ -995,7 +999,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         if (owed.pointer.has_value())
             owed.navigable->event_handler().update_hover_at(owed.navigable->page().device_to_css_point(*owed.pointer), hover_target);
         else
-            owed.navigable->event_handler().handle_mouseleave();
+            owed.navigable->event_handler().handle_mouse_input({ .type = MouseInput::Type::Leave });
     }
     // AD-HOC: A hover left stale between the tasks, as the style or layout it reads was pending, follows now. The
     //         update brings the style and layout up to date next, so the hover may bring them up to date first.
@@ -1089,13 +1093,13 @@ void EventLoop::update_the_rendering()
             && !document->has_intersection_observers()
             && !document->has_resize_observers()
             && !document->needs_media_query_list_evaluation()
-            && !document->has_resize_steps_to_run();
+            && !DOM::RustFFI::rust_dom_has_resize_steps_to_run(document);
     });
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
 
     // AD-HOC: A style sheet link only holds the first rendering of its document, see
-    //         HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    //         stylesheet_linked_resource_fetch_setup_steps() in Rust/src/html/link.rs.
     for (auto& document : docs)
         document->set_has_been_rendered();
 
@@ -1110,7 +1114,7 @@ void EventLoop::update_the_rendering()
 
     // 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
     for (auto& document : docs) {
-        document->run_the_resize_steps();
+        DOM::RustFFI::rust_dom_run_the_resize_steps(document);
     }
 
     // 9. For each doc of docs, run the scroll steps for doc. [CSSOMVIEW]
@@ -1118,9 +1122,9 @@ void EventLoop::update_the_rendering()
         if (auto navigable = document->navigable())
             navigable->run_scrolls_for_rendering_update();
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
-        //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
+        //         at reveal_cursor_if_pending() in Rust/src/html/text_control.rs.
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
-            text_control->reveal_cursor_if_pending();
+            DOM::RustFFI::rust_html_text_control_reveal_cursor_if_pending(text_control);
         document->run_the_scroll_steps(frame_timestamp);
     }
 
@@ -1218,6 +1222,10 @@ void EventLoop::update_the_rendering()
                     flies = document.let_layout_fly(blocker);
                 }
                 if (flies) {
+                    // NB: Script runs beside the update from here on, and the rows its style changes enroll to
+                    //     remember their size wait for the next update to record it.
+                    if (auto* layout_node_arena = document.layout_node_arena_if_created())
+                        Layout::RustFFI::render_state_note_rendering_update_flies(layout_node_arena->host());
                     // The rendering task ends here: a rendering opportunity meanwhile queues the next one, which keeps
                     // its place in the queue until this update has finished.
                     m_running_rendering_task = false;
@@ -1247,15 +1255,16 @@ void EventLoop::update_whether_font_face_sets_are_pending_on_the_environment(Vec
         // - the document has pending stylesheet requests
         // - the document has pending layout operations which might cause the user agent to request a font, or which depend on recently-loaded fonts
         TemporaryExecutionContext context(document->relevant_settings_object(), TemporaryExecutionContext::CallbacksEnabled::Yes);
-        document->fonts()->set_is_pending_on_the_environment(document->readiness() == DocumentReadyState::Loading
-            || document->has_pending_style_sheet_requests()
-            || (taken_layout == TakenLayout::UpToDate && !document->layout_is_up_to_date()));
+        CSS::web_css_font_computer_set_fonts_are_pending_on_the_environment(document->font_computer(),
+            document->readiness() == DocumentReadyState::Loading
+                || document->has_pending_style_sheet_requests()
+                || (taken_layout == TakenLayout::UpToDate && !document->layout_is_up_to_date()));
     }
 }
 
 // Step 16 of updating the rendering, for one doc of docs: its style and layout, and the resize observations they
 // answer.
-static void update_style_and_layout_for_rendering(DOM::Document& document, u64 update_serial)
+static void update_style_and_layout_for_rendering(DOM::Document& document, u64 update_serial, SkipsRowsEnrolledSinceLastRecord skips_rows_enrolled_since_last_record)
 {
     // 1. Let resizeObserverDepth be 0.
     size_t resize_observer_depth = 0;
@@ -1345,6 +1354,14 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
 
         // 5. Gather active resize observations at depth resizeObserverDepth for doc.
         document.gather_active_resize_observations_at_depth(resize_observer_depth, update_serial);
+
+        // https://drafts.csswg.org/css-sizing-4/#last-remembered
+        // At the time that ResizeObserver events are determined and delivered, elements with auto in
+        // contain-intrinsic-size record their last remembered size.
+        // NB: The sizes are recorded before any ResizeObserver callback runs, which may already make an element skip
+        //     its contents.
+        if (auto* layout_node_arena = document.layout_node_arena_if_created())
+            Layout::RustFFI::render_state_record_last_remembered_sizes(layout_node_arena->host(), skips_rows_enrolled_since_last_record == SkipsRowsEnrolledSinceLastRecord::Yes);
 
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
@@ -1511,7 +1528,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
         // AD-HOC: Nothing is painted for a document whose initial paint is deferred until its fonts load.
-        if (document->font_computer().should_defer_initial_paint())
+        if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             continue;
         web_rust_paint_timing_mark_paint_timing(*document);
     }
@@ -1548,11 +1565,11 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
     //         UI process routes input over the container's content navigable by. Report the rects of the containers
     //         in docs, whose layout is up to date along with that of every document above them.
-    for (auto* container : NavigableContainer::all_instances()) {
+    for (auto container : all_navigable_containers()) {
         if (any_of(docs, [&](auto const& document) { return document.ptr() == &container->document(); })) {
             // The container's box is the rendering update's own read of its document's render state.
             Layout::ForcedReadScope read { container->document() };
-            container->report_content_navigable_viewport_rect(read);
+            report_content_navigable_viewport_rect(*container, read);
         }
     }
 
@@ -1624,7 +1641,11 @@ void EventLoop::resume_rendering_update_in_flight()
     {
         TemporaryChange running { m_running_rendering_task, true };
         // The style and layout of the doc whose transaction flew take it in, waiting for it to land.
-        update_style_and_layout_for_rendering(update->document(), update->serial);
+        // NB: Script that ran beside the update ran after it, as far as the script can tell, so the elements its style
+        //     changes give auto in contain-intrinsic-size record their sizes in the next update, as resize observations
+        //     it makes are gathered there.
+        auto skips_rows_enrolled_since_last_record = update->ran_script_of_beside(update->document()) ? SkipsRowsEnrolledSinceLastRecord::Yes : SkipsRowsEnrolledSinceLastRecord::No;
+        update_style_and_layout_for_rendering(update->document(), update->serial, skips_rows_enrolled_since_last_record);
         update_the_rendering_after_style_and_layout(update->docs, update->frame_timestamp, update->serial, TakenLayout::UpToDate, update.ptr());
     }
     // What the steps asked for, an animation frame of a promise they resolved for one, asks for the next rendering
@@ -2046,7 +2067,7 @@ void EventLoop::add_stats(JsonObject& values) const
         available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
         document->style_scope().for_each_css_style_sheet([&](auto&) { ++style_sheets; });
-        font_faces += document->fonts()->set_size();
+        font_faces += CSS::web_css_font_computer_font_face_count(document->font_computer());
     }
     values.set("dom.documents"sv, m_documents.size());
     values.set("dom.destroyed_documents"sv, destroyed_documents);
@@ -2276,6 +2297,33 @@ void EventLoop::unpause(Badge<PauseHandle>, EnvironmentSettingsObject const& glo
 
     // FIXME: 5. Record pause duration given the duration from timeBeforePause to the current high resolution time given global.
     [[maybe_unused]] auto pause_duration = HighResolutionTime::current_high_resolution_time(global_settings_object) - time_before_pause;
+}
+
+EventLoop* web_html_responsible_event_loop(EnvironmentSettingsObject& settings_object)
+{
+    return &settings_object.responsible_event_loop();
+}
+
+bool web_html_event_loop_execution_paused(EventLoop& event_loop)
+{
+    return event_loop.execution_paused();
+}
+
+void web_html_event_loop_remove_all_tasks(EventLoop& event_loop)
+{
+    event_loop.task_queue().remove_tasks_matching([](HTML::Task const&) {
+        return true;
+    });
+}
+
+void web_html_event_loop_discard_further_tasks(EventLoop& event_loop)
+{
+    event_loop.task_queue().discard_further_tasks();
+}
+
+void web_html_event_loop_destroy_once_script_has_finished(EventLoop& event_loop)
+{
+    event_loop.destroy_once_script_has_finished();
 }
 
 }

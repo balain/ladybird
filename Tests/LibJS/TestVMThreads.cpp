@@ -12,6 +12,7 @@
 #include <AK/HashTable.h>
 #include <AK/StackInfo.h>
 #include <AK/Time.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibCore/Environment.h>
@@ -703,6 +704,26 @@ TEST_CASE(logging_an_exception_only_reads_its_message_with_a_running_context)
     });
 }
 
+TEST_CASE(json_stringify_releases_property_keys_when_the_shape_dies)
+{
+    run_on_vm_threads(1, [] {
+        auto vm = JS::VM::create();
+        vm->heap().set_incremental_sweep_enabled(false);
+        auto context = JS::create_simple_execution_context<JS::GlobalObject>(*vm);
+
+        // Form the key at runtime so the script does not retain it.
+        run_script(*vm, *context->realm(), R"(
+            JSON.stringify({ ["unused".repeat(3)]: 42 });
+        )"sv);
+        vm->heap().collect_garbage_without_scanning_the_stack();
+
+        // Interning the key uses this string's own storage only if the cache let it go.
+        auto key = Utf16String::from_utf8_without_validation("unusedunusedunused"sv);
+        (void)Utf16FlyString { key };
+        EXPECT(key.has_fly_string_storage());
+    });
+}
+
 TEST_CASE(dictionary_elements_distinguish_holes_from_undefined)
 {
     run_on_vm_threads(1, [] {
@@ -737,5 +758,29 @@ TEST_CASE(taking_the_first_dictionary_element_shifts_the_remaining_indices)
         object->indexed_take_first();
         EXPECT_EQ(object->indexed_array_like_size(), 1u);
         EXPECT(object->has_own_property(0u).release_value());
+    });
+}
+
+TEST_CASE(releasing_memory_drops_keys_from_an_unfinished_json_parse)
+{
+    run_on_vm_threads(1, [] {
+        auto vm = JS::VM::create();
+        auto context = JS::create_simple_execution_context<JS::GlobalObject>(*vm);
+
+        // A syntax error leaves the key in the parser's cache without creating an object that holds it.
+        run_script(*vm, *context->realm(), R"(
+            try { JSON.parse('{"temporary parse key": 1,'); } catch {}
+        )"sv);
+
+        auto key_is_interned = [] {
+            // Interning a fresh copy uses its own storage only if there is no existing entry for the key.
+            auto key = Utf16String::from_utf8_without_validation("temporary parse key"sv);
+            (void)Utf16FlyString { key };
+            return !key.has_fly_string_storage();
+        };
+        vm->heap().collect_garbage();
+        EXPECT(key_is_interned());
+        vm->heap().collect_garbage_and_return_memory_to_system();
+        EXPECT(!key_is_interned());
     });
 }

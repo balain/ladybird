@@ -8,17 +8,20 @@
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
-#include <LibGfx/Font/SharedFontProvider.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Platform/FontPlugin.h>
 
+TEST_CASE(a_process_without_fonts_has_no_fallback_fonts)
+{
+    EXPECT_EQ(Gfx::FontDatabase::fallback_typeface_count(), 0u);
+}
+
 TEST_CASE(default_font_is_the_bundled_font_without_installed_fonts)
 {
-    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::formatted("{}/Base/res", LADYBIRD_SOURCE_DIR))));
-    auto& provider = Gfx::FontDatabase::the().install_system_font_provider(MUST(Gfx::SharedFontProvider::create_empty(1, {})));
-    Web::Platform::FontPlugin font_plugin(false, &provider);
+    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(ByteString::formatted("{}/Base/res", LADYBIRD_SOURCE_DIR)));
+    Gfx::FontDatabase::install_fonts_of_this_process("resource://fonts"sv);
+    Web::Platform::FontPlugin::install(false);
 
-    auto font = font_plugin.default_font(12);
-    VERIFY(font);
+    auto font = Web::Platform::FontPlugin::default_font(12);
     EXPECT_EQ(font->family(), "SerenitySans"_utf16_fly_string);
 }

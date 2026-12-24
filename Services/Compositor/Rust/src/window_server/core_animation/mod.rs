@@ -8,7 +8,6 @@
 //! `CALayerHost` of the presentation shows by the context's ID.
 
 mod frameworks;
-mod objc;
 mod path;
 mod quartz_core;
 mod remote_layer;
@@ -16,9 +15,9 @@ mod video;
 
 use super::{RemoteLayer, WindowServer};
 use crate::raster_host::FrameHandOff;
+use ladybird_objc::AutoreleasePool;
 use libcompositing_rust::display_list::layers::WindowServerCompositing;
 use libgfx_rust::IntSize;
-use objc::AutoreleasePool;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -128,5 +127,23 @@ impl IOSurface {
     pub fn is_in_use(&self) -> bool {
         // SAFETY: The surface is live.
         unsafe { frameworks::IOSurfaceIsInUse(self.as_ptr()) != 0 }
+    }
+
+    /// Lets the system take the memory of the surface when it runs short, which discards what the surface holds. Answers
+    /// whether it may.
+    pub fn let_system_purge(&self) -> bool {
+        const VOLATILE: u32 = 1;
+        // SAFETY: The surface is live, and the old state may be null.
+        unsafe { frameworks::IOSurfaceSetPurgeable(self.as_ptr(), VOLATILE, std::ptr::null_mut()) == 0 }
+    }
+
+    /// Keeps the system from purging the surface from now on, and answers whether it still holds what it held.
+    pub fn keep_system_from_purging(&self) -> bool {
+        const NON_VOLATILE: u32 = 0;
+        const EMPTY: u32 = 2;
+        let mut old_state = EMPTY;
+        // SAFETY: The surface is live, and the old state is written to a local.
+        let result = unsafe { frameworks::IOSurfaceSetPurgeable(self.as_ptr(), NON_VOLATILE, &raw mut old_state) };
+        result == 0 && old_state != EMPTY
     }
 }

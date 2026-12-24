@@ -11,6 +11,7 @@
 #include <LibTest/TestCase.h>
 #include <MediaServer/SandboxPolicy.h>
 #include <RequestServer/SandboxPolicy.h>
+#include <ScreenCaptureServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
 #include <VideoDecoderServer/SandboxPolicy.h>
 #include <WebRTCClient/SandboxPolicy.h>
@@ -104,6 +105,25 @@ TEST_CASE(request_server_without_a_disk_cache_writes_nowhere)
     auto policy = RequestServer::sandbox_policy({}, {}, {});
     EXPECT(policy.paths.is_empty());
     EXPECT(policy.network_access == NetworkAccess::Allowed);
+}
+
+TEST_CASE(screen_capture_server_reaches_only_the_capture_of_the_system)
+{
+    auto policy = ScreenCaptureServer::sandbox_policy();
+    EXPECT_EQ(policy.name, "screen"sv);
+    EXPECT(policy.paths.is_empty());
+    EXPECT(policy.network_access == NetworkAccess::Denied);
+#if defined(AK_OS_MACOS)
+    EXPECT(policy.system_services == (SystemService::ScreenCapture | SystemService::SharedSurfaces));
+#elif defined(AK_OS_WINDOWS) || defined(AK_OS_LINUX)
+    // The frames that the server converts reach the renderer in shared memory.
+    EXPECT(policy.system_services == SystemService::ScreenCapture);
+#else
+    // Only macOS, Windows and Linux have a way for the server to capture the screen so far, and elsewhere its sources
+    // are synthetic.
+    EXPECT(policy.system_services == SystemService::None);
+#endif
+    EXPECT(policy.child_executables.is_empty());
 }
 
 TEST_CASE(video_decoder_server_reaches_only_the_decoders_of_the_system)

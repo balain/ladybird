@@ -9,42 +9,96 @@
 
 //! The state of media elements, and the algorithms of the HTML spec that run over it,
 //! https://html.spec.whatwg.org/multipage/media.html#media-elements
-//!
-//! A media element keeps a MediaCore, which C++ embeds in HTMLMediaElement right after its HTMLElement base. C++ keeps
-//! the media resource itself: the fetch, the playback manager that decodes and plays the media data, the tracks, the
-//! controls and the tasks that are queued for the element, which the steps here reach through hooks::media_step() and
-//! hooks::queue_media_element_task(). The playback manager is the element's MediaCore's.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::entry_node::LentNode;
 use core::cell::Cell;
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use ak::time::Duration;
+use ak::Utf16StringUnits;
+use ak::time::{Duration, MonotonicTime};
+use libgc_api::ForeignCellRoot;
+use libgc_api::Trace;
+use libgc_api::Visitor;
 use libgc_api::WeakImpl;
+use libmedia_rust::media_support::MediaSupport;
 use libmedia_rust::playback_states::playback_state::PlaybackState;
 use libmedia_rust::seek_mode::SeekDecision;
+use libmediaclient_rust::client::Client;
 use libmediaclient_rust::ffi::playback_manager_from_facade;
 use libmediaclient_rust::ffi::release_playback_manager_of_facade;
 use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
+use liburl_rust::Url;
+use liburl_rust::url::ExcludeFragment;
+use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
+use crate::dom::attributes::changed_attribute_value;
+use crate::dom::dispatch::fire_an_event;
+use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
+use crate::dom::element_objects::PayloadClass;
+use crate::dom::element_objects::RustPayload;
+use crate::dom::element_objects::payload_class;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::MediaStep;
-use crate::dom::hooks::MediaTask;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::RawNodeRef;
+use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
+use crate::dom::strings::units_equal_ascii;
+use crate::dom::trace::InterfaceObjectRef;
+use crate::dom::trace::WrappableMember;
+use crate::dom::trace::fields_without_cells;
+use crate::html::event_loop::task::TaskRetention;
+use crate::html::event_loop::task::queue_a_media_element_task;
+use crate::html::html_video_element;
+use crate::html::link::code_points;
+use crate::html::media_data::FailureSteps;
+use crate::html::media_data::RemoteFetchData;
+use crate::html::media_data::TimeMarchesOnReason;
+use crate::html::media_data::cancel_the_fetching_process;
+use crate::html::media_data::dedicated_media_source_failure_steps;
+use crate::html::media_data::handle_playback_manager_error;
+use crate::html::media_data::load_local_resource;
+use crate::html::media_data::load_url_resource;
+use crate::html::media_data::media_source_buffered_ranges_changed;
+use crate::html::media_data::ops;
+use crate::html::media_data::preload_or_autoplay_attribute_changed;
+use crate::html::media_data::remote_buffered_ranges_changed;
+use crate::html::media_data::stop_suspending_the_download_after_first_frame;
+use crate::html::media_data::update_download_suspension;
+use crate::html::media_data::update_ready_state;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
+use crate::stage::OnMainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The state of a media element that libweb_rust keeps, which C++ embeds in HTMLMediaElement.
+// NB: C++ sees these as GC::Members of the object they hold, see build.rs.
+type MediaErrorMember = WrappableMember;
+type AudioTrackListMember = WrappableMember;
+type VideoTrackListMember = WrappableMember;
+type TextTrackListMember = WrappableMember;
+type MediaProviderMember = WrappableMember;
+type MediaSourceMember = WrappableMember;
+type DocumentObserverMember = WrappableMember;
+
+fields_without_cells!(PlaybackManagerField, MediaProviderKind, MediaPresentationField);
+
+/// The state of a media element, which its payload starts with.
+#[derive(Trace)]
 #[repr(C)]
 pub struct MediaCore {
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currentsrc
@@ -53,6 +107,12 @@ pub struct MediaCore {
     pub official_playback_position: Cell<f64>,
     /// The generation of the tasks of the event loop that the official playback position was last set in.
     pub official_playback_position_task_generation: Cell<u64>,
+    // NaN until the first observation of each media resource.
+    pub last_known_current_playback_position: Cell<f64>,
+    // Monotonic nanoseconds, or -1 before the first timeupdate.
+    pub last_time_update_event_time_ns: Cell<i64>,
+    // Monotonic nanoseconds, or -1 before the first progress event.
+    pub last_progress_event_time_ns: Cell<i64>,
     /// https://html.spec.whatwg.org/multipage/media.html#default-playback-start-position
     pub default_playback_start_position: Cell<f64>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
@@ -90,6 +150,176 @@ pub struct MediaCore {
     /// returns null.
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
     pub error_code: Cell<u8>,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+    pub(crate) error: MediaErrorMember,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-audiotracks
+    pub(crate) audio_tracks: AudioTrackListMember,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-videotracks
+    pub(crate) video_tracks: VideoTrackListMember,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
+    pub(crate) text_tracks: TextTrackListMember,
+    /// https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
+    pub(crate) assigned_media_provider_object: MediaProviderMember,
+    /// https://w3c.github.io/media-source/#mediasource-attach
+    // NB: Unlike the assigned media provider object, this is also set when a MediaSource is attached through a blob
+    //     URL — so that the media element load algorithm can detach it.
+    pub(crate) attached_media_source: MediaSourceMember,
+    pub(crate) assigned_media_provider_object_kind: Cell<MediaProviderKind>,
+    pub(crate) state: MediaElementStateField,
+    pub(crate) document_observer: DocumentObserverMember,
+    pub(crate) presentation: MediaPresentationField,
+}
+
+impl RustPayload for MediaCore {
+    const NAME: &'static str = "HTMLAudioElement";
+
+    fn new() -> Self {
+        Self {
+            current_src: StringField::from_owned(ak::Utf16String::default()),
+            official_playback_position: Cell::new(0.0),
+            official_playback_position_task_generation: Cell::new(0),
+            last_known_current_playback_position: Cell::new(f64::NAN),
+            last_time_update_event_time_ns: Cell::new(-1),
+            last_progress_event_time_ns: Cell::new(-1),
+            default_playback_start_position: Cell::new(0.0),
+            duration: Cell::new(f64::NAN),
+            default_playback_rate: Cell::new(1.0),
+            playback_rate: Cell::new(1.0),
+            volume: Cell::new(1.0),
+            timeline_offset: Cell::new(f64::NAN),
+            playback_manager: PlaybackManagerField {
+                playback_manager: Cell::new(core::ptr::null()),
+                generation: Cell::new(0),
+            },
+            flags: Cell::new(MEDIA_INITIAL_FLAGS),
+            source_selection_wait_count: Cell::new(0),
+            source_candidate: NodeMember::null(),
+            node_before_pointer: NodeMember::null(),
+            source_selection: Cell::new(0),
+            network_state: Cell::new(NETWORK_EMPTY),
+            ready_state: Cell::new(HAVE_NOTHING),
+            error_code: Cell::new(MEDIA_ERROR_NONE),
+            error: WrappableMember::null(),
+            audio_tracks: WrappableMember::null(),
+            video_tracks: WrappableMember::null(),
+            text_tracks: WrappableMember::null(),
+            assigned_media_provider_object: WrappableMember::null(),
+            attached_media_source: WrappableMember::null(),
+            assigned_media_provider_object_kind: Cell::new(MediaProviderKind::None),
+            state: MediaElementStateField(Cell::new(core::ptr::null_mut())),
+            document_observer: WrappableMember::null(),
+            presentation: MediaPresentationField(Cell::new(core::ptr::null_mut())),
+        }
+    }
+
+    fn release(&self) {
+        // SAFETY: Nothing reads the string of an element that is being destroyed.
+        drop(unsafe { self.current_src.take() });
+    }
+}
+
+pub(crate) static AUDIO_PAYLOAD: PayloadClass = payload_class::<MediaCore>();
+
+unsafe extern "C" {
+    fn web_html_media_element_creation_steps(element: RawNodeRef);
+    fn web_html_media_element_finalize(element: RawNodeRef);
+    fn web_html_media_element_adopting_steps(element: RawNodeRef, old_document: RawNodeRef);
+    fn web_html_media_element_destroy_presentation(presentation: *mut c_void);
+}
+
+/// The MediaPresentation that C++ allocates for a media element.
+#[repr(transparent)]
+pub(crate) struct MediaPresentationField(Cell<*mut c_void>);
+
+impl Drop for MediaPresentationField {
+    fn drop(&mut self) {
+        // SAFETY: Only this field holds the presentation, which nothing uses after this.
+        unsafe { web_html_media_element_destroy_presentation(self.0.get()) };
+    }
+}
+
+/// The state of a media element that only Rust reads.
+#[derive(Default)]
+pub(crate) struct MediaElementState {
+    /// https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    delaying_the_load_event: RefCell<Option<DocumentLoadEventDelayer>>,
+    /// https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
+    pending_play_promises: RefCell<Vec<WrappableMember>>,
+    // NB: Play promises that a kept task took, until it runs. The element holds them rather than the task, so that a
+    //     promise reaction that refers to the element can't keep it alive through a task that never runs.
+    play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<WrappableMember>>>,
+    next_held_play_promises_id: Cell<u64>,
+    pub(super) remote_fetch_data: RefCell<Option<Rc<RemoteFetchData>>>,
+    pub(super) current_fetch_generation: Cell<u32>,
+    /// The steps that a failure of the resource fetch algorithm returns to, until one has.
+    pub(super) failure_steps: Cell<Option<FailureSteps>>,
+    pub(crate) selected_video_track: WrappableMember,
+    pub(super) media_stream_playback: RefCell<Option<Rc<dyn MediaStreamPlayback>>>,
+}
+
+/// The playback of the MediaStream that a media element plays, which the Rust bindings implement.
+/// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+pub trait MediaStreamPlayback {
+    /// Whether the stream is active, or audible for an audio element.
+    fn stream_is_active(&self) -> bool;
+
+    /// Whether the playback manager has yet to add a track of the stream.
+    fn is_adding_tracks(&self) -> bool;
+
+    fn stop(&self);
+}
+
+/// A MediaElementState, allocated when first needed.
+#[repr(transparent)]
+pub(crate) struct MediaElementStateField(Cell<*mut MediaElementState>);
+
+impl MediaElementStateField {
+    pub(crate) fn get(&self) -> Option<&MediaElementState> {
+        // SAFETY: Only this module allocates and frees the state, which lives as long as the element.
+        unsafe { self.0.get().as_ref() }
+    }
+
+    pub(crate) fn ensure(&self) -> &MediaElementState {
+        if self.0.get().is_null() {
+            self.0.set(Box::into_raw(Box::default()));
+        }
+        self.get().expect("the state was allocated")
+    }
+}
+
+impl Drop for MediaElementStateField {
+    fn drop(&mut self) {
+        let state = self.0.get();
+        if !state.is_null() {
+            // SAFETY: The state was allocated as a Box, and nothing reads it anymore.
+            drop(unsafe { Box::from_raw(state) });
+        }
+    }
+}
+
+// SAFETY: Visits the promises in place, in memory that the element owns, which nothing changes while a collection runs.
+//         The delayer holds its document weakly.
+unsafe impl Trace for MediaElementStateField {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        if let Some(state) = self.get() {
+            // SAFETY: See above.
+            unsafe {
+                (*state.pending_play_promises.as_ptr()).trace(visitor);
+                (*state.play_promises_held_for_kept_tasks.as_ptr()).trace(visitor);
+            }
+            state.selected_video_track.trace(visitor);
+        }
+    }
+}
+
+/// The types of https://html.spec.whatwg.org/multipage/media.html#mediaprovider, and None for null.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaProviderKind {
+    None,
+    MediaStream,
+    MediaSource,
+    Blob,
 }
 
 /// Whether the loadeddata event has been fired since the media element load algorithm last ran.
@@ -131,9 +361,6 @@ pub const MEDIA_STREAM_HAS_BEEN_ACTIVE: u32 = 1 << 15;
 pub const MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK: u32 = 1 << 17;
 /// Whether the video track that the playback manager prefers has been selected for the current media resource.
 pub const MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK: u32 = 1 << 18;
-/// Whether the assigned media provider object of the element is a MediaStream.
-/// https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
-pub const MEDIA_HAS_MEDIA_STREAM_PROVIDER: u32 = 1 << 19;
 /// Whether the element plays a MediaStream.
 pub const MEDIA_PLAYS_MEDIA_STREAM: u32 = 1 << 20;
 /// Whether a run of the resource selection algorithm in its children mode goes on for the element, which
@@ -170,7 +397,6 @@ const _: () = {
         MEDIA_STREAM_HAS_BEEN_ACTIVE,
         MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK,
         MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK,
-        MEDIA_HAS_MEDIA_STREAM_PROVIDER,
         MEDIA_PLAYS_MEDIA_STREAM,
         MEDIA_HAS_SOURCE_SELECTION,
         MEDIA_SOURCE_SELECTION_IS_WAITING,
@@ -202,8 +428,8 @@ pub const HAVE_CURRENT_DATA: u8 = 2;
 pub const HAVE_FUTURE_DATA: u8 = 3;
 pub const HAVE_ENOUGH_DATA: u8 = 4;
 
-/// Where the MediaCore of a media element starts: right after its HTMLElement base.
-const MEDIA_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET;
+/// Where the MediaCore of a media element starts, which is first in its payload.
+pub(super) const MEDIA_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET;
 
 /// An exception that setting an attribute of a media element throws.
 #[repr(u8)]
@@ -231,8 +457,8 @@ enum IgnoreLoopAttribute {
     Yes,
 }
 
-// A reference to a playback manager, laid out as C++'s MediaClient::PlaybackManagerField, which lets go of it as the
-// element is destroyed. The generation tells each playback manager the element had from the ones before it.
+// A reference to a playback manager, laid out as C++'s MediaClient::PlaybackManagerField. The generation tells each
+// playback manager the element had from the ones before it.
 #[repr(C)]
 pub struct PlaybackManagerField {
     playback_manager: Cell<*const RemotePlaybackManager>,
@@ -249,17 +475,22 @@ impl PlaybackManagerField {
         Some(unsafe { playback_manager_from_facade(playback_manager) })
     }
 
-    fn is_set(&self) -> bool {
+    pub(super) fn is_set(&self) -> bool {
         !self.playback_manager.get().is_null()
     }
 
-    fn generation_of_current(&self) -> Option<u64> {
+    pub(super) fn generation_of_current(&self) -> Option<u64> {
         self.is_set().then(|| self.generation.get())
     }
 
     fn adopt(&self, playback_manager: *const RemotePlaybackManager) {
-        let old_playback_manager = self.playback_manager.replace(playback_manager);
+        self.clear();
+        self.playback_manager.set(playback_manager);
         self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn clear(&self) {
+        let old_playback_manager = self.playback_manager.replace(core::ptr::null());
         if !old_playback_manager.is_null() {
             // SAFETY: The field held this reference, which it gives up.
             release_playback_manager_of_facade(unsafe { Rc::from_raw(old_playback_manager) });
@@ -267,12 +498,18 @@ impl PlaybackManagerField {
     }
 }
 
+impl Drop for PlaybackManagerField {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// The core of `element`, a media element.
 #[inline(always)]
 pub(crate) fn media_core(element: &NodeRef) -> &MediaCore {
     assert!(element.class_id().is_a(NodeClassId::HTMLMediaElement));
-    // SAFETY: HTMLMediaElement holds a MediaCore at MEDIA_CORE_OFFSET, which HTML/HTMLMediaElement.cpp asserts, and it
-    //         lives for as long as the element does.
+    // SAFETY: The payload of every media element holds a MediaCore at MEDIA_CORE_OFFSET, which lives for as long as the
+    //         element does.
     unsafe {
         NonNull::from(element.cell())
             .cast::<u8>()
@@ -299,6 +536,24 @@ impl MediaCore {
         self.has(MEDIA_PAUSED)
     }
 
+    // NB: What the element's attributes do while a MediaStream is its provider applies from when it is assigned, before
+    //     the resource selection algorithm gets to it.
+    //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+    #[inline(always)]
+    pub(crate) fn has_media_stream_provider(&self) -> bool {
+        self.assigned_media_provider_object_kind.get() == MediaProviderKind::MediaStream
+    }
+
+    /// The rate that the element plays at, which its playbackRate IDL attribute returns.
+    pub(crate) fn effective_playback_rate(&self) -> f64 {
+        // NB: A media element whose assigned media provider object is a MediaStream always plays at the rate 1.0.
+        //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+        if self.has_media_stream_provider() {
+            return 1.0;
+        }
+        self.playback_rate.get()
+    }
+
     /// https://html.spec.whatwg.org/multipage/media.html#effective-media-volume
     pub(crate) fn effective_media_volume(&self) -> f64 {
         // 1. If the user has indicated that the user agent is to override the volume of the element, then return the
@@ -323,7 +578,7 @@ impl MediaCore {
 
     /// https://html.spec.whatwg.org/multipage/media.html#blocked-media-element
     #[inline(always)]
-    fn blocked(&self) -> bool {
+    pub(super) fn blocked(&self) -> bool {
         // A media element is a blocked media element if its readyState attribute is in the HAVE_NOTHING state, the
         // HAVE_METADATA state, or the HAVE_CURRENT_DATA state, or if the element has paused for user interaction or
         // paused for in-band content.
@@ -335,7 +590,7 @@ impl MediaCore {
 
     /// https://html.spec.whatwg.org/multipage/media.html#potentially-playing
     #[inline(always)]
-    fn potentially_playing(&self) -> bool {
+    pub(super) fn potentially_playing(&self) -> bool {
         // A media element is said to be potentially playing when its paused attribute is false, the element has not
         // ended playback, playback has not stopped due to errors, and the element is not a blocked media element.
         !self.paused() && !self.has(MEDIA_ENDED) && self.error_code.get() == MEDIA_ERROR_NONE && !self.blocked()
@@ -349,7 +604,111 @@ impl MediaCore {
     }
 }
 
-fn has_content_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: usize) -> bool {
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_core(element: EntryNode<'_>) -> NonNull<MediaCore> {
+    let (_, element) = element.enter();
+    NonNull::from(media_core(&element))
+}
+
+pub(crate) fn creation_steps(_: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The element is live.
+    unsafe { web_html_media_element_creation_steps(element) };
+}
+
+pub(crate) fn finalize(element: NodeRef) {
+    let core = media_core(&element);
+    stop_listening_to_playback_manager(core);
+    // SAFETY: The element stays intact until the collector destroys it.
+    unsafe { web_html_media_element_finalize(element) };
+    release_playback(core);
+}
+
+pub(crate) fn attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    _: Option<BorrowedString>,
+    _: bool,
+) {
+    let local_name = name.local_name().raw_identity();
+    if local_name == ak::fly_string_raw!("src") {
+        // https://html.spec.whatwg.org/multipage/media.html#attr-media-src
+        // If a src attribute of a media element is set or changed, the user agent must invoke the media element's media
+        // element load algorithm. (Removing the src attribute does not do this, even if there are source elements
+        // present.)
+        if changed_attribute_value(main_thread, element, name, |_| ()).is_none() {
+            return;
+        }
+        // FIXME: Propagate the exception.
+        load_element(main_thread, element);
+    } else if local_name == ak::fly_string_raw!("controls") {
+        step(main_thread, element, MediaStep::UpdateMediaControls);
+    } else if local_name == ak::fly_string_raw!("loop") {
+        // AD-HOC: Other browsers reflect the loop attribute in the ended attribute immediately, rather than once the
+        //         event loop reaches step 1.
+        update_ended_attribute(main_thread, element);
+    } else if local_name == ak::fly_string_raw!("preload") || local_name == ak::fly_string_raw!("autoplay") {
+        preload_or_autoplay_attribute_changed(main_thread, element);
+    } else if name.namespace().is_none() && local_name == ak::fly_string_raw!("muted") {
+        muted_attribute_changed(main_thread, element);
+        step(main_thread, element, MediaStep::MutedAttributeChanged);
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource:media-element-83
+pub(crate) fn removing_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: IsSubtreeRoot,
+    _: NodeRef,
+    _: NodeRef,
+) {
+    // When a media element is removed from a Document, the user agent must run the following steps:
+
+    // 1. Await a stable state, allowing the task that removed the media element from the Document to continue. The
+    //    synchronous section consists of all the remaining steps of this algorithm. (Steps in the synchronous section
+    //    are marked with ⌛.)
+    step(main_thread, element, MediaStep::AwaitStableStateAfterRemoval);
+}
+
+/// The synchronous section of [`removing_steps`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_removing_steps_in_stable_state(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
+
+    // 2. ⌛ If the media element is in a document, return.
+    if element.root().is_document() {
+        return;
+    }
+
+    // 3. ⌛ Run the internal pause steps for the media element.
+    pause_element(&mut main_thread, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    kind: ChildrenChangeKind,
+    removed_child: Option<NodeRef>,
+    old_previous_sibling: Option<NodeRef>,
+) {
+    let core = media_core(&element);
+    if !core.has(MEDIA_HAS_SOURCE_SELECTION) {
+        return;
+    }
+
+    if let Some(removed_child) = removed_child {
+        source_element_child_removed(element, removed_child, old_previous_sibling);
+        source_element_child_left(element, removed_child);
+    } else if kind == ChildrenChangeKind::AllChildrenRemoved {
+        core.node_before_pointer.set(None);
+        core.source_candidate.set(None);
+    }
+    process_next_candidate(main_thread, element);
+}
+
+pub(super) fn has_content_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: usize) -> bool {
     let element = element
         .read(main_thread)
         .as_element()
@@ -362,9 +721,26 @@ pub(crate) fn step(main_thread: &mut MainThread<'_>, element: NodeRef, step: Med
     hooks::media_step(main_thread, element, step, 0.0)
 }
 
-#[inline(always)]
-pub(crate) fn queue_task(main_thread: &mut MainThread<'_>, element: NodeRef, task: MediaTask) {
-    hooks::queue_media_element_task(main_thread, element, task, 0);
+/// Queues a media element task given `element` to fire an event of the type `event_type`, the raw word of an interned
+/// string that is never freed, at `element`.
+pub(super) fn queue_firing_an_event(main_thread: &mut MainThread<'_>, element: NodeRef, event_type: usize) {
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::DroppedWithDocument,
+        move |main_thread, element| {
+            fire_an_event(main_thread, element, event_type, 0);
+        },
+    );
+}
+
+fn queue_time_update_event(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::DroppedWithDocument,
+        dispatch_time_update_event,
+    );
 }
 
 pub(crate) fn set_network_state(main_thread: &mut MainThread<'_>, element: NodeRef, network_state: u8) {
@@ -378,16 +754,80 @@ fn set_can_autoplay(main_thread: &mut MainThread<'_>, element: NodeRef, can_auto
 }
 
 pub(crate) fn set_delaying_the_load_event(main_thread: &mut MainThread<'_>, element: NodeRef, delaying: bool) {
-    hooks::media_step(
-        main_thread,
-        element,
-        MediaStep::SetDelayingTheLoadEvent,
-        f64::from(u8::from(delaying)),
+    let delayer = delaying.then(|| DocumentLoadEventDelayer::new(element.document()));
+    drop(
+        media_core(&element)
+            .state
+            .ensure()
+            .delaying_the_load_event
+            .replace(delayer),
     );
+    step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
 
+pub(crate) fn is_delaying_the_load_event(element: NodeRef) -> bool {
+    media_core(&element)
+        .state
+        .get()
+        .is_some_and(|state| state.delaying_the_load_event.borrow().is_some())
+}
+
+pub(crate) fn adopting_steps(main_thread: &mut MainThread<'_>, element: NodeRef, old_document: NodeRef) {
+    // SAFETY: The element and the document are live.
+    unsafe { web_html_media_element_adopting_steps(element, old_document) };
+
+    // https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    // While the delaying-the-load-event flag is true, the element must delay the load event of its document.
+    // NB: The flag delays the load event of the element's current node document, so it follows the element when it is
+    //     adopted into another document.
+    if is_delaying_the_load_event(element) {
+        let delayer = DocumentLoadEventDelayer::new(element.document());
+        drop(
+            media_core(&element)
+                .state
+                .ensure()
+                .delaying_the_load_event
+                .replace(Some(delayer)),
+        );
+    }
+
+    step(main_thread, element, MediaStep::UpdateScreenWakeLock);
+    step(main_thread, element, MediaStep::UpdatePendingActivity);
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
+pub(crate) fn current_time(main_thread: &mut MainThread<'_>, element: NodeRef) -> f64 {
+    let core = media_core(&element);
+
+    // The currentTime attribute must, on getting, return the media element's default playback start position, unless
+    // that is zero, in which case it must return the element's official playback position. The returned value must
+    // be expressed in seconds.
+    let default_playback_start_position = core.default_playback_start_position.get();
+    if default_playback_start_position != 0.0 {
+        return default_playback_start_position;
+    }
+
+    // https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource:official-playback-position-2
+    // Any time the user agent provides a stable state, the official playback position must be set to the current
+    // playback position.
+    let task_generation = hooks::main_thread_task_generation(main_thread);
+    if core.official_playback_position_task_generation.get() != task_generation {
+        core.official_playback_position_task_generation.set(task_generation);
+        core.official_playback_position
+            .set(current_playback_position(main_thread, element));
+    }
+    core.official_playback_position.get()
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#official-playback-position
 pub(crate) fn set_official_playback_position(main_thread: &mut MainThread<'_>, element: NodeRef, position: f64) {
-    hooks::media_step(main_thread, element, MediaStep::SetOfficialPlaybackPosition, position);
+    let core = media_core(&element);
+    core.official_playback_position.set(position);
+    core.official_playback_position_task_generation
+        .set(hooks::main_thread_task_generation(main_thread));
+
+    // AD-HOC: Match ended to a seek or load within the same task (https://github.com/whatwg/html/issues/11773).
+    update_ended_attribute(main_thread, element);
 }
 
 // The playback manager of `element`, which may be gone once anything else is done for the element.
@@ -399,13 +839,8 @@ pub(crate) fn playback_manager(
 }
 
 /// The playback manager of `element`, a media element, which has one while a media source is attached to it.
-///
-/// # Safety
-///
-/// The node must be a live media element, and the call must be made on the main thread.
-pub unsafe fn media_element_playback_manager(element: &NodeCell) -> Option<Rc<RemotePlaybackManager>> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub fn media_element_playback_manager(cx: impl OnMainThread, element: &NodeCell) -> Option<Rc<RemotePlaybackManager>> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     playback_manager(&mut main_thread, element)
 }
 
@@ -434,8 +869,105 @@ pub(crate) fn current_playback_position(main_thread: &mut MainThread<'_>, elemen
     playback_manager.current_time().to_seconds_f64()
 }
 
+// https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource:current-playback-position-13
+fn upon_current_playback_position_possibly_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let core = media_core(&element);
+    // NB: The clock can still show the old timestamp during a seek.
+    if !has_playback_manager(main_thread, element) || core.has(MEDIA_SEEKING) {
+        return;
+    }
+
+    let current_position = current_playback_position(main_thread, element);
+    let previous_position = core.last_known_current_playback_position.get();
+    if previous_position == current_position {
+        return;
+    }
+    core.last_known_current_playback_position.set(current_position);
+    if previous_position.is_nan() {
+        return;
+    }
+
+    // When the current playback position of a media element changes (e.g. due to playback or seeking), the user agent
+    // must run the time marches on steps. To support use cases that depend on the timing accuracy of cue event firing,
+    // such as synchronizing captions with shot changes in a video, user agents should fire cue events as close as
+    // possible to their position on the media timeline, and ideally within 20 milliseconds. If the current playback
+    // position changes while the steps are running, then the user agent must wait for the steps to complete, and then
+    // must immediately rerun the steps. These steps are thus run as often as possible or needed.
+    // FIXME: Detect "the current playback position changes while the steps are running".
+    (ops().time_marches_on)(element.cell(), TimeMarchesOnReason::NormalPlayback);
+    upon_has_ended_playback_possibly_changed(main_thread, element);
+
+    // AD-HOC: Run the SourceBuffer monitoring algorithm to update readyState based on buffered data relative to the
+    //         current playback position. This satisfies the periodic buffer monitoring in MSE:
+    //         https://w3c.github.io/media-source/#buffer-monitoring
+    //         This is queued as a task to ensure that any tasks queued to fire events based on prior ready state
+    //         changes occur before it is changed again.
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::DroppedWithDocument,
+        update_ready_state,
+    );
+}
+
+fn start_or_stop_playback_position_update_timer(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    const PLAYBACK_POSITION_UPDATE_INTERVAL_MS: f64 = 20.0;
+    let interval = if playback_manager(main_thread, element).is_some_and(|manager| manager.is_playing()) {
+        PLAYBACK_POSITION_UPDATE_INTERVAL_MS
+    } else {
+        0.0
+    };
+    hooks::media_step(
+        main_thread,
+        element,
+        MediaStep::SetPlaybackPositionUpdateTimer,
+        interval,
+    );
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#time-marches-on
+pub(crate) fn queue_time_update_event_if_due(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // 6. ...if the user agent has not fired a timeupdate event at the element in the past 15 to 250ms and is not still
+    //    running event handlers for such an event, then the user agent must queue a media element task given the media
+    //    element to fire an event named timeupdate at the element.
+    let core = media_core(&element);
+    if core.has(MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER) {
+        return;
+    }
+
+    let now = MonotonicTime::now();
+    let last = core.last_time_update_event_time_ns.get();
+    if last >= 0 && now - MonotonicTime::from_nanoseconds(last) <= Duration::from_milliseconds(250) {
+        return;
+    }
+
+    // NB: Throttle pending tasks too, in case the event loop is busy.
+    core.last_time_update_event_time_ns.set(now.nanoseconds());
+    queue_time_update_event(main_thread, element);
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
+pub(crate) fn buffered_ranges(main_thread: &mut MainThread<'_>, element: NodeRef) -> Vec<(f64, f64)> {
+    // The buffered attribute must return a new static normalized TimeRanges object that represents the ranges of the
+    // media resource, if any, that the user agent has buffered, at the time the attribute is evaluated.
+    // https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+    // buffered.length MUST return 0.
+    if media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM) {
+        return Vec::new();
+    }
+    let Some(playback_manager) = playback_manager(main_thread, element) else {
+        return Vec::new();
+    };
+    playback_manager
+        .buffered_time_ranges()
+        .time_ranges
+        .iter()
+        .map(|range| (range.start.to_seconds_f64(), range.end.to_seconds_f64()))
+        .collect()
+}
+
 // https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable
-fn seekable_range(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<(f64, f64)> {
+pub(crate) fn seekable_range(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<(f64, f64)> {
     // The seekable attribute must return a new static normalized TimeRanges object that represents the ranges of the
     // media resource, if any, that the user agent is able to seek to, at the time the attribute is evaluated.
     // NB: A MediaStream only has the present to play.
@@ -472,6 +1004,18 @@ fn invalidate_style(main_thread: &mut MainThread<'_>, element: NodeRef, step: Me
     hooks::media_step(main_thread, element, step, f64::from(u8::from(flag)));
 }
 
+pub(crate) fn update_representation(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        html_video_element::update_representation(main_thread, element);
+    }
+}
+
+fn request_rendering_update_for_video_frame_callbacks(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        html_video_element::request_rendering_update_for_video_frame_callbacks(main_thread, element);
+    }
+}
+
 pub(crate) fn set_show_poster(main_thread: &mut MainThread<'_>, element: NodeRef, show_poster: bool) {
     let core = media_core(&element);
     if core.has(MEDIA_SHOW_POSTER) == show_poster {
@@ -480,10 +1024,10 @@ pub(crate) fn set_show_poster(main_thread: &mut MainThread<'_>, element: NodeRef
 
     core.set(MEDIA_SHOW_POSTER, show_poster);
 
-    step(main_thread, element, MediaStep::UpdateRepresentation);
+    update_representation(main_thread, element);
 }
 
-fn set_paused(main_thread: &mut MainThread<'_>, element: NodeRef, paused: bool) {
+pub(crate) fn set_paused(main_thread: &mut MainThread<'_>, element: NodeRef, paused: bool) {
     let core = media_core(&element);
     if core.paused() == paused {
         return;
@@ -491,11 +1035,7 @@ fn set_paused(main_thread: &mut MainThread<'_>, element: NodeRef, paused: bool) 
 
     core.set(MEDIA_PAUSED, paused);
     step(main_thread, element, MediaStep::MarkMediaSessionDirty);
-    step(
-        main_thread,
-        element,
-        MediaStep::RequestRenderingUpdateForVideoFrameCallbacks,
-    );
+    request_rendering_update_for_video_frame_callbacks(main_thread, element);
 
     if paused {
         media_core(&element).set(MEDIA_HAS_STARTED_PLAYBACK, false);
@@ -509,7 +1049,7 @@ fn set_paused(main_thread: &mut MainThread<'_>, element: NodeRef, paused: bool) 
 
     step(main_thread, element, MediaStep::UpdateScreenWakeLock);
 
-    step(main_thread, element, MediaStep::UpdateRepresentation);
+    update_representation(main_thread, element);
     invalidate_style(
         main_thread,
         element,
@@ -532,7 +1072,7 @@ fn set_ended(main_thread: &mut MainThread<'_>, element: NodeRef, ended: bool) {
     step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
 
-fn set_seeking(main_thread: &mut MainThread<'_>, element: NodeRef, seeking: bool) {
+pub(crate) fn set_seeking(main_thread: &mut MainThread<'_>, element: NodeRef, seeking: bool) {
     let core = media_core(&element);
     if core.has(MEDIA_SEEKING) == seeking {
         return;
@@ -544,7 +1084,7 @@ fn set_seeking(main_thread: &mut MainThread<'_>, element: NodeRef, seeking: bool
         MediaStep::InvalidateStyleAfterSeekingChange,
         seeking,
     );
-    step(main_thread, element, MediaStep::UpdateDownloadSuspension);
+    update_download_suspension(main_thread, element);
     step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
 
@@ -612,6 +1152,88 @@ fn has_ended_playback(
     current_position == earliest_possible_position && !media_core(&element).direction_of_playback_is_forwards()
 }
 
+pub(super) fn roots_of(promises: Vec<WrappableMember>) -> Vec<ForeignCellRoot> {
+    promises
+        .iter()
+        .filter_map(WrappableMember::get)
+        // SAFETY: The element kept the promise alive until here, and the call is made on the main thread.
+        .map(|promise| unsafe { ForeignCellRoot::new(promise) })
+        .collect()
+}
+
+pub(crate) fn append_pending_play_promise(element: NodeRef, promise: NonNull<c_void>) {
+    let member = WrappableMember::null();
+    member.set(promise);
+    media_core(&element)
+        .state
+        .ensure()
+        .pending_play_promises
+        .borrow_mut()
+        .push(member);
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#take-pending-play-promises
+pub(crate) fn take_pending_play_promises(element: NodeRef) -> Vec<ForeignCellRoot> {
+    // 1. Let promises be an empty list of promises.
+    // 2. Copy element's list of pending play promises to promises.
+    // 3. Clear element's list of pending play promises.
+    let promises = media_core(&element).state.ensure().pending_play_promises.take();
+
+    // 4. Return promises.
+    roots_of(promises)
+}
+
+fn hold_pending_play_promises_for_kept_task(element: NodeRef) -> u64 {
+    let state = media_core(&element).state.ensure();
+    let id = state.next_held_play_promises_id.get() + 1;
+    state.next_held_play_promises_id.set(id);
+    let promises = state.pending_play_promises.take();
+    state
+        .play_promises_held_for_kept_tasks
+        .borrow_mut()
+        .insert(id, promises);
+    id
+}
+
+fn take_play_promises_held_for_kept_task(element: NodeRef, id: u64) -> Vec<ForeignCellRoot> {
+    let promises = media_core(&element)
+        .state
+        .ensure()
+        .play_promises_held_for_kept_tasks
+        .borrow_mut()
+        .remove(&id);
+    roots_of(promises.unwrap_or_default())
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#resolve-pending-play-promises
+fn resolve_pending_play_promises(main_thread: &mut MainThread<'_>, element: NodeRef, promises: &[ForeignCellRoot]) {
+    // AD-HOC: An execution context is required for Promise resolving hooks.
+    hooks::with_temporary_execution_context(main_thread, element, |main_thread| {
+        // To resolve pending play promises for a media element given promises (a list of promises), the user agent must
+        // resolve each promise in promises with undefined.
+        for promise in promises {
+            hooks::resolve_promise(main_thread, promise.cell().as_ptr());
+        }
+    });
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#reject-pending-play-promises
+pub(crate) fn reject_pending_play_promises(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    promises: &[ForeignCellRoot],
+    error: &str,
+    message: &str,
+) {
+    // AD-HOC: An execution context is required for Promise rejection hooks.
+    hooks::with_temporary_execution_context(main_thread, element, |main_thread| {
+        // To reject pending play promises for a media element given promises (a list of promises) and error (an
+        // exception name), the user agent must reject each promise in promises with error.
+        let promises: Vec<_> = promises.iter().map(|promise| promise.cell().as_ptr()).collect();
+        hooks::reject_promises(main_thread, &promises, error, message);
+    });
+}
+
 /// Updates the ended attribute of `element` as of the event loop reaching step 1.
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
 fn update_ended_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
@@ -628,13 +1250,28 @@ fn update_ended_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
 /// https://html.spec.whatwg.org/multipage/media.html#notify-about-playing
 fn notify_about_playing(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. Take pending play promises and let promises be the result.
-    // 2. Queue a media element task given the element and the following steps:
-    //     1. Fire an event named playing at the element.
-    //     2. Resolve pending play promises with promises.
+    let promises_id = hold_pending_play_promises_for_kept_task(element);
+
+    // 2. Queue a media element task given element and the following steps:
     // AD-HOC: The playback clock starts running below, before this task runs, so scripts observing the start of
     //         playback would read a position sampled at an arbitrary later time. Give them the position that
     //         playback begins from instead.
-    queue_task(main_thread, element, MediaTask::NotifyAboutPlaying);
+    let starting_position = current_playback_position(main_thread, element);
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilRunnable,
+        move |main_thread, element| {
+            let promises = take_play_promises_held_for_kept_task(element, promises_id);
+            set_official_playback_position(main_thread, element, starting_position);
+
+            // 1. Fire an event named playing at element.
+            fire_an_event(main_thread, element, ak::fly_string_raw!("playing"), 0);
+
+            // 2. Resolve pending play promises with promises.
+            resolve_pending_play_promises(main_thread, element, &promises);
+        },
+    );
 
     if let Some(playback_manager) = playback_manager(main_thread, element) {
         playback_manager.play();
@@ -664,15 +1301,11 @@ pub(crate) fn set_ready_state(main_thread: &mut MainThread<'_>, element: NodeRef
         MediaStep::InvalidateStyleAfterReadyStateChange,
         was_buffering,
     );
-    step(
-        main_thread,
-        element,
-        MediaStep::RequestRenderingUpdateForVideoFrameCallbacks,
-    );
+    request_rendering_update_for_video_frame_callbacks(main_thread, element);
 
     // https://html.spec.whatwg.org/multipage/media.html#text-track-cue-active-flag
     if ready_state == HAVE_NOTHING {
-        step(main_thread, element, MediaStep::UnsetActiveFlagOfCues);
+        (ops().unset_active_flag_of_cues)(element.cell());
     }
 
     ready_state_change_steps(
@@ -685,8 +1318,8 @@ pub(crate) fn set_ready_state(main_thread: &mut MainThread<'_>, element: NodeRef
 
     upon_has_ended_playback_possibly_changed(main_thread, element);
     step(main_thread, element, MediaStep::UpdateScreenWakeLock);
-    step(main_thread, element, MediaStep::UpdateRepresentation);
-    step(main_thread, element, MediaStep::UpdateDownloadSuspension);
+    update_representation(main_thread, element);
+    update_download_suspension(main_thread, element);
     step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
 
@@ -707,7 +1340,7 @@ fn ready_state_change_steps(
     // -> If the previous ready state was HAVE_NOTHING, and the new ready state is HAVE_METADATA
     if old_ready_state == HAVE_NOTHING && ready_state == HAVE_METADATA {
         // Queue a media element task given the media element to fire an event named loadedmetadata at the element.
-        queue_task(main_thread, element, MediaTask::FireLoadedmetadata);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("loadedmetadata"));
 
         return;
     }
@@ -721,7 +1354,7 @@ fn ready_state_change_steps(
         if !core.has(MEDIA_HAS_FIRED_LOADEDDATA) {
             core.set(MEDIA_HAS_FIRED_LOADEDDATA, true);
 
-            queue_task(main_thread, element, MediaTask::FireLoadeddata);
+            queue_firing_an_event(main_thread, element, ak::fly_string_raw!("loadeddata"));
         }
 
         // https://html.spec.whatwg.org/multipage/media.html#loading-the-media-resource:dom-media-readystate-4
@@ -752,9 +1385,9 @@ fn ready_state_change_steps(
         {
             // the user agent must queue a media element task given the media element to fire an event named
             // timeupdate at the element, and
-            queue_task(main_thread, element, MediaTask::TimeUpdate);
+            queue_time_update_event(main_thread, element);
             // queue a media element task given the media element to fire an event named waiting at the element.
-            queue_task(main_thread, element, MediaTask::FireWaiting);
+            queue_firing_an_event(main_thread, element, ak::fly_string_raw!("waiting"));
         }
         return;
     }
@@ -763,7 +1396,7 @@ fn ready_state_change_steps(
     if old_ready_state <= HAVE_CURRENT_DATA && ready_state == HAVE_FUTURE_DATA {
         // The user agent must queue a media element task given the media element to fire an event named canplay at
         // the element.
-        queue_task(main_thread, element, MediaTask::FireCanplay);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("canplay"));
 
         // If the element's paused attribute is false, the user agent must notify about playing for the element.
         if !media_core(&element).paused() {
@@ -779,7 +1412,7 @@ fn ready_state_change_steps(
         // given the media element to fire an event named canplay at the element, and, if the element's paused
         // attribute is false, notify about playing for the element.
         if old_ready_state <= HAVE_CURRENT_DATA {
-            queue_task(main_thread, element, MediaTask::FireCanplay);
+            queue_firing_an_event(main_thread, element, ak::fly_string_raw!("canplay"));
 
             if !media_core(&element).paused() {
                 notify_about_playing(main_thread, element);
@@ -788,7 +1421,7 @@ fn ready_state_change_steps(
 
         // The user agent must queue a media element task given the media element to fire an event named
         // canplaythrough at the element.
-        queue_task(main_thread, element, MediaTask::FireCanplaythrough);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("canplaythrough"));
 
         // If the element is not eligible for autoplay, then the user agent must abort these substeps.
         if !is_eligible_for_autoplay(main_thread, element) {
@@ -803,18 +1436,14 @@ fn ready_state_change_steps(
             // If the element's show poster flag is true, set it to false and run the time marches on steps.
             if media_core(&element).has(MEDIA_SHOW_POSTER) {
                 set_show_poster(main_thread, element, false);
-                step(main_thread, element, MediaStep::TimeMarchesOn);
+                (ops().time_marches_on)(element.cell(), TimeMarchesOnReason::NormalPlayback);
 
                 // AD-HOC: Playing indicates user interaction that should allow loading data ahead.
-                step(
-                    main_thread,
-                    element,
-                    MediaStep::StopSuspendingTheDownloadAfterFirstFrame,
-                );
+                stop_suspending_the_download_after_first_frame(main_thread, element);
             }
 
             // Queue a media element task given the element to fire an event named play at the element.
-            queue_task(main_thread, element, MediaTask::FirePlay);
+            queue_firing_an_event(main_thread, element, ak::fly_string_raw!("play"));
 
             // Notify about playing for the element.
             notify_about_playing(main_thread, element);
@@ -837,7 +1466,7 @@ fn upon_has_ended_playback_possibly_changed(main_thread: &mut MainThread<'_>, el
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#internal-play-steps
-fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. If the media element's networkState attribute has the value NETWORK_EMPTY, invoke the media element's
     //    resource selection algorithm.
     if media_core(&element).network_state.get() == NETWORK_EMPTY {
@@ -877,25 +1506,21 @@ fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
         //    steps.
         if media_core(&element).has(MEDIA_SHOW_POSTER) {
             set_show_poster(main_thread, element, false);
-            step(main_thread, element, MediaStep::TimeMarchesOn);
+            (ops().time_marches_on)(element.cell(), TimeMarchesOnReason::NormalPlayback);
 
             // AD-HOC: Playing indicates user interaction that should allow loading data ahead.
-            step(
-                main_thread,
-                element,
-                MediaStep::StopSuspendingTheDownloadAfterFirstFrame,
-            );
+            stop_suspending_the_download_after_first_frame(main_thread, element);
         }
 
         // 3. Queue a media element task given the media element to fire an event named play at the element.
-        queue_task(main_thread, element, MediaTask::FirePlay);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("play"));
 
         // 4. If the media element's readyState attribute has the value HAVE_NOTHING, HAVE_METADATA, or
         //    HAVE_CURRENT_DATA, queue a media element task given the media element to fire an event named waiting at
         //    the element.
         let ready_state = media_core(&element).ready_state.get();
         if ready_state == HAVE_NOTHING || ready_state == HAVE_METADATA || ready_state == HAVE_CURRENT_DATA {
-            queue_task(main_thread, element, MediaTask::FireWaiting);
+            queue_firing_an_event(main_thread, element, ak::fly_string_raw!("waiting"));
         }
         //    Otherwise, the media element's readyState attribute has the value HAVE_FUTURE_DATA or HAVE_ENOUGH_DATA:
         //    notify about playing for the element.
@@ -910,7 +1535,16 @@ fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
         media_core(&element).ready_state.get(),
         HAVE_FUTURE_DATA | HAVE_ENOUGH_DATA
     ) {
-        queue_task(main_thread, element, MediaTask::ResolvePendingPlayPromises);
+        let promises_id = hold_pending_play_promises_for_kept_task(element);
+        queue_a_media_element_task(
+            main_thread,
+            element,
+            TaskRetention::KeptUntilRunnable,
+            move |main_thread, element| {
+                let promises = take_play_promises_held_for_kept_task(element, promises_id);
+                resolve_pending_play_promises(main_thread, element, &promises);
+            },
+        );
     }
 
     // 5. Set the media element's can autoplay flag to false.
@@ -918,7 +1552,7 @@ fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#internal-pause-steps
-fn pause_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn pause_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. Set the media element's can autoplay flag to false.
     set_can_autoplay(main_thread, element, false);
 
@@ -928,11 +1562,32 @@ fn pause_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
         set_paused(main_thread, element, true);
 
         // 2. Take pending play promises and let promises be the result.
+        let promises_id = hold_pending_play_promises_for_kept_task(element);
+
         // 3. Queue a media element task given the media element and the following steps:
-        //     1. Fire an event named timeupdate at the element.
-        //     2. Fire an event named pause at the element.
-        //     3. Reject pending play promises with promises and an "AbortError" DOMException.
-        queue_task(main_thread, element, MediaTask::InternalPauseSteps);
+        queue_a_media_element_task(
+            main_thread,
+            element,
+            TaskRetention::KeptUntilRunnable,
+            move |main_thread, element| {
+                let promises = take_play_promises_held_for_kept_task(element, promises_id);
+
+                // 1. Fire an event named timeupdate at the element.
+                dispatch_time_update_event(main_thread, element);
+
+                // 2. Fire an event named pause at the element.
+                fire_an_event(main_thread, element, ak::fly_string_raw!("pause"), 0);
+
+                // 3. Reject pending play promises with promises and an "AbortError" DOMException.
+                reject_pending_play_promises(
+                    main_thread,
+                    element,
+                    &promises,
+                    "AbortError",
+                    "Media playback was paused",
+                );
+            },
+        );
 
         // 4. Set the official playback position to the current playback position.
         let position = current_playback_position(main_thread, element);
@@ -953,11 +1608,7 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     set_show_poster(main_thread, element, false);
 
     // AD-HOC: A seek that clears the poster indicates user interaction that should allow loading data ahead.
-    step(
-        main_thread,
-        element,
-        MediaStep::StopSuspendingTheDownloadAfterFirstFrame,
-    );
+    stop_suspending_the_download_after_first_frame(main_thread, element);
 
     // 2. If the media element's readyState is HAVE_NOTHING, return.
     if media_core(&element).ready_state.get() == HAVE_NOTHING {
@@ -972,11 +1623,7 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     // 4. Set the seeking IDL attribute to true.
     set_seeking(main_thread, element, true);
 
-    step(
-        main_thread,
-        element,
-        MediaStep::RequestRenderingUpdateForVideoFrameCallbacks,
-    );
+    request_rendering_update_for_video_frame_callbacks(main_thread, element);
 
     // 5. If the seek was in response to a DOM method call or setting of an IDL attribute, then continue the script.
     //    The remainder of these steps must be run in parallel. With the exception of the steps marked with ⌛, they
@@ -1020,7 +1667,12 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
         //     queued anyway, and we use media element tasks to cancel ongoing operations when the media element load
         //     algorithm runs.
         //     See: https://github.com/whatwg/html/issues/2882#issuecomment-1108531815
-        queue_task(main_thread, element, MediaTask::FinishSeeking);
+        queue_a_media_element_task(
+            main_thread,
+            element,
+            TaskRetention::KeptUntilRunnable,
+            finish_seeking_element,
+        );
     }
 }
 
@@ -1041,7 +1693,7 @@ fn seek_decided(main_thread: &mut MainThread<'_>, element: NodeRef, seek: bool) 
     }
 
     // 10. Queue a media element task given the media element to fire an event named seeking at the element.
-    queue_task(main_thread, element, MediaTask::FireSeeking);
+    queue_firing_an_event(main_thread, element, ak::fly_string_raw!("seeking"));
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seek
@@ -1053,31 +1705,27 @@ fn finish_seeking_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // NOTE: We deferred setting the current playback position until the async steps have completed.
     //       This fulfills step 11.
-    step(
-        main_thread,
-        element,
-        MediaStep::UponCurrentPlaybackPositionPossiblyChanged,
-    );
+    upon_current_playback_position_possibly_changed(main_thread, element);
 
     // 15. ⌛ Run the time marches on steps.
-    step(main_thread, element, MediaStep::TimeMarchesOnForOtherReason);
+    (ops().time_marches_on)(element.cell(), TimeMarchesOnReason::Other);
 
     // 16. ⌛ Queue a media element task given the media element to fire an event named timeupdate at the element.
-    queue_task(main_thread, element, MediaTask::TimeUpdate);
+    queue_time_update_event(main_thread, element);
 
     // 17. ⌛ Queue a media element task given the media element to fire an event named seeked at the element.
-    queue_task(main_thread, element, MediaTask::FireSeeked);
+    queue_firing_an_event(main_thread, element, ak::fly_string_raw!("seeked"));
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
-fn set_current_time(main_thread: &mut MainThread<'_>, element: NodeRef, current_time: f64) {
+pub(crate) fn set_current_time(main_thread: &mut MainThread<'_>, element: NodeRef, current_time: f64) {
     // On setting, if the media element's readyState is HAVE_NOTHING, then it must set the media element's default
     // playback start position to the new value; otherwise, it must set the official playback position to the new
     // value and then seek to the new value. The new value must be interpreted as being in seconds.
     // NB: For a MediaStream, any attempt to alter it MUST be ignored.
     //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     let core = media_core(&element);
-    if core.has(MEDIA_HAS_MEDIA_STREAM_PROVIDER) {
+    if core.has_media_stream_provider() {
         return;
     }
     if core.ready_state.get() == HAVE_NOTHING {
@@ -1093,7 +1741,7 @@ fn volume_or_muted_attribute_changed(main_thread: &mut MainThread<'_>, element: 
     // Whenever either of the values that would be returned by the volume and muted IDL attributes change, the user
     // agent must queue a media element task given the media element to fire an event named volumechange at the media
     // element.
-    queue_task(main_thread, element, MediaTask::FireVolumechange);
+    queue_firing_an_event(main_thread, element, ak::fly_string_raw!("volumechange"));
 
     // Then, if the media element is not allowed to play, the user agent must run the internal pause steps for the
     // media element.
@@ -1108,7 +1756,7 @@ fn volume_or_muted_attribute_changed(main_thread: &mut MainThread<'_>, element: 
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
-fn set_volume(main_thread: &mut MainThread<'_>, element: NodeRef, volume: f64) -> MediaException {
+pub(crate) fn set_volume(main_thread: &mut MainThread<'_>, element: NodeRef, volume: f64) -> MediaException {
     let core = media_core(&element);
     if core.volume.get() == volume {
         return MediaException::None;
@@ -1153,17 +1801,7 @@ pub(crate) fn set_muted(main_thread: &mut MainThread<'_>, element: NodeRef, mute
     }
 }
 
-/// Follows a change to the muted content attribute of `element`.
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_muted_attribute_changed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    let main_thread = &mut main_thread;
-
+fn muted_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // https://html.spec.whatwg.org/multipage/media.html#concept-media-muted
     // NB: While the muted state of the element is "default", its muted content attribute says whether it is muted.
     //     Only the muted and volume IDL setters fire volumechange.
@@ -1200,7 +1838,7 @@ pub(crate) fn set_default_playback_rate(main_thread: &mut MainThread<'_>, elemen
     // NB: For a MediaStream, any attempt to alter it MUST be ignored, which also means that the ratechange event will
     //     not fire. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     let core = media_core(&element);
-    if core.has(MEDIA_HAS_MEDIA_STREAM_PROVIDER) {
+    if core.has_media_stream_provider() {
         return;
     }
 
@@ -1208,7 +1846,7 @@ pub(crate) fn set_default_playback_rate(main_thread: &mut MainThread<'_>, elemen
     // changed directly by the user agent, e.g. in response to user control), the user agent must queue a media
     // element task given the media element to fire an event named ratechange at the media element.
     if core.default_playback_rate.get() != new_value {
-        queue_task(main_thread, element, MediaTask::FireRatechange);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("ratechange"));
     }
 
     // on setting the attribute must be set to the new value.
@@ -1220,7 +1858,7 @@ pub(crate) fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeR
     // NB: For a MediaStream, any attempt to alter it MUST be ignored, which also means that the ratechange event will
     //     not fire. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     let core = media_core(&element);
-    if core.has(MEDIA_HAS_MEDIA_STREAM_PROVIDER) {
+    if core.has_media_stream_provider() {
         return MediaException::None;
     }
 
@@ -1235,7 +1873,7 @@ pub(crate) fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeR
     // changed directly by the user agent, e.g. in response to user control), the user agent must queue a media
     // element task given the media element to fire an event named ratechange at the media element.
     if core.playback_rate.get() != new_value {
-        queue_task(main_thread, element, MediaTask::FireRatechange);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("ratechange"));
     }
 
     // 2. Set playbackRate to the new value, and if the element is potentially playing, change the playback speed.
@@ -1269,7 +1907,7 @@ pub(crate) fn set_duration(
     // position ends up being greater than the time of the end of the media resource, then the user agent must also
     // seek to the time of the end of the media resource.
     if !duration.is_nan() {
-        queue_task(main_thread, element, MediaTask::FireDurationchange);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("durationchange"));
 
         let playback_position = match playback_position_before_the_change {
             Some(position) => position,
@@ -1323,36 +1961,44 @@ fn reached_end_of_media_playback(main_thread: &mut MainThread<'_>, element: Node
     //         removes the remaining tasks instead of firing ended at the new resource.
 
     // 1. Fire an event named timeupdate at the media element.
-    queue_task(main_thread, element, MediaTask::TimeUpdate);
+    queue_time_update_event(main_thread, element);
 
-    queue_task(main_thread, element, MediaTask::PauseIfEndedPlayback);
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilRunnable,
+        |main_thread, element| {
+            // 2. If the media element has ended playback, the direction of playback is forwards, and paused is false,
+            //    then:
+            if has_ended_playback(main_thread, element, IgnoreLoopAttribute::No)
+                && media_core(&element).direction_of_playback_is_forwards()
+                && !media_core(&element).paused()
+            {
+                // 1. Set the paused attribute to true.
+                set_paused(main_thread, element, true);
+
+                // AD-HOC: Take the pending play promises before firing pause, so that play() calls in the pause handler
+                //         are not rejected.
+                let promises = take_pending_play_promises(element);
+
+                // 2. Fire an event named pause at the media element.
+                fire_an_event(main_thread, element, ak::fly_string_raw!("pause"), 0);
+
+                // 3. Take pending play promises and reject pending play promises with the result and an "AbortError"
+                //    DOMException.
+                reject_pending_play_promises(
+                    main_thread,
+                    element,
+                    &promises,
+                    "AbortError",
+                    "Media playback has ended",
+                );
+            }
+        },
+    );
 
     // 3. Fire an event named ended at the media element.
-    queue_task(main_thread, element, MediaTask::FireEnded);
-}
-
-/// The second of the steps that reaching the end of the media resource queues a media element task for.
-/// https://html.spec.whatwg.org/multipage/media.html#reaches-the-end
-fn pause_if_ended_playback(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // 2. If the media element has ended playback, the direction of playback is forwards, and paused is false, then:
-    if has_ended_playback(main_thread, element, IgnoreLoopAttribute::No)
-        && media_core(&element).direction_of_playback_is_forwards()
-        && !media_core(&element).paused()
-    {
-        // 1. Set the paused attribute to true.
-        set_paused(main_thread, element, true);
-
-        // AD-HOC: Take the pending play promises before firing pause, so that play() calls in the pause handler
-        //         are not rejected.
-        // 2. Fire an event named pause at the media element.
-        // 3. Take pending play promises and reject pending play promises with the result and an "AbortError"
-        //    DOMException.
-        step(
-            main_thread,
-            element,
-            MediaStep::FirePauseAndRejectPendingPlayPromisesForEndedPlayback,
-        );
-    }
+    queue_firing_an_event(main_thread, element, ak::fly_string_raw!("ended"));
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#media-element-load-algorithm
@@ -1375,26 +2021,36 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
     //           promises, immediately resolve or reject those promises in the order the corresponding tasks were
     //           queued.
     // 5. Remove each task in pending tasks from its task queue.
-    step(
-        main_thread,
-        element,
-        MediaStep::AbortTheResourceSelectionAndPendingTasks,
+    // NB: The resource selection algorithm in its children mode also resumes from changes to the element's children,
+    //     so end it too.
+    end_source_selection(element);
+    step(main_thread, element, MediaStep::RemovePendingTasks);
+    // AD-HOC: The task that performs automatic text track selection after a track element's text track is added is on
+    //         the same task source, but nothing in the load algorithm queues it again. Queue it again, so that a track
+    //         added in the same task as a load is still selected.
+    (ops().text_track_tasks_removed)(element.cell());
+    drop(
+        media_core(&element)
+            .state
+            .ensure()
+            .play_promises_held_for_kept_tasks
+            .take(),
     );
 
     // 6. If the media element's networkState is set to NETWORK_LOADING or NETWORK_IDLE, queue a media element task
     //    given the media element to fire an event named abort at the media element.
     let network_state = media_core(&element).network_state.get();
     if network_state == NETWORK_LOADING || network_state == NETWORK_IDLE {
-        queue_task(main_thread, element, MediaTask::FireAbort);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("abort"));
     }
 
     // 7. If the media element's networkState is not set to NETWORK_EMPTY:
     if network_state != NETWORK_EMPTY {
         // 1. Queue a media element task given the media element to fire an event named emptied at the media element.
-        queue_task(main_thread, element, MediaTask::FireEmptied);
+        queue_firing_an_event(main_thread, element, ak::fly_string_raw!("emptied"));
 
         // 2. If a fetching process is in progress for the media element, the user agent should stop it.
-        step(main_thread, element, MediaStep::CancelTheFetchingProcess);
+        cancel_the_fetching_process(element);
 
         // 3. If the media element's assigned media provider object is a MediaSource object, then detach it.
         // AD-HOC: We detach the attached MediaSource whether or not it's the assigned media provider object, since a
@@ -1405,10 +2061,10 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
         //         This step is also unusable as written: The srcObject setter sets the new value before invoking this.
         //         So, the assigned media provider object here is already the incoming one, not the one being replaced.
         //         https://github.com/whatwg/html/issues/12757
-        step(main_thread, element, MediaStep::DetachAttachedMediaSource);
+        detach_attached_media_source(main_thread, element);
 
         // 4. Forget the media element's media-resource-specific tracks.
-        step(main_thread, element, MediaStep::ForgetMediaResourceSpecificTracks);
+        forget_media_resource_specific_tracks(main_thread, element);
 
         // 5. If readyState is not set to HAVE_NOTHING, then set it to that state.
         if media_core(&element).ready_state.get() != HAVE_NOTHING {
@@ -1422,7 +2078,14 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
 
             // 2. Take pending play promises and reject pending play promises with the result and an "AbortError"
             //    DOMException.
-            step(main_thread, element, MediaStep::RejectPendingPlayPromisesForAbortedLoad);
+            let promises = take_pending_play_promises(element);
+            reject_pending_play_promises(
+                main_thread,
+                element,
+                &promises,
+                "AbortError",
+                "Media playback was aborted",
+            );
         }
 
         // 7. If seeking is true, set it to false.
@@ -1439,7 +2102,7 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
 
             // If this changed the official playback position, then queue a media element task given the media element
             // to fire an event named timeupdate at the media element.
-            queue_task(main_thread, element, MediaTask::TimeUpdate);
+            queue_time_update_event(main_thread, element);
         }
 
         // 9. Set the timeline offset to Not-a-Number (NaN).
@@ -1457,7 +2120,10 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
     }
 
     // 9. Set the error attribute to null and the can autoplay flag to true.
-    step(main_thread, element, MediaStep::ClearError);
+    let core = media_core(&element);
+    core.error.clear();
+    core.error_code.set(MEDIA_ERROR_NONE);
+    step(main_thread, element, MediaStep::MarkMediaSessionDirty);
     set_can_autoplay(main_thread, element, true);
 
     // 10. Invoke the media element's resource selection algorithm.
@@ -1467,8 +2133,45 @@ fn load_element(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaExce
     MediaException::None
 }
 
+/// https://html.spec.whatwg.org/multipage/media.html#forget-the-media-element's-media-resource-specific-tracks
+pub(super) fn forget_media_resource_specific_tracks(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // When a media element is to forget the media element's media-resource-specific tracks, the user agent must remove
+    // from the media element's list of text tracks all the media-resource-specific text tracks, then empty the media
+    // element's audioTracks attribute's AudioTrackList object, then empty the media element's videoTracks attribute's
+    // VideoTrackList object. No events (in particular, no removetrack events) are fired as part of this; the error and
+    // emptied events, fired by the algorithms that invoke this one, can be used instead.
+    if let Some(playback_manager) = playback_manager(main_thread, element) {
+        playback_manager.set_on_playback_state_change(None);
+        playback_manager.set_on_seek_decided(None);
+        playback_manager.set_on_playback_state_settled_change(None);
+    }
+    step(main_thread, element, MediaStep::ReleaseActiveVideoSink);
+    media_core(&element).set(MEDIA_DATA_IS_CORS_CROSS_ORIGIN, false);
+    (ops().remove_all_audio_and_video_tracks)(element.cell());
+    step(main_thread, element, MediaStep::UpdateAudioPlayState);
+    if let Some(media_stream_playback) = media_stream_playback(&element) {
+        media_stream_playback.stop();
+        media_core(&element).state.ensure().media_stream_playback.replace(None);
+        media_core(&element).set(MEDIA_PLAYS_MEDIA_STREAM, false);
+    }
+    media_core(&element).playback_manager.clear();
+    step(main_thread, element, MediaStep::UpdatePendingActivity);
+    media_core(&element).last_known_current_playback_position.set(f64::NAN);
+    start_or_stop_playback_position_update_timer(main_thread, element);
+    step(main_thread, element, MediaStep::UpdateScreenWakeLock);
+
+    // NB: At this point, we no longer have any selected tracks to derive the video dimensions from.
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        html_video_element::set_intrinsic_video_dimensions(main_thread, element, None);
+    }
+}
+
+pub(super) fn media_stream_playback(element: &NodeRef) -> Option<Rc<dyn MediaStreamPlayback>> {
+    media_core(element).state.get()?.media_stream_playback.borrow().clone()
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
-fn text_track_mode_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn text_track_mode_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // Whenever a text track that is in a media element's list of text tracks has its text track mode change value, the
     // user agent must run the following steps for the media element:
 
@@ -1482,22 +2185,23 @@ fn text_track_mode_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     core.set(MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION, true);
 
     // 3. Queue a media element task given the media element to run these steps:
-    queue_task(main_thread, element, MediaTask::NotifyAboutTextTrackChange);
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilRunnable,
+        |main_thread, element| {
+            // 1. Unset the media element's pending text track change notification flag.
+            media_core(&element).set(MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION, false);
+
+            // 2. Fire an event named change at the media element's textTracks attribute's TextTrackList object.
+            step(main_thread, element, MediaStep::FireChangeAtTextTracks);
+        },
+    );
 
     // 4. If the media element's show poster flag is not set, run the time marches on steps.
     if !media_core(&element).has(MEDIA_SHOW_POSTER) {
-        step(main_thread, element, MediaStep::TimeMarchesOnForOtherReason);
+        (ops().time_marches_on)(element.cell(), TimeMarchesOnReason::Other);
     }
-}
-
-/// The steps that the steps run when the mode of a text track changes queue a media element task for.
-/// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
-fn notify_about_text_track_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // 1. Unset the media element's pending text track change notification flag.
-    media_core(&element).set(MEDIA_PENDING_TEXT_TRACK_CHANGE_NOTIFICATION, false);
-
-    // 2. Fire an event named change at the media element's textTracks attribute's TextTrackList object.
-    step(main_thread, element, MediaStep::FireChangeAtTextTracks);
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
@@ -1516,7 +2220,12 @@ pub(crate) fn select_resource(main_thread: &mut MainThread<'_>, element: NodeRef
     // 4. Await a stable state, allowing the task that invoked this algorithm to continue. The synchronous section
     //    consists of all the remaining steps of this algorithm until the algorithm says the synchronous section has
     //    ended. (Steps in synchronous sections are marked with ⌛.)
-    queue_task(main_thread, element, MediaTask::SelectResourceInStableState);
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+        select_resource_in_stable_state,
+    );
 }
 
 /// The steps of the resource selection algorithm of `element` that run in its first synchronous section.
@@ -1532,7 +2241,7 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
     }
 
     // 6. ⌛ If the media element has an assigned media provider object, then let mode be object.
-    let mode = if step(main_thread, element, MediaStep::HasAssignedMediaProviderObject) {
+    let mode = if media_core(&element).assigned_media_provider_object_kind.get() != MediaProviderKind::None {
         Mode::Object
     }
     // ⌛ Otherwise, if the media element has no assigned media provider object but has a src attribute, then let mode
@@ -1563,19 +2272,78 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
     set_network_state(main_thread, element, NETWORK_LOADING);
 
     // 8. ⌛ Queue a media element task given the media element to fire an event named loadstart at the media element.
-    queue_task(main_thread, element, MediaTask::FireLoadstart);
+    queue_firing_an_event(main_thread, element, ak::fly_string_raw!("loadstart"));
 
     // 9. Run the appropriate steps from the following list:
     match mode {
         // -> If mode is object
-        // -> If mode is attribute
-        // NB: C++ runs these steps, which fetch the resource the element names, and fail with the media provider or
-        //     with the attribute where that fails.
         Mode::Object => {
-            step(main_thread, element, MediaStep::LoadAssignedMediaProviderObject);
+            // 1. ⌛ Set the currentSrc attribute to the empty string.
+            set_current_src(element, ak::Utf16String::default());
+
+            // 2. End the synchronous section, continuing the remaining steps in parallel.
+
+            // 3. Run the resource fetch algorithm with the assigned media provider object. If that algorithm returns
+            //    without aborting this one, then the load failed.
+            queue_a_media_element_task(
+                main_thread,
+                element,
+                TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+                |main_thread, element| {
+                    let core = media_core(&element);
+                    core.state.ensure().failure_steps.set(Some(FailureSteps::MediaProvider));
+                    let kind = core.assigned_media_provider_object_kind.get();
+                    // SAFETY: The element keeps the object, which is of an interface that the Rust bindings implement.
+                    let object = unsafe { core.assigned_media_provider_object.interface_object() };
+                    let Some(object) = object else {
+                        return;
+                    };
+                    load_local_resource(main_thread, element, kind, object);
+                },
+            );
+
+            // 6. Return. The element won't attempt to load another resource until this algorithm is triggered again.
         }
+        // -> If mode is attribute
         Mode::Attribute => {
-            step(main_thread, element, MediaStep::LoadSrcAttribute);
+            // 1. ⌛ If the src attribute's value is the empty string, then end the synchronous section, and jump down to
+            //    the failed with attribute step below.
+            let src = attribute_value(main_thread, element, ak::fly_string_raw!("src"));
+            if src.is_empty() {
+                failed_with_attribute(
+                    main_thread,
+                    element,
+                    ak::Utf16String::from_ascii(b"The 'src' attribute is empty"),
+                );
+                return;
+            }
+
+            // 2. ⌛ Let urlRecord be the result of encoding-parsing a URL given the src attribute's value, relative to
+            //    the media element's node document when the src attribute was last changed.
+            let url_record = element.document_object().encoding_parse_url(src.as_units());
+
+            // 3. ⌛ If urlRecord is not failure, then set the currentSrc attribute to the result of applying the URL
+            //    serializer to urlRecord.
+            if let Some(url_record) = &url_record {
+                set_current_src(element, serialized_url(url_record));
+            }
+
+            // 4. End the synchronous section, continuing the remaining steps in parallel.
+
+            // 5. If urlRecord was obtained successfully, run the resource fetch algorithm with urlRecord. If that
+            //    algorithm returns without aborting this one, then the load failed.
+            queue_a_media_element_task(
+                main_thread,
+                element,
+                TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+                |main_thread, element| {
+                    if let Some(url_record) = url_record {
+                        load_url_resource(main_thread, element, url_record, FailureSteps::Attribute);
+                    }
+                },
+            );
+
+            // 8. Return. The element won't attempt to load another resource until this algorithm is triggered again.
         }
         // -> Otherwise (mode is children)
         Mode::Children(candidate) => {
@@ -1615,6 +2383,75 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
     }
 }
 
+/// The failed with media provider step of the resource selection algorithm of `element`, with `message` for the
+/// MediaError.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+pub(super) fn failed_with_media_provider(main_thread: &mut MainThread<'_>, element: NodeRef, message: ak::Utf16String) {
+    // 4. Failed with media provider: Reaching this step indicates that the media resource failed to load. Take pending
+    //    play promises and queue a media element task given the media element to run the dedicated media source failure
+    //    steps with the result.
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+        move |main_thread, element| dedicated_media_source_failure_steps(main_thread, element, &message),
+    );
+
+    // 5. Wait for the task queued by the previous step to have executed.
+    // AD-HOC: All calls to the failure steps immediately return, so we do not actually need to wait here.
+}
+
+/// The failed with attribute step of the resource selection algorithm of `element`, with `message` for the MediaError.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+pub(super) fn failed_with_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, message: ak::Utf16String) {
+    // 6. Failed with attribute: Reaching this step indicates that the media resource failed to load or that the given
+    //    URL could not be parsed. Take pending play promises and queue a media element task given the media element to
+    //    run the dedicated media source failure steps with the result.
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+        move |main_thread, element| dedicated_media_source_failure_steps(main_thread, element, &message),
+    );
+
+    // 7. Wait for the task queued by the previous step to have executed.
+    // AD-HOC: All calls to the failure steps immediately return, so we do not actually need to wait here.
+}
+
+fn set_current_src(element: NodeRef, current_src: ak::Utf16String) {
+    // SAFETY: This runs on the main thread, and nothing borrows the string.
+    drop(unsafe { media_core(&element).current_src.replace(current_src) });
+}
+
+fn serialized_url(url: &Url) -> ak::Utf16String {
+    ak::Utf16String::from_ascii(url.serialize(ExcludeFragment::No).as_bytes())
+}
+
+/// The value of the attribute `name` of `node`, an element, or the empty string where it has none.
+fn attribute_value(main_thread: &mut MainThread<'_>, node: NodeRef, name: usize) -> ak::Utf16String {
+    let element = node.read(main_thread).as_element().expect("the node is an element");
+    attribute(element, name).map_or_else(ak::Utf16String::default, StringField::to_utf16_string)
+}
+
+pub(super) fn end_source_selection(element: NodeRef) {
+    let core = media_core(&element);
+    core.set(MEDIA_HAS_SOURCE_SELECTION, false);
+    core.source_candidate.set(None);
+    core.node_before_pointer.set(None);
+}
+
+/// https://w3c.github.io/media-source/#mediasource-detach
+pub(super) fn detach_attached_media_source(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let core = media_core(&element);
+    // SAFETY: The element keeps the MediaSource, which the Rust bindings implement.
+    let Some(media_source) = (unsafe { core.attached_media_source.interface_object() }) else {
+        return;
+    };
+    (ops().media_source_detach_from_media_element)(media_source);
+    core.attached_media_source.clear();
+    step(main_thread, element, MediaStep::UpdatePendingActivity);
+}
+
 /// The first child of `element` that is a source element.
 fn first_source_element_child(element: NodeRef) -> Option<NodeRef> {
     let mut child = element.first_child();
@@ -1629,13 +2466,13 @@ fn first_source_element_child(element: NodeRef) -> Option<NodeRef> {
 
 /// The candidate of the resource selection algorithm of `element`, where it has one.
 fn source_candidate(element: &NodeRef) -> Option<NodeRef> {
-    // SAFETY: The element keeps its candidate alive, which C++ visits.
+    // SAFETY: The element keeps its candidate alive.
     unsafe { NodeRef::from_member(&media_core(element).source_candidate) }
 }
 
 /// The node after the pointer of the resource selection algorithm of `element`, where that is not the end of the list.
 fn node_after_pointer(element: NodeRef) -> Option<NodeRef> {
-    // SAFETY: The element keeps the node before its pointer alive, which C++ visits.
+    // SAFETY: The element keeps the node before its pointer alive.
     match unsafe { NodeRef::from_member(&media_core(&element).node_before_pointer) } {
         Some(node_before_pointer) => node_before_pointer.next_sibling(),
         None => element.first_child(),
@@ -1644,9 +2481,40 @@ fn node_after_pointer(element: NodeRef) -> Option<NodeRef> {
 
 /// Whether `selection` names the run of the resource selection algorithm of `element` in its children mode that goes
 /// on, which a later run of the media element load algorithm replaces.
-fn is_current_source_selection(element: &NodeRef, selection: u64) -> bool {
+fn is_current_source_selection(element: &NodeRef, selection: u32) -> bool {
     let core = media_core(element);
-    core.has(MEDIA_HAS_SOURCE_SELECTION) && u64::from(core.source_selection.get()) == selection
+    core.has(MEDIA_HAS_SOURCE_SELECTION) && core.source_selection.get() == selection
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
+pub(crate) fn can_play_type(r#type: Utf16StringUnits<'_>) -> MediaSupport {
+    // The canPlayType(type) method must:
+    // - return the empty string if type is a type that the user agent knows it cannot render or is the type
+    //   "application/octet-stream"
+    // - return "probably" if the user agent is confident that the type represents a media resource that it can render
+    //   if used in with this audio or video element
+    // - return "maybe" otherwise. Implementers are encouraged to return "maybe" unless the type can be confidently
+    //   established as being supported or not
+    // Generally, a user agent should never return "probably" for a type that allows the codecs parameter if that
+    // parameter is not present.
+    if units_equal_ascii(r#type, "application/octet-stream") {
+        return MediaSupport::NotSupported;
+    }
+
+    let Some(mime_type) = MimeType::parse(&code_points(r#type)) else {
+        return MediaSupport::NotSupported;
+    };
+
+    let Ok(media_client) = Client::acquire() else {
+        return MediaSupport::NotSupported;
+    };
+    let codecs_parameter = mime_type
+        .parameters()
+        .find(|(name, _)| *name == "codecs")
+        .map(|(_, codecs)| codecs.to_owned());
+    media_client
+        .query_file_media_support(mime_type.type_(), mime_type.subtype(), codecs_parameter)
+        .support
 }
 
 /// The process candidate step of the resource selection algorithm of `element`, and the steps that follow it up to the
@@ -1654,18 +2522,13 @@ fn is_current_source_selection(element: &NodeRef, selection: u64) -> bool {
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
 fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let candidate = source_candidate(&element).expect("the resource selection algorithm processes a candidate");
+    let selection = media_core(&element).source_selection.get();
 
     // 2. ⌛ Process candidate: If candidate does not have a src attribute, or if its src attribute's value is the empty
     //    string, then end the synchronous section, and jump down to the failed with elements step below.
-    let has_src = {
-        let candidate = candidate
-            .read(main_thread)
-            .as_element()
-            .expect("a source element is an element");
-        attribute(candidate, ak::fly_string_raw!("src")).is_some_and(|src| !src.is_empty())
-    };
-    if !has_src {
-        failed_with_elements(main_thread, element);
+    let src = attribute_value(main_thread, candidate, ak::fly_string_raw!("src"));
+    if src.is_empty() {
+        failed_with_elements(main_thread, element, selection);
         return;
     }
 
@@ -1674,59 +2537,84 @@ fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // 4. ⌛ Let urlRecord be the result of encoding-parsing a URL given candidate's src attribute's value, relative to
     //    candidate's node document when the src attribute was last changed.
+    let url_record = candidate.document_object().encoding_parse_url(src.as_units());
+
     // 5. ⌛ If urlRecord is failure, then end the synchronous section, and jump down to the failed with elements step
     //    below.
+    let Some(url_record) = url_record else {
+        failed_with_elements(main_thread, element, selection);
+        return;
+    };
+
     // 6. ⌛ If candidate has a type attribute whose value, when parsed as a MIME type (including any codecs described
     //    by the codecs parameter, for types that define that parameter), represents a type that the user agent knows
     //    it cannot render, then end the synchronous section, and jump down to the failed with elements step below.
+    // NB: An empty type attribute names no type, so unlike an unparseable one, it doesn't rule the source out.
+    let r#type = attribute_value(main_thread, candidate, ak::fly_string_raw!("type"));
+    if !r#type.is_empty() && can_play_type(r#type.as_units()) == MediaSupport::NotSupported {
+        failed_with_elements(main_thread, element, selection);
+        return;
+    }
+
     // 7. ⌛ Set the currentSrc attribute to the result of applying the URL serializer to urlRecord.
+    set_current_src(element, serialized_url(&url_record));
+
     // 8. End the synchronous section, continuing the remaining steps in parallel.
+
     // 9. Run the resource fetch algorithm with urlRecord. If that algorithm returns without aborting this one, then
     //    the load failed.
-    // NB: C++ runs these steps, and has the fetch report its failure to rust_html_media_source_candidate_failed(),
-    //     with the run of the algorithm that MediaCore::source_selection names.
-    if !step(main_thread, element, MediaStep::FetchSourceCandidate) {
-        failed_with_elements(main_thread, element);
-    }
+    // NB: The fetch can only fail with the elements while readyState is HAVE_NOTHING. After that, every failure takes
+    //     the media data processing steps instead.
+    load_url_resource(main_thread, element, url_record, FailureSteps::Elements(selection));
 }
 
-/// The failed with elements step of the resource selection algorithm of `element`.
+/// The failed with elements step of the resource selection algorithm of `element`, for the run of the algorithm that
+/// `selection` names.
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
-fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef, selection: u32) {
     // 9. Failed with elements: If candidate is not null, then queue a media element task given the media element to
     //    fire an event named error at candidate.
     // NB: The steps after this one run in that same task (see the FIXME in continue_after_failure()), so it's queued
     //     even when candidate is null, and checks candidate when it runs.
-    let selection = u64::from(media_core(&element).source_selection.get());
-    hooks::queue_media_element_task(main_thread, element, MediaTask::FailedWithElements, selection);
-}
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+        move |main_thread, element| {
+            // A later load replaced this run of the algorithm, and that run decides what loads now.
+            if !is_current_source_selection(&element, selection) {
+                return;
+            }
 
-/// The steps of the task that the failed with elements step of the resource selection algorithm of `element` queues,
-/// for the run of the algorithm that `selection` names.
-fn failed_with_elements_task(main_thread: &mut MainThread<'_>, element: NodeRef, selection: u64) {
-    // A later load replaced this run of the algorithm, and that run decides what loads now.
-    if !is_current_source_selection(&element, selection) {
-        return;
-    }
+            if let Some(candidate) = source_candidate(&element) {
+                // NB: This runs script, which can change anything about the element.
+                fire_an_event(main_thread, candidate, ak::fly_string_raw!("error"), 0);
+            }
 
-    if media_core(&element).source_candidate.get().is_some() {
-        // NB: This runs script, which can change anything about the element.
-        step(main_thread, element, MediaStep::FireErrorAtSourceCandidate);
-    }
+            // NB: An error listener that invoked the load algorithm (by setting src, e.g.) aborted this selection.
+            if !is_current_source_selection(&element, selection) {
+                return;
+            }
 
-    // NB: An error listener that invoked the load algorithm (by setting src, e.g.) aborted this selection.
-    if !is_current_source_selection(&element, selection) {
-        return;
-    }
+            // NB: An error listener can also adopt the element into a document that isn't fully active, where nothing
+            //     can be fetched. So go on from a task that waits until the element is back in a fully active document.
+            if !step(main_thread, element, MediaStep::NodeDocumentIsFullyActive) {
+                queue_a_media_element_task(
+                    main_thread,
+                    element,
+                    TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+                    move |main_thread, element| {
+                        if is_current_source_selection(&element, selection) {
+                            continue_after_failure(main_thread, element);
+                        }
+                    },
+                );
+                return;
+            }
 
-    // NB: An error listener can also adopt the element into a document that isn't fully active, where nothing can
-    //     be fetched. So go on from a task that waits until the element is back in a fully active document.
-    if !step(main_thread, element, MediaStep::NodeDocumentIsFullyActive) {
-        hooks::queue_media_element_task(main_thread, element, MediaTask::ContinueAfterFailure, selection);
-        return;
-    }
-
-    continue_after_failure(main_thread, element);
+            continue_after_failure(main_thread, element);
+        },
+    );
 }
 
 fn continue_after_failure(main_thread: &mut MainThread<'_>, element: NodeRef) {
@@ -1736,8 +2624,12 @@ fn continue_after_failure(main_thread: &mut MainThread<'_>, element: NodeRef) {
     //        This seems to match the intent in https://github.com/whatwg/html/issues/2882#issuecomment-1108531815.
     //        Update this if the spec is clarified in regard to this step.
 
+    // NB: Detach the attached MediaSource before the next step, for the same reason as the dedicated media source
+    //     failure steps do.
+    detach_attached_media_source(main_thread, element);
+
     // 11. ⌛ Forget the media element's media-resource-specific tracks.
-    step(main_thread, element, MediaStep::ForgetMediaResourceSpecificTracks);
+    forget_media_resource_specific_tracks(main_thread, element);
 
     find_next_candidate(main_thread, element);
 }
@@ -1786,11 +2678,19 @@ fn waiting(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = media_core(&element);
     let wait = core.source_selection_wait_count.get().wrapping_add(1);
     core.source_selection_wait_count.set(wait);
-    hooks::queue_media_element_task(
+    queue_a_media_element_task(
         main_thread,
         element,
-        MediaTask::StopDelayingTheLoadEventForWait,
-        u64::from(wait),
+        TaskRetention::KeptUntilNodeDocumentIsFullyActive,
+        move |main_thread, element| {
+            let core = media_core(&element);
+            if core.has(MEDIA_HAS_SOURCE_SELECTION)
+                && core.has(MEDIA_SOURCE_SELECTION_IS_WAITING)
+                && core.source_selection_wait_count.get() == wait
+            {
+                set_delaying_the_load_event(main_thread, element, false);
+            }
+        },
     );
 
     // 20. End the synchronous section, continuing the remaining steps in parallel.
@@ -1825,7 +2725,7 @@ fn wait_for_next_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
 }
 
 /// Resumes the resource selection algorithm of `element` where it waits, as its children changed.
-fn process_next_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(super) fn process_next_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // NB: Nothing is queued while the node document isn't fully active. Once it is, the element calls this again.
     if !media_core(&element).has(MEDIA_SOURCE_SELECTION_IS_WAITING)
         || node_after_pointer(element).is_none()
@@ -1836,8 +2736,21 @@ fn process_next_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // NB: The pointer itself is still kept in place synchronously, by source_element_child_removed(). Each change
     //     queues a task of its own, and once one task has resumed the selection, the rest find it no longer waiting.
-    let selection = u64::from(media_core(&element).source_selection.get());
-    hooks::queue_media_element_task(main_thread, element, MediaTask::ResumeWaitingSourceSelection, selection);
+    let selection = media_core(&element).source_selection.get();
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::DroppedWithDocument,
+        move |main_thread, element| {
+            // A later load replaced this selection, and that selection decides what loads now.
+            if is_current_source_selection(&element, selection)
+                && media_core(&element).has(MEDIA_SOURCE_SELECTION_IS_WAITING)
+                && step(main_thread, element, MediaStep::NodeDocumentIsFullyActive)
+            {
+                wait_for_next_candidate(main_thread, element);
+            }
+        },
+    );
 }
 
 /// Keeps the pointer of the resource selection algorithm of `element` in place as `child` is removed from it, or moved
@@ -1861,87 +2774,29 @@ fn source_element_child_left(element: NodeRef, child: NodeRef) {
     }
 }
 
-/// Reports a change of the children of `element`, a media element whose resource selection algorithm runs in its
-/// children mode: the removal of `child`, whose previous sibling was `old_previous_sibling`, where `child` is not null,
-/// the removal of all its children where `all_children_removed` says so, and an insertion otherwise.
-///
-/// # Safety
-///
-/// As for [`media_element`], and the other nodes must be live.
+/// Reports to the resource selection algorithm of `element`, which runs in its children mode, that a child moved into it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_source_selection_children_changed(
-    element: &NodeCell,
-    child: Option<&NodeCell>,
-    old_previous_sibling: Option<&NodeCell>,
-    all_children_removed: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    if let Some(child) = child {
-        // SAFETY: The nodes are live.
-        let child = unsafe { NodeRef::from_cell(child, &main_thread) };
-        // SAFETY: The nodes are live.
-        let old_previous_sibling = old_previous_sibling.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
-        source_element_child_removed(element, child, old_previous_sibling);
-        source_element_child_left(element, child);
-    } else if all_children_removed {
-        let core = media_core(&element);
-        core.node_before_pointer.set(None);
-        core.source_candidate.set(None);
-    }
+pub extern "C" fn rust_html_media_source_selection_child_moved_in(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     process_next_candidate(&mut main_thread, element);
 }
 
 /// Reports to the resource selection algorithm of `element`, which runs in its children mode, that `child`, whose
 /// previous sibling was `old_previous_sibling`, moved out of it, or within it.
-///
-/// # Safety
-///
-/// As for [`media_element`], and the other nodes must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_source_selection_child_moved_out(
-    element: &NodeCell,
-    child: &NodeCell,
-    old_previous_sibling: Option<&NodeCell>,
+pub extern "C" fn rust_html_media_source_selection_child_moved_out(
+    element: EntryNode<'_>,
+    child: &LentNode,
+    old_previous_sibling: Option<&LentNode>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    // SAFETY: The nodes are live.
-    let child = unsafe { NodeRef::from_cell(child, &main_thread) };
-    // SAFETY: The nodes are live.
-    let old_previous_sibling = old_previous_sibling.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let (mut main_thread, element) = element.enter();
+    let child = child.hold(&main_thread);
+    let old_previous_sibling = old_previous_sibling.map(|node| node.hold(&main_thread));
     source_element_child_removed(element, child, old_previous_sibling);
     // NB: A child moved within this element is still in it, so it stays the candidate.
     if child.parent() != Some(element) {
         source_element_child_left(element, child);
     }
-    process_next_candidate(&mut main_thread, element);
-}
-
-/// Reports the failure of the resource fetch algorithm that the resource selection algorithm of `element` ran for a
-/// candidate, in the run of the algorithm that `selection` names.
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_source_candidate_failed(element: &NodeCell, selection: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    // NB: The failure of a run that a later one replaced queues a task that finds it so.
-    hooks::queue_media_element_task(&mut main_thread, element, MediaTask::FailedWithElements, selection);
-}
-
-/// Resumes the resource selection algorithm of `element` where it waits for a child, now that its node document is
-/// fully active.
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_resume_source_selection(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
     process_next_candidate(&mut main_thread, element);
 }
 
@@ -1952,16 +2807,13 @@ pub unsafe extern "C" fn rust_html_media_resume_source_selection(element: &NodeC
 pub(crate) unsafe fn media_element(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let element = NodeRef::from_cell(element, &main_thread);
     (main_thread, element)
 }
 
 // Where the media data that a playback manager plays comes from.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum PlaybackManagerSource {
+pub(super) enum PlaybackManagerSource {
     // The resource fetch algorithm in its remote mode.
     Remote,
     // An attached MediaSource.
@@ -1970,7 +2822,7 @@ pub enum PlaybackManagerSource {
     MediaStream,
 }
 
-fn weak_element(element: NodeRef) -> WeakImpl {
+pub(super) fn weak_element(element: NodeRef) -> WeakImpl {
     // SAFETY: The element is a live cell, and this runs on the main thread, which owns its heap.
     unsafe { WeakImpl::for_cell(NonNull::from(element.cell()).cast()) }
 }
@@ -1985,7 +2837,11 @@ pub(crate) fn with_live_element(weak_element: &WeakImpl, steps: impl FnOnce(&mut
     steps(&mut main_thread, element);
 }
 
-fn listen_to_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef, source: PlaybackManagerSource) {
+pub(super) fn listen_to_playback_manager(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    source: PlaybackManagerSource,
+) {
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
 
     let weak = weak_element(element);
@@ -2005,15 +2861,20 @@ fn listen_to_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef
         });
     })));
 
-    let buffered_ranges_changed = match source {
-        PlaybackManagerSource::Remote => MediaTask::RemoteBufferedRangesChanged,
-        PlaybackManagerSource::MediaSource => MediaTask::MediaSourceBufferedRangesChanged,
+    let buffered_ranges_changed: fn(&mut MainThread<'_>, NodeRef) = match source {
+        PlaybackManagerSource::Remote => remote_buffered_ranges_changed,
+        PlaybackManagerSource::MediaSource => media_source_buffered_ranges_changed,
         PlaybackManagerSource::MediaStream => return,
     };
     let weak = weak_element(element);
     playback_manager.set_on_buffered_ranges_change(Some(Rc::new(move || {
         with_live_element(&weak, |main_thread, element| {
-            queue_task(main_thread, element, buffered_ranges_changed);
+            queue_a_media_element_task(
+                main_thread,
+                element,
+                TaskRetention::DroppedWithDocument,
+                buffered_ranges_changed,
+            );
         });
     })));
     let weak = weak_element(element);
@@ -2024,14 +2885,12 @@ fn listen_to_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef
     })));
 }
 
-fn listen_for_playback_manager_errors(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(super) fn listen_for_playback_manager_errors(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
     let weak = weak_element(element);
     playback_manager.set_on_error(Some(Rc::new(move |error| {
         with_live_element(&weak, |main_thread, element| {
-            let generation = media_core(&element).playback_manager.generation_of_current();
-            let message = ak::Utf16String::from_utf8(error.description());
-            hooks::media_playback_manager_error(main_thread, element, message.raw_identity(), generation);
+            handle_playback_manager_error(main_thread, element, ak::Utf16String::from_utf8(error.description()));
         });
     })));
 }
@@ -2039,7 +2898,16 @@ fn listen_for_playback_manager_errors(main_thread: &mut MainThread<'_>, element:
 fn playback_manager_state_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // NB: Queue the readyState update as a task so that it will never run before the durationchange and loadedmetadata
     //     events are fired. This ensures that readyState has a deterministic value in those events.
-    queue_task(main_thread, element, MediaTask::UpdateReadyStateIfHaveMetadata);
+    queue_a_media_element_task(
+        main_thread,
+        element,
+        TaskRetention::DroppedWithDocument,
+        |main_thread, element| {
+            if media_core(&element).ready_state.get() >= HAVE_METADATA {
+                update_ready_state(main_thread, element);
+            }
+        },
+    );
 
     let state = playback_manager_state(main_thread, element);
     if media_core(&element).has(MEDIA_SEEKING)
@@ -2048,14 +2916,10 @@ fn playback_manager_state_changed(main_thread: &mut MainThread<'_>, element: Nod
         finish_seeking_element(main_thread, element);
     }
 
-    step(main_thread, element, MediaStep::StartOrStopPlaybackPositionUpdateTimer);
+    start_or_stop_playback_position_update_timer(main_thread, element);
 
     if state == PlaybackState::Ended && media_core(&element).error_code.get() == MEDIA_ERROR_NONE {
-        step(
-            main_thread,
-            element,
-            MediaStep::UponCurrentPlaybackPositionPossiblyChanged,
-        );
+        upon_current_playback_position_possibly_changed(main_thread, element);
         reached_end_of_media_playback(main_thread, element);
     }
 
@@ -2086,32 +2950,12 @@ pub unsafe extern "C" fn rust_html_media_adopt_playback_manager(core: &MediaCore
     core.playback_manager.adopt(playback_manager.cast());
 }
 
-// Hands the changes of the playback manager of `element`, which it must have, to the element. The element must be
-// live, and the call made on the main thread.
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_listen_to_playback_manager(element: &NodeCell, source: PlaybackManagerSource) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    listen_to_playback_manager(&mut main_thread, element, source);
-}
-
-// As rust_html_media_listen_to_playback_manager(), for the errors of the playback manager.
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_listen_for_playback_manager_errors(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    listen_for_playback_manager_errors(&mut main_thread, element);
-}
-
 // Has the playback manager of `element`, if any, report how it decodes and plays the media to the element, or stops it.
 // The element must be live, and the call made on the main thread.
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_report_playback_debug_info(element: &NodeCell, reports: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_report_playback_debug_info(element: EntryNode<'_>, reports: bool) {
+    let (mut main_thread, element) = element.enter();
     report_playback_debug_info(&mut main_thread, element, reports);
 }
 
@@ -2123,20 +2967,9 @@ pub extern "C" fn rust_html_media_clear_playback_debug_info(core: &MediaCore) {
     }
 }
 
-// Stops handing the changes of the playback state of the playback manager, if any, to the element whose core `core` is.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_stop_following_playback_state(core: &MediaCore) {
-    if let Some(playback_manager) = core.playback_manager.get() {
-        playback_manager.set_on_playback_state_change(None);
-        playback_manager.set_on_seek_decided(None);
-        playback_manager.set_on_playback_state_settled_change(None);
-    }
-}
-
 // Stops handing any changes but its duration and errors of the playback manager, if any, to the element whose core
 // `core` is, as the element is finalized.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_stop_listening_to_playback_manager(core: &MediaCore) {
+fn stop_listening_to_playback_manager(core: &MediaCore) {
     if let Some(playback_manager) = core.playback_manager.get() {
         playback_manager.set_on_playback_state_change(None);
         playback_manager.set_on_seek_decided(None);
@@ -2146,263 +2979,132 @@ pub extern "C" fn rust_html_media_stop_listening_to_playback_manager(core: &Medi
     }
 }
 
-// Writes the range that the seekable attribute of `element` represents, and answers whether there is one. The element
-// must be live, and the call made on the main thread.
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_seekable_range(element: &NodeCell, start: &mut f64, end: &mut f64) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    let Some(range) = seekable_range(&mut main_thread, element) else {
-        return false;
-    };
-    (*start, *end) = range;
-    true
+// Lets go of the playback of the element whose core `core` is, as the element is finalized.
+fn release_playback(core: &MediaCore) {
+    // NB: The playback manager goes after the playback of a MediaStream, which hands it media, and before the stream of
+    //     a remote fetch, which feeds it.
+    if let Some(state) = core.state.get() {
+        drop(state.media_stream_playback.take());
+    }
+    core.playback_manager.clear();
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_ready_state(element: &NodeCell, ready_state: u8) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_ready_state(&mut main_thread, element, ready_state);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_play_element(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_play_element(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     play_element(&mut main_thread, element);
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_pause_element(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_pause_element(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     pause_element(&mut main_thread, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-pause
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_pause(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-
+pub(crate) fn pause(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. If the media element's networkState attribute has the value NETWORK_EMPTY, invoke the media element's
     //    resource selection algorithm.
     if media_core(&element).network_state.get() == NETWORK_EMPTY {
-        select_resource(&mut main_thread, element);
+        select_resource(main_thread, element);
     }
 
     // 2. Run the internal pause steps for the media element.
-    pause_element(&mut main_thread, element);
+    pause_element(main_thread, element);
+}
+
+/// See [`pause`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_pause(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
+    pause(&mut main_thread, element);
 }
 
 /// Sets the playback rate of `element` as the user asked for it, leaving it unchanged if the rate is unsupported.
-///
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_playback_rate_from_user(element: &NodeCell, playback_rate: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_set_playback_rate_from_user(element: EntryNode<'_>, playback_rate: f64) {
+    let (mut main_thread, element) = element.enter();
     let _ = set_playback_rate(&mut main_thread, element, playback_rate);
 }
 
-/// Seeks `element` to `playback_position`.
-///
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_seek_element(element: &NodeCell, playback_position: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    seek_element(&mut main_thread, element, playback_position, SeekMode::Accurate);
+pub extern "C" fn rust_html_media_current_time(element: EntryNode<'_>) -> f64 {
+    let (mut main_thread, element) = element.enter();
+    current_time(&mut main_thread, element)
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_finish_seeking_element(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    finish_seeking_element(&mut main_thread, element);
+pub extern "C" fn rust_html_media_upon_current_playback_position_possibly_changed(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
+    upon_current_playback_position_possibly_changed(&mut main_thread, element);
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
+fn dispatch_time_update_event(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let core = media_core(&element);
+    core.set(MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER, true);
+    core.last_time_update_event_time_ns
+        .set(MonotonicTime::now().nanoseconds());
+    fire_an_event(main_thread, element, ak::fly_string_raw!("timeupdate"), 0);
+    core.set(MEDIA_RUNNING_TIME_UPDATE_EVENT_HANDLER, false);
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_current_time(element: &NodeCell, current_time: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_set_current_time(element: EntryNode<'_>, current_time: f64) {
+    let (mut main_thread, element) = element.enter();
     set_current_time(&mut main_thread, element, current_time);
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-fastseek
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_fast_seek(element: &NodeCell, time: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-
+pub(crate) fn fast_seek(main_thread: &mut MainThread<'_>, element: NodeRef, time: f64) {
     // NB: Any calls to the fastSeek() method on a HTMLMediaElement whose provider is a MediaStream must be ignored.
     //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-    if media_core(&element).has(MEDIA_HAS_MEDIA_STREAM_PROVIDER) {
+    if media_core(&element).has_media_stream_provider() {
         return;
     }
 
     // The fastSeek(time) method must seek to the time given by time, with the approximate-for-speed flag set.
-    seek_element(&mut main_thread, element, time, SeekMode::ApproximateForSpeed);
+    seek_element(main_thread, element, time, SeekMode::ApproximateForSpeed);
+}
+
+/// See [`fast_seek`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_media_fast_seek(element: EntryNode<'_>, time: f64) {
+    let (mut main_thread, element) = element.enter();
+    fast_seek(&mut main_thread, element, time);
 }
 
 /// Sets the current time of `element` to `time` as the media controls do, which keeps the loop attribute from seeking
 /// back to the start while it stays paused.
-///
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_seek_from_media_controls(element: &NodeCell, time: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_seek_from_media_controls(element: EntryNode<'_>, time: f64) {
+    let (mut main_thread, element) = element.enter();
     set_current_time(&mut main_thread, element, time);
     media_core(&element).set(MEDIA_PREVENT_NEXT_LOOP_WHILE_PAUSED, true);
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_volume(element: &NodeCell, volume: f64) -> MediaException {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_set_volume(element: EntryNode<'_>, volume: f64) -> MediaException {
+    let (mut main_thread, element) = element.enter();
     set_volume(&mut main_thread, element, volume)
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_muted(element: &NodeCell, muted: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_set_muted(element: EntryNode<'_>, muted: bool) {
+    let (mut main_thread, element) = element.enter();
     set_muted(&mut main_thread, element, muted);
 }
 
-/// Sets the duration of `element` to `duration`, where the current playback position before the change was
-/// `playback_position_before_the_change`, or is to be read now where that is NaN.
-///
-/// # Safety
-///
-/// As for [`media_element`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_duration(
-    element: &NodeCell,
-    duration: f64,
-    has_playback_position_before_the_change: bool,
-    playback_position_before_the_change: f64,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    let playback_position_before_the_change =
-        has_playback_position_before_the_change.then_some(playback_position_before_the_change);
-    set_duration(&mut main_thread, element, duration, playback_position_before_the_change);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_show_poster(element: &NodeCell, show_poster: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_show_poster(&mut main_thread, element, show_poster);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_paused(element: &NodeCell, paused: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_paused(&mut main_thread, element, paused);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_seeking(element: &NodeCell, seeking: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_seeking(&mut main_thread, element, seeking);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_update_ended_attribute(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
+pub extern "C" fn rust_html_media_update_ended_attribute(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     update_ended_attribute(&mut main_thread, element);
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_reached_end_of_media_playback(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    reached_end_of_media_playback(&mut main_thread, element);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_is_eligible_for_autoplay(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    is_eligible_for_autoplay(&mut main_thread, element)
-}
-
-/// Runs the media element load algorithm of `element`, as load() does where `explicit_load` says, and answers the
-/// exception it throws.
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_load_element(element: &NodeCell, explicit_load: bool) -> MediaException {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-
+pub(crate) fn load(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaException {
     // When the load() method on a media element is invoked, the user agent must run the media element load algorithm.
-    let exception = load_element(&mut main_thread, element);
-    if exception != MediaException::None || !explicit_load {
+    let exception = load_element(main_thread, element);
+    if exception != MediaException::None {
         return exception;
     }
 
@@ -2412,63 +3114,21 @@ pub unsafe extern "C" fn rust_html_media_load_element(element: &NodeCell, explic
     MediaException::None
 }
 
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_text_track_mode_changed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    text_track_mode_changed(&mut main_thread, element);
-}
-
-/// Runs the steps of `task`, a media element task that was queued for `element` whose steps libweb_rust runs.
-///
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_element_task_ran(element: &NodeCell, task: MediaTask, argument: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    match task {
-        MediaTask::SelectResourceInStableState => select_resource_in_stable_state(&mut main_thread, element),
-        MediaTask::FailedWithElements => failed_with_elements_task(&mut main_thread, element, argument),
-        MediaTask::ContinueAfterFailure => {
-            if is_current_source_selection(&element, argument) {
-                continue_after_failure(&mut main_thread, element);
-            }
-        }
-        MediaTask::StopDelayingTheLoadEventForWait => {
-            let core = media_core(&element);
-            if core.has(MEDIA_HAS_SOURCE_SELECTION)
-                && core.has(MEDIA_SOURCE_SELECTION_IS_WAITING)
-                && u64::from(core.source_selection_wait_count.get()) == argument
-            {
-                set_delaying_the_load_event(&mut main_thread, element, false);
-            }
-        }
-        MediaTask::ResumeWaitingSourceSelection => {
-            // A later load replaced this selection, and that selection decides what loads now.
-            if is_current_source_selection(&element, argument)
-                && media_core(&element).has(MEDIA_SOURCE_SELECTION_IS_WAITING)
-                && step(&mut main_thread, element, MediaStep::NodeDocumentIsFullyActive)
-            {
-                wait_for_next_candidate(&mut main_thread, element);
-            }
-        }
-        MediaTask::FinishSeeking => finish_seeking_element(&mut main_thread, element),
-        MediaTask::PauseIfEndedPlayback => pause_if_ended_playback(&mut main_thread, element),
-        MediaTask::NotifyAboutTextTrackChange => notify_about_text_track_change(&mut main_thread, element),
-        MediaTask::UpdateReadyStateIfHaveMetadata => {
-            if media_core(&element).ready_state.get() >= HAVE_METADATA {
-                crate::html::media_data::update_ready_state(&mut main_thread, element);
-            }
-        }
-        _ => {
-            if !crate::html::media_data::media_data_task_ran(&mut main_thread, element, task, argument) {
-                unreachable!("C++ runs the steps of {task:?}");
-            }
-        }
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
+pub(crate) fn set_src_object(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    kind: MediaProviderKind,
+    object: Option<InterfaceObjectRef>,
+) -> MediaException {
+    // On setting, it must set the element's assigned media provider object to the new value,
+    let core = media_core(&element);
+    match object {
+        Some(object) => core.assigned_media_provider_object.set(object.cell()),
+        None => core.assigned_media_provider_object.clear(),
     }
+    core.assigned_media_provider_object_kind.set(kind);
+
+    // and then invoke the element's media element load algorithm.
+    load_element(main_thread, element)
 }

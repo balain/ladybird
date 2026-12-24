@@ -1076,6 +1076,12 @@ mod tests {
         _: unsafe extern "C" fn(*mut c_void, *const FfiOverlayLabel<'_>),
     ) {
     }
+    unsafe extern "C" fn screenshots_may_be_ready(_: *mut c_void) {}
+    unsafe extern "C" fn decode_still_image(_: *mut c_void, _: u64, _: u64, _: u8) -> bool {
+        false
+    }
+    unsafe extern "C" fn animated_images_came_into_view(_: *mut c_void) {}
+    unsafe extern "C" fn ignore_still_image(_: *mut c_void, _: u64, _: u64) {}
 
     #[derive(Default)]
     struct RecordedAsyncScrollUpdates {
@@ -1103,6 +1109,11 @@ mod tests {
                     cancel_timer,
                     destroy_timer,
                     shape_overlay_label,
+                    screenshots_may_be_ready,
+                    decode_still_image,
+                    cancel_decode_of_still_image: ignore_still_image,
+                    drop_pixels_of_still_image: ignore_still_image,
+                    animated_images_came_into_view,
                 })
             };
             let mut context = ContextState::new(

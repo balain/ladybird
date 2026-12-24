@@ -26,9 +26,8 @@ use super::remove::remove;
 use super::remove::remove_all_children_with_steps;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://dom.spec.whatwg.org/#concept-node-replace
 ///
@@ -154,26 +153,30 @@ pub(crate) fn replace_all_collecting(
     list: &mut RootedNodes<'_>,
 ) {
     // 1. Let removedNodes be parent’s children.
+    // A single child stays rooted on the stack, as in with_nodes_to_insert().
+    let first = parent.first_child();
     let start = list.len();
-    push_children(parent, list);
+    if first != parent.last_child() {
+        push_children(parent, list);
+    }
     let added_start = list.len();
 
     // 2. Let addedNodes be the empty set.
     // 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
     // 4. Otherwise, if node is non-null, set addedNodes to « node ».
-    let single_node;
-    let added_nodes: &[NodeRef] = match node {
-        Some(node) if node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE => {
-            push_children(node, list);
+    let added_nodes = match node {
+        Some(fragment) if fragment.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE => {
+            push_children(fragment, list);
             &list.as_slice()[added_start..]
         }
-        Some(node) => {
-            single_node = [node];
-            &single_node
-        }
-        None => &[],
+        _ => node.as_slice(),
     };
-    let removed_nodes = &list.as_slice()[start..added_start];
+
+    let removed_nodes = if start == added_start {
+        first.as_slice()
+    } else {
+        &list.as_slice()[start..added_start]
+    };
     replace_all(
         main_thread,
         node,
@@ -201,17 +204,11 @@ pub(crate) fn replace_all_with_nodes(
 
 /// Replaces `child` with `node` within `parent`, for DOM::Node, and answers which DOMException to throw if it throws
 /// one.
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace(parent: &NodeCell, node: &NodeCell, child: &NodeCell) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (parent, node, child) = (reference(parent), reference(node), reference(child));
+pub extern "C" fn rust_dom_replace(parent: EntryNode<'_>, node: &NodeCell, child: &NodeCell) -> PreInsertValidity {
+    let (mut main_thread, parent) = parent.enter();
+    let node = NodeRef::from_cell(node, &main_thread);
+    let child = NodeRef::from_cell(child, &main_thread);
     // 8. Let nodes be node’s children if node is a DocumentFragment node; otherwise « node ».
     // NB: Collected before step 1, see replace().
     with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
@@ -227,9 +224,12 @@ pub unsafe extern "C" fn rust_dom_replace(parent: &NodeCell, node: &NodeCell, ch
 /// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
 /// call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace_all(parent: &NodeCell, node: RawNullableNodeRef, list: &RootedNodeListCore) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
+pub unsafe extern "C" fn rust_dom_replace_all(
+    parent: EntryNode<'_>,
+    node: RawNullableNodeRef,
+    list: &RootedNodeListCore,
+) {
+    let (mut main_thread, parent) = parent.enter();
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut list = unsafe { RootedNodes::from_core(list) };
     replace_all_collecting(&mut main_thread, node.into(), parent, &mut list);

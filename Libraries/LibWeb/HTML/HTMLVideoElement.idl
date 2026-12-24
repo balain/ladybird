@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/media.html#htmlvideoelement
-[Exposed=Window, RustBindings]
+[Exposed=Window]
 interface HTMLVideoElement : HTMLMediaElement {
 
     [HTMLConstructor] constructor();

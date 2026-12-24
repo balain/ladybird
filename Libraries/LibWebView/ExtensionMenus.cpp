@@ -172,10 +172,10 @@ Vector<ExtensionMenu> menus_for(ViewImplementation& view, ContextMenuRequest con
         append_document_urls(view, *selection_host, document_urls);
     context.set("documentUrls"sv, move(document_urls));
     context.set("tabId"sv, view.view_id());
-    if (request.link_navigation.has_value())
-        context.set("linkUrl"sv, request.link_navigation->url.serialize());
-    if (request.kind == ContextMenuKind::Image && request.navigation.has_value()) {
-        context.set("srcUrl"sv, request.navigation->url.serialize());
+    if (request.link_url.has_value())
+        context.set("linkUrl"sv, request.link_url->serialize());
+    if (request.kind == ContextMenuKind::Image && request.resource_url.has_value()) {
+        context.set("srcUrl"sv, request.resource_url->serialize());
         context.set("mediaType"sv, "image"sv);
     }
     if (request.kind == ContextMenuKind::Media && request.media.has_value()) {
@@ -269,10 +269,10 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u
     auto arguments = MUST(String::formatted("[{},{},false]", object.serialized(), tab_json.value_or("null"_string)));
     auto owner_arguments = MUST(String::formatted("[{},{},true]", object.serialized(), tab_json.value_or("null"_string)));
     auto event_name = "menus.onClicked"_string;
-    auto token = Extension::allocate_event_token();
+    auto click = make_ref_counted<WebContentPage::ExtensionClick>(Extension::allocate_event_token());
     WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
-        page.note_extension_click(document_id, token);
-        page.async_deliver_extension_event(document_id, {}, token, event_name, document_id == onclick_document ? owner_arguments : arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+        page.note_extension_click(document_id, click);
+        page.async_deliver_extension_event(document_id, {}, click->token, event_name, document_id == onclick_document ? owner_arguments : arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     return {};
 }
 

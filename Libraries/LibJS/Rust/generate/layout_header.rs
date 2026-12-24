@@ -361,6 +361,7 @@ pub fn generate() -> LayoutHeader {
         returns_to_native_caller,
         runs_jit_code,
         caller_is_derived_construct,
+        returns_promise_to_caller,
         new_target,
     });
     size!(w, "EXECUTION_CONTEXT", ExecutionContext);
@@ -399,15 +400,15 @@ pub fn generate() -> LayoutHeader {
     offset!(w, "PRIMITIVE_STRING_DEFERRED_KIND_AND_FLAGS", PrimitiveString, deferred_kind_and_flags);
     w.define_hex("PRIMITIVE_STRING_DEFERRED_KIND_MASK", DEFERRED_KIND_MASK.into());
     w.define("PRIMITIVE_STRING_DEFERRED_KIND_NONE", DeferredKind::None as u8);
-    offset!(w, "PRIMITIVE_STRING_UTF16_STRING", PrimitiveString, utf16_string);
+    offset!(w, "PRIMITIVE_STRING_UTF16_STRING", PrimitiveString, storage);
 
     w.section("TypedArrayBase");
     offset!(w, "TYPED_ARRAY_KIND", TypedArrayBase, kind);
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, array_length.length);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_ALTERNATIVE_INDEX", TypedArrayBase, array_length.alternative_index);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length.length);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_ALTERNATIVE_INDEX", TypedArrayBase, window.length.alternative_index);
     w.define("TYPED_ARRAY_ARRAY_LENGTH_LENGTH_ALTERNATIVE_INDEX", BYTE_LENGTH_LENGTH_INDEX);
-    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, byte_offset);
+    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
 
     w.section("TypedArrayBase kinds");
     w.define("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);
@@ -468,7 +469,7 @@ pub fn generate() -> LayoutHeader {
         preserve_identity,
     });
     check_host_object_abi_struct!(w, JSHostFunctionHooks { call, construct, finalize });
-    check_host_object_abi_struct!(w, JSHostArrayHooks { define_own_property, set, delete_property });
+    check_host_object_abi_struct!(w, JSHostArrayHooks { define_own_property, set, delete_property, prevent_extensions });
     check_host_object_abi_struct!(w, JSResolvedBinding { module, binding_name, r#type });
     check_host_object_abi_struct!(w, JSHostModuleHooks { get_exported_names, resolve_export, initialize_environment, execute_module });
     check_host_object_abi_struct!(w, JSHostClass { kind, flags, name, name_length, parent, hooks, user_data });

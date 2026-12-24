@@ -18,11 +18,11 @@ use libjs_rust::api::{
     typed_array_length,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::control_message::FfiSharedCppObject;
-use libweb_rust::web_audio::rendering::analyser_render_node::create_analyser_render_node;
-use libweb_rust::web_audio::rendering::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
-use libweb_rust::web_audio::rendering::fft::{FFT, FFTDirection};
-use libweb_rust::web_audio::rendering::node_message::SharedCppObject;
+use libweb_webaudio::control_message::FfiSharedCppObject;
+use libweb_webaudio::rendering::analyser_render_node::create_analyser_render_node;
+use libweb_webaudio::rendering::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
+use libweb_webaudio::rendering::fft::{FFT, FFTDirection};
+use libweb_webaudio::rendering::node_message::SharedCppObject;
 
 use super::audio_array::overwrite_float32_array;
 use super::audio_node::{
@@ -30,12 +30,13 @@ use super::audio_node::{
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#AnalyserNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AnalyserNode {
     node: AudioNode,
     fft_size: Cell<u32>,
@@ -62,11 +63,7 @@ pub(crate) struct AnalyserNode {
     frequency_data_cache_time: Cell<Option<f64>>,
 }
 
-impl Inherits<AudioNode> for AnalyserNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(AnalyserNode, AudioNode, node);
 
 impl Wrappable for AnalyserNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {

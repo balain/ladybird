@@ -15,7 +15,7 @@ use libcore_rust::anonymous_buffer::SharedMemoryHandle;
 use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
-use libipc_rust::wire::ByteString;
+use libipc_rust::wire::{ByteString, EndpointMessage};
 use liburl_rust::Url;
 use libwebsocket_rust::{CLOSING_HANDSHAKE_TIMEOUT, CloseStatusCode, ConnectionInfo, Event, Message, ReadyState};
 use tokio::io::Interest;
@@ -100,9 +100,7 @@ pub struct WebSocket {
     /// The server's response to the opening handshake, up to the end of its headers.
     handshake_response: RefCell<Vec<u8>>,
     cookie_context: Option<CookieContext>,
-    /// The request to store the cookies that the server's answer set, and the socket that the connection goes on with
-    /// once they are stored.
-    cookie_storage: RefCell<Option<(u64, Socket)>>,
+    cookie_storage: RefCell<Option<Socket>>,
     io_task: RefCell<Option<JoinHandle<()>>>,
     closing_handshake_timer: RefCell<Option<JoinHandle<()>>>,
     web_request: RefCell<Option<WebSocketWebRequest>>,
@@ -417,12 +415,8 @@ impl WebSocket {
     }
 
     /// Goes on with what the webRequest listeners of extensions decided about the server's response.
-    pub fn notify_web_request_decided(&self, decision: WebRequestDecision) {
-        let response = self
-            .web_request_response
-            .borrow_mut()
-            .take_if(|(web_request_id, _, _)| *web_request_id == decision.web_request_id);
-        let Some((_, socket, handshake_response)) = response else {
+    fn notify_web_request_decided(&self, decision: WebRequestDecision) {
+        let Some((_, socket, handshake_response)) = self.web_request_response.take() else {
             return;
         };
         if let Some(web_request) = self.web_request.borrow_mut().as_mut() {
@@ -481,14 +475,18 @@ impl WebSocket {
             let response_headers = response_headers_of(&handshake_response);
             *self.web_request_response_headers.borrow_mut() = to_wire_headers(&response_headers);
             let client_id = self.performance_origin.0;
+            let this = self.this.clone();
             if let Some(web_request_id) = web_request.ask(
                 &self.server,
                 client_id,
                 WebSocketWebRequestStep::HeadersReceived,
                 &response_headers,
+                move |decision| {
+                    if let Some(websocket) = this.upgrade() {
+                        websocket.notify_web_request_decided(decision);
+                    }
+                },
             ) {
-                self.server
-                    .wait_for_websocket_web_request_decision(web_request_id, client_id, self.id);
                 *self.web_request_response.borrow_mut() = Some((web_request_id, socket, handshake_response));
                 return;
             }
@@ -507,10 +505,8 @@ impl WebSocket {
         // 17. If includeCredentials is true, then the user agent should parse and store response `Set-Cookie` headers
         //     given request and response.
         // NB: The client learns that the connection is open only once they are stored, so that it finds them there.
-        if self.ready_state() == ReadyState::Open
-            && let Some(store_request_id) = self.store_cookies_from(set_cookies)
-        {
-            *self.cookie_storage.borrow_mut() = Some((store_request_id, socket));
+        if self.ready_state() == ReadyState::Open && self.store_cookies_from(set_cookies).is_some() {
+            *self.cookie_storage.borrow_mut() = Some(socket);
             return;
         }
         self.start_io(socket);
@@ -528,9 +524,7 @@ impl WebSocket {
         *self.io_task.borrow_mut() = Some(io_task);
     }
 
-    /// Asks the UI process to store the cookies that the values of the Set-Cookie headers set. Returns the ID of the
-    /// storage request, unless there is nothing to store.
-    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<u64> {
+    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<()> {
         let context = self.cookie_context.as_ref()?;
         let client = self.client.upgrade()?;
         let cookies: Vec<_> = set_cookies
@@ -545,30 +539,30 @@ impl WebSocket {
             return None;
         }
 
-        let store_request_id = self.server.allocate_response_storage_request_id();
-        let is_sent = self.server.post_to_control(
-            request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
-                client_id: client.id,
-                request_id: self.id,
-                store_request_id,
-                url: context.url.clone(),
-                partition_context: context.partition_context.clone(),
-                same_site_context: context.same_site_context,
-                cookies,
-                hsts_policy: None,
-            },
-        );
-        is_sent.then_some(store_request_id)
-    }
-
-    pub fn notify_stored_cookies(&self, store_request_id: u64) {
-        let storage = self
-            .cookie_storage
-            .borrow_mut()
-            .take_if(|(id, _)| *id == store_request_id);
-        if let Some((_, socket)) = storage {
-            self.start_io(socket);
-        }
+        let this = self.this.clone();
+        self.server
+            .control
+            .call_local(
+                request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
+                    client_id: client.id,
+                    url: context.url.clone(),
+                    partition_context: context.partition_context.clone(),
+                    same_site_context: context.same_site_context,
+                    cookies,
+                    hsts_policy: None,
+                    rejected_authentication_entry_id: None,
+                    rejected_authentication_realm: None,
+                },
+                move |_| {
+                    if let Some(websocket) = this.upgrade()
+                        && let Some(socket) = websocket.cookie_storage.take()
+                    {
+                        websocket.start_io(socket);
+                    }
+                },
+            )
+            .ok()?;
+        Some(())
     }
 
     /// Returns a socket for the connection, if the server accepted the opening handshake.
@@ -753,7 +747,7 @@ impl WebSocket {
 
         let client = self.client.upgrade();
         let websocket_id = self.id;
-        fn post_with(client: Option<&Rc<Client>>, message: impl libipc_rust::wire::EndpointMessage) {
+        fn post_with(client: Option<&Rc<Client>>, message: impl EndpointMessage<Endpoint = request_client::Endpoint>) {
             if let Some(client) = client {
                 client.post(message);
             }

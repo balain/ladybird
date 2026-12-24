@@ -39,6 +39,16 @@ inline IntSize reduced_size(IntSize size, u8 denominator)
     return { ceil_div(size.width(), static_cast<int>(denominator)), ceil_div(size.height(), static_cast<int>(denominator)) };
 }
 
+// The denominator of the reduction that decodes an image of the size to a frame of frame_size, if one does.
+inline Optional<u8> reduction_denominator_giving(IntSize frame_size, IntSize size)
+{
+    for (u8 denominator : { 1, 2, 4, 8 }) {
+        if (reduced_size(size, denominator) == frame_size)
+            return denominator;
+    }
+    return {};
+}
+
 // Of the reductions an image can be decoded at, 1/8, 1/4 and 1/2, the denominator of the smallest whose frame still
 // covers ideal_size, or 1 if none does.
 inline u8 reduction_denominator_covering(IntSize size, Optional<IntSize> ideal_size)
@@ -52,6 +62,10 @@ inline u8 reduction_denominator_covering(IntSize size, Optional<IntSize> ideal_s
     }
     return 1;
 }
+
+// The frame at the reduced size, each of whose pixels is the average of those it stands for, or the frame itself if its
+// format has other than four bytes for each pixel. The frame is opaque or has premultiplied alpha.
+ErrorOr<NonnullRefPtr<Bitmap>> reduced_bitmap(NonnullRefPtr<Bitmap>, u8 denominator);
 
 enum class NaturalFrameFormat {
     RGB,
@@ -93,6 +107,10 @@ public:
     // Whether frame() decodes this image at a reduced size when the ideal size given lets it.
     virtual bool can_decode_at_reduced_sizes() { return false; }
 
+    // Whether the header alone tells that this is a still image, whose frame has the size that size() gives unless it is
+    // decoded at a reduced size.
+    virtual bool header_tells_still_image() { return false; }
+
     // Returns the duration of a frame in milliseconds without decoding pixel data.
     // Not all formats support this; the default returns 0.
     virtual int frame_duration(size_t index)
@@ -106,6 +124,7 @@ public:
     virtual Optional<Metadata const&> metadata() { return OptionalNone {}; }
 
     virtual ErrorOr<Optional<Media::CodingIndependentCodePoints>> cicp() { return OptionalNone {}; }
+    virtual float maximum_content_light_level() const { return 0; }
     virtual ErrorOr<Optional<ReadonlyBytes>> icc_data() { return OptionalNone {}; }
 
     virtual NaturalFrameFormat natural_frame_format() const { return NaturalFrameFormat::RGB; }
@@ -130,6 +149,7 @@ public:
 
     ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) const { return m_plugin->frame(index, ideal_size); }
     bool can_decode_at_reduced_sizes() const { return m_plugin->can_decode_at_reduced_sizes(); }
+    bool header_tells_still_image() const { return m_plugin->header_tells_still_image(); }
     ErrorOr<Optional<GainMap>> gain_map() const { return m_plugin->gain_map(); }
     int frame_duration(size_t index) const { return m_plugin->frame_duration(index); }
 

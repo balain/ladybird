@@ -9,6 +9,7 @@
 use super::super::Address;
 use super::super::Architecture;
 use super::super::AsmError;
+use super::super::AtomicOperation;
 use super::super::Condition;
 use super::super::DoubleCondition;
 use super::super::Fpr;
@@ -27,6 +28,7 @@ use super::super::relocation::CellEncoding;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::RelocationKind;
+use super::super::stack_probes::needs_stack_probes;
 use super::*;
 use ak::ZoneMap;
 use ak::ZoneVec;
@@ -208,6 +210,37 @@ impl<'a> MacroAssembler<'a> {
             self.mov_if_needed(W64, dst, lhs);
             let label = self.constant(imm as u64);
             self.assembler.alu_r_label(op, dst, label);
+        }
+    }
+
+    /// Loads the `size` bytes (1, 2 or 4) at `address` into `dst`, zero-extended.
+    fn load_zero_extended(&mut self, size: u32, dst: Gpr, address: &Address) {
+        match size {
+            1 => self.assembler.movzx8_rm(dst, address),
+            2 => self.assembler.movzx16_rm(dst, address),
+            _ => self.assembler.mov_rm(W32, dst, address),
+        }
+    }
+
+    /// `dst` = the low `size` bytes (1, 2 or 4) of `src`, zero-extended.
+    fn zero_extend(&mut self, size: u32, dst: Gpr, src: Gpr) {
+        match size {
+            1 => self.assembler.movzx8_rr(dst, src),
+            2 => self.assembler.movzx16_rr(dst, src),
+            _ => self.assembler.mov_rr(W32, dst, src),
+        }
+    }
+
+    /// Runs `body` (with the register holding what rax held) for an instruction that compares with rax and leaves
+    /// the old value of a location in it, then moves that value, zero-extended from the low `size` bytes, to `old`.
+    /// Rax holds what it held before, unless it is `old`. The second scratch register keeps that meanwhile, and the
+    /// first stays free for `body`.
+    fn borrow_rax(&mut self, size: u32, old: Gpr, body: impl FnOnce(&mut Self, Gpr)) {
+        self.assembler.mov_rr(W64, SCRATCH2, RAX);
+        body(self, SCRATCH2);
+        self.zero_extend(size, old, RAX);
+        if old != RAX {
+            self.assembler.mov_rr(W64, RAX, SCRATCH2);
         }
     }
 
@@ -769,6 +802,22 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: Without lzcnt, the assembler counts with bsr.
+        self.assembler.bit_count(BitCount::Lzcnt, W32, dst, src);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: The 32-bit bswap zero-extends, like the 32-bit move.
+        self.mov_if_needed(W32, dst, src);
+        self.assembler.bswap(W32, dst);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.mov_if_needed(W64, dst, src);
+        self.assembler.bswap(W64, dst);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
     }
@@ -1068,6 +1117,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.movq_rx(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.movd_xr(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.cvtsd2ss(FP_SCRATCH, src);
+        self.assembler.movd_rx(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.double_operation(Assembler::addsd, true, dst, lhs, rhs);
     }
@@ -1102,6 +1161,55 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.roundsd(dst, src, 0b1010);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.roundsd(dst, src, 0b1011);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.cvtsd2ss(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
+    }
+
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr) {
+        // NB: x86-64 has no conversion of a double to a half (only of a float,
+        //     which would round twice), so this rounds the magnitude to a
+        //     multiple of its half quantum: 2^(e - 10) for the exponent e of
+        //     the magnitude, and 2^-24 (the quantum of subnormal halves) below
+        //     the smallest normal half, 2^-14. Scaling by a power of two is
+        //     exact; only roundsd rounds, to the nearest integer, ties to
+        //     even. Infinities and NaN get a finite quantum and stay what they
+        //     are.
+        self.assembler.movq_rx(SCRATCH, src);
+        let label = self.constant(!(1 << 63));
+        self.assembler.movsd_r_label(FP_SCRATCH, label);
+        self.assembler.andpd(FP_SCRATCH, src);
+        let label = self.constant(2f64.powi(-14).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.maxsd(dst, FP_SCRATCH);
+        self.assembler.movq_rx(SCRATCH2, dst);
+        self.assembler.shr_ri(W64, SCRATCH2, 52);
+        self.assembler.sub_ri(W64, SCRATCH2, 10);
+        self.assembler.shl_ri(W64, SCRATCH2, 52);
+        self.assembler.movq_xr(dst, SCRATCH2);
+        self.assembler.divsd(FP_SCRATCH, dst);
+        self.assembler.roundsd(FP_SCRATCH, FP_SCRATCH, 0b1000);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        // NB: Rounded magnitudes above the largest finite half, 65504, are at
+        //     least 2^16, which overflow to infinity when scaled by 2^1008;
+        //     the others scale there and back exactly.
+        let label = self.constant(2f64.powi(1008).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        let label = self.constant(2f64.powi(-1008).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        self.assembler.shr_ri(W64, SCRATCH, 63);
+        self.assembler.shl_ri(W64, SCRATCH, 63);
+        self.assembler.movq_rx(SCRATCH2, FP_SCRATCH);
+        self.assembler.or_rr(W64, SCRATCH2, SCRATCH);
+        self.assembler.movq_xr(dst, SCRATCH2);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {
@@ -1252,18 +1360,90 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.pop(RBP);
     }
 
-    fn allocate_stack(&mut self, bytes: i64) {
-        if PROBES_STACK {
-            // NB: The prologue may have moved the stack pointer without touching where it ended up.
-            self.assembler.mov_rm(W32, SCRATCH, &Address::new(RSP, 0));
-            let bytes = i32::try_from(bytes).expect("stack allocations are smaller than 2 GiB");
-            if needs_stack_probes(bytes) {
-                self.assembler.mov_rr(W64, SCRATCH2, RSP);
-                self.assembler.lea(W64, SCRATCH, &Address::new(RSP, -bytes));
-                self.assembler.probe_stack(SCRATCH2, SCRATCH, Some(bytes));
-                self.assembler.mov_rr(W64, RSP, SCRATCH);
+    fn atomic_load32(&mut self, size: u32, dst: Gpr, address: &Address) {
+        // NB: Plain loads are sequentially consistent with the locked stores and read-modify-writes below.
+        self.load_zero_extended(size, dst, address);
+    }
+
+    fn atomic_store32(&mut self, size: u32, address: &Address, src: Gpr) {
+        // NB: An exchange is locked, which keeps later loads after the store, as sequential consistency requires.
+        self.assembler.mov_rr(W64, SCRATCH2, src);
+        self.assembler.xchg_mr(size, address, SCRATCH2);
+    }
+
+    fn atomic_rmw32(&mut self, op: AtomicOperation, size: u32, old: Gpr, address: &Address, operand: Gpr, temp: Gpr) {
+        let alu = match op {
+            AtomicOperation::Add | AtomicOperation::Sub => {
+                self.assembler.mov_rr(W32, old, operand);
+                if op == AtomicOperation::Sub {
+                    self.assembler.neg(W32, old);
+                }
+                self.assembler.lock_xadd(size, address, old);
+                self.zero_extend(size, old, old);
                 return;
             }
+            AtomicOperation::Exchange => {
+                self.assembler.mov_rr(W32, old, operand);
+                self.assembler.xchg_mr(size, address, old);
+                self.zero_extend(size, old, old);
+                return;
+            }
+            AtomicOperation::And => AluOp::And,
+            AtomicOperation::Or => AluOp::Or,
+            AtomicOperation::Xor => AluOp::Xor,
+        };
+        // A compare-exchange loop, until no other thread changed the location in between. Its new value is in `temp`,
+        // or in `old` where `temp` is rax.
+        self.assembler.lea(W64, SCRATCH, address);
+        let location = Address::new(SCRATCH, 0);
+        self.borrow_rax(size, old, |this, saved| {
+            let operand = if operand == RAX { saved } else { operand };
+            let new = if temp == RAX { old } else { temp };
+            this.load_zero_extended(size, RAX, &location);
+            let retry = this.assembler.new_label();
+            this.assembler.bind(retry);
+            this.assembler.mov_rr(W32, new, RAX);
+            this.assembler.alu_rr(alu, W32, new, operand);
+            this.assembler.lock_cmpxchg(size, &location, new);
+            this.assembler.jcc(Cond::NotEqual, retry);
+        });
+    }
+
+    fn atomic_compare_exchange32(
+        &mut self,
+        size: u32,
+        old: Gpr,
+        address: &Address,
+        expected: Gpr,
+        replacement: Gpr,
+        _temp: Gpr,
+    ) {
+        self.assembler.lea(W64, SCRATCH, address);
+        self.borrow_rax(size, old, |this, saved| {
+            let replacement = if replacement == RAX { saved } else { replacement };
+            // NB: Only the low `size` bytes of rax are compared.
+            if expected != RAX {
+                this.assembler.mov_rr(W64, RAX, expected);
+            }
+            this.assembler
+                .lock_cmpxchg(size, &Address::new(SCRATCH, 0), replacement);
+        });
+    }
+
+    fn spin_loop_hint(&mut self) {
+        self.assembler.pause();
+    }
+
+    fn allocate_stack(&mut self, bytes: i64) {
+        // NB: The prologue may have moved the stack pointer without touching where it ended up.
+        self.assembler.mov_rm(W32, SCRATCH, &Address::new(RSP, 0));
+        let size = i32::try_from(bytes).expect("stack allocations are smaller than 2 GiB");
+        if needs_stack_probes(size) {
+            self.assembler.mov_rr(W64, SCRATCH2, RSP);
+            self.assembler.lea(W64, SCRATCH, &Address::new(RSP, -size));
+            self.assembler.probe_stack(SCRATCH2, SCRATCH, Some(size));
+            self.assembler.mov_rr(W64, RSP, SCRATCH);
+            return;
         }
         self.sub64_imm(RSP, RSP, bytes);
     }

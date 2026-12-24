@@ -1,26 +1,22 @@
 /*
+ * Copyright (c) 2018-2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2025, Jelle Raaijmakers <jelle@ladybird.org>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Replacing the data of a CharacterData node, on the data in its core.
+//! Replacing the data of a CharacterData node, and what follows from it.
 //! https://dom.spec.whatwg.org/#concept-cd-replace
-//!
-//! Rust builds the new data, stores it, and moves the live ranges. What the replacement does to the systems whose
-//! state C++ keeps, mutation records, the editing history, the children changed steps of the node's parent, and the
-//! style and layout of the node's text, C++ does in one callback, which Rust skips where it has nothing to do.
 
 use super::hooks;
-use super::hooks::CHARACTER_DATA_DATA_CHANGED;
-use super::hooks::CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
-use super::hooks::CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
-use super::hooks::CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
 use super::insert::insert;
+use super::layout_invalidation::LayoutTreeUpdateReason;
+use super::layout_invalidation::mark_box_of_changed_text;
+use super::layout_invalidation::set_needs_layout_tree_update;
 use super::mutation_observers::MutationRecordFacts;
 use super::mutation_observers::MutationRecordType;
 use super::mutation_observers::queue_a_mutation_record;
-use super::node::NodeCell;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_core::DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT;
 use super::node_core::NodeType;
@@ -30,18 +26,28 @@ use super::queries::concatenated_data;
 use super::range::adjust_live_ranges_for_normalize;
 use super::range::adjust_live_ranges_for_replaced_data;
 use super::range::adjust_live_ranges_for_split_text;
+use super::rare_extras::RareExtras;
+use super::rare_extras::ensure_rare_extras;
+use super::rare_extras::rare_extras;
 use super::remove::remove;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::raw_strings_equal;
+use super::strings::units_are_ascii_whitespace;
+use super::strings::units_end_in_ascii_whitespace;
+use super::tree_version::bump_character_data_version;
 use crate::css::style::dom_inputs;
+use crate::css::style::language_inputs::invalidate_style_after_text_change_under;
+use crate::dom::entry_node::EntryNode;
 use crate::editing::algorithms::is_text;
+use crate::editing::document_editing::EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK;
 use crate::editing::history;
 use crate::stage::MainThread;
+use crate::unicode::Segmenter;
+use crate::unicode::SegmenterGranularity;
 use ak::Utf16StringUnits;
-
-crate::stage::main_thread_ffi_entries!(without_host);
+use core::cell::OnceCell;
 
 /// The data `data` with `count` code units from `offset` on replaced by `replacement`.
 pub(crate) fn replaced_data(
@@ -159,27 +165,18 @@ pub(crate) fn replace_data(
     };
     queue_a_mutation_record(main_thread, node, &facts, &[], &[], None, None);
 
-    let mut steps = 0;
-
-    // 12. If node's parent is non-null, then run the children changed steps for node's parent.
-    if node.parent().is_some() {
-        steps |= CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
-    }
-
     // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
     if document_flags & DOCUMENT_HAS_EDITING_HISTORY != 0 {
         history::notify_dom_mutation(node.document());
     }
-    // OPTIMIZATION: Data replaced with the same data leaves the rest as it is.
+
     if data_changed {
-        steps |= CHARACTER_DATA_DATA_CHANGED;
         // A spelling marker covers the text it was flagged on: Data replaced around it moves it, and data replaced
         // inside it ends it.
-        // NB: The markers move before the children changed steps run, which C++ tells of the change after them.
         if node.has_spelling_markers()
             && crate::editing::spelling::did_replace_data(node.document(), node, offset, count, data_length)
         {
-            steps |= CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
+            super::document_highlights::spelling_markers_changed(main_thread, node.document());
         }
         // NB: Only a document whose writing suggestion follows the caret has one showing.
         if node
@@ -188,66 +185,182 @@ pub(crate) fn replace_data(
             .has_style_flag(super::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET)
             && crate::editing::writing_suggestions::did_change_text(node.document(), node)
         {
-            steps |= CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
+            hooks::queue_user_edit_tasks(
+                main_thread,
+                node.document(),
+                EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK,
+            );
         }
     }
-    if steps != 0 {
-        hooks::character_data_replaced(main_thread, node, old_data.raw_identity(), steps);
+
+    // 12. If node is a ProcessingInstruction node and piAttributesAlreadyUpdated is false, then update attributes from
+    //     data given node.
+    // FIXME: Update the attributes of a ProcessingInstruction node from its data.
+
+    // 13. If node's parent is non-null, then run the children changed steps for node's parent.
+    if let Some(parent) = node.parent() {
+        hooks::children_changed_by_mutation(main_thread, parent, node);
     }
-    // NB: The style engine hears of the new data of a text node once the steps above have run, which leaves it at the
-    //     point of the change it heard of it at when C++ told it, after the children changed steps.
-    if data_changed && is_text(node) {
-        dom_inputs::record_text_data_change(node.read(main_thread));
+
+    // OPTIMIZATION: Data replaced with the same data leaves the rest as it is.
+    if data_changed {
+        did_replace_data(main_thread, node, &old_data);
     }
     true
 }
 
-/// The code units of the view C++ passes for `latin1`, `utf16` and `length`: `length` Latin-1 code units at `latin1`
-/// where it is not null, and UTF-16 code units at `utf16` otherwise.
-///
-/// # Safety
-///
-/// The code units must be live for the lifetime the caller picks.
-#[inline(always)]
-pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        match latin1.is_null() {
-            false => Utf16StringUnits::Latin1(ak::slice_from_raw_parts(latin1, length)),
-            true => Utf16StringUnits::Utf16(ak::slice_from_raw_parts(utf16, length)),
+/// What replacing the data of `node` with other data does to its style and its layout.
+fn did_replace_data(main_thread: &mut MainThread<'_>, node: NodeRef, old_data: &ak::Utf16String) {
+    if is_text(node) {
+        let old_units = old_data.as_units();
+        let new_units = node.read(main_thread).data().units();
+        let whitespace_only_changed = units_are_ascii_whitespace(old_units) != units_are_ascii_whitespace(new_units);
+        let trailing_whitespace_changed =
+            units_end_in_ascii_whitespace(old_units) != units_end_in_ascii_whitespace(new_units);
+
+        // A text node holding nothing leaves its parent `:empty`, so data arriving in it or leaving it moves the
+        // parent's emptiness without any node being created or destroyed.
+        if let Some(parent) = node.parent().filter(|parent| parent.is_element()) {
+            dom_inputs::record_element_emptiness_changed(
+                main_thread,
+                parent,
+                node,
+                !old_units.is_empty(),
+                !new_units.is_empty(),
+            );
         }
+
+        // NB: Called during DOM text mutation, layout is stale.
+        mark_box_of_changed_text(main_thread, node);
+        // White space alone may render as nothing, so a text that turns into it or out of it may gain or lose its box.
+        // So may white space text after it, which renders nothing after text ending in collapsible white space.
+        if node.is_connected()
+            && (whitespace_only_changed
+                || (trailing_whitespace_changed && whitespace_text_may_follow(main_thread, node)))
+        {
+            if !node.core().has_layout_box() {
+                set_needs_layout_tree_update(main_thread, node, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
+            } else if whitespace_only_changed {
+                set_needs_layout_tree_update(main_thread, node, LayoutTreeUpdateReason::CharacterDataReplaceData);
+            }
+            if let Some(parent) = node.parent() {
+                set_needs_layout_tree_update(main_thread, parent, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
+            }
+        }
+    }
+
+    bump_character_data_version(main_thread, node);
+    update_segmenters(main_thread, node);
+
+    if !is_text(node) {
+        return;
+    }
+    if let Some(parent) = node.parent().filter(|parent| parent.is_element()) {
+        invalidate_style_after_text_change_under(main_thread, parent);
+    }
+    dom_inputs::record_text_data_change(node.read(main_thread));
+}
+
+/// Whether white space text may follow `node` among the boxes of its parent, with no in-flow box between them.
+fn whitespace_text_may_follow(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
+    for sibling in core::iter::successors(node.next_sibling(), |sibling| sibling.next_sibling()) {
+        if is_text(sibling) {
+            return units_are_ascii_whitespace(sibling.read(main_thread).data().units());
+        }
+        let Some(style) = sibling
+            .read(main_thread)
+            .as_element()
+            .and_then(|element| element.installed_style())
+        else {
+            continue;
+        };
+        let values = style.computed_values();
+        // The children of a display: contents element continue the boxes before it.
+        if values.display().is_contents() {
+            return true;
+        }
+        if !values.display().is_none() && !values.is_floating() && !values.is_absolutely_positioned() {
+            return false;
+        }
+    }
+    false
+}
+
+/// The segmenters of the data of a Text node, each made the first time it is asked for.
+#[derive(Default)]
+pub(super) struct SegmentersField {
+    grapheme: OnceCell<Segmenter>,
+    word: OnceCell<Segmenter>,
+}
+
+/// The segmenters of `node`, a Text node or a document.
+fn segmenters_of<'a>(main_thread: &mut MainThread<'_>, node: NodeRef) -> &'a SegmentersField {
+    &ensure_rare_extras(main_thread, node).ensure_rarer().segmenters
+}
+
+/// The segmenter of the data of the Text node `text` into grapheme clusters.
+pub(crate) fn grapheme_segmenter<'a>(main_thread: &mut MainThread<'_>, text: NodeRef) -> &'a Segmenter {
+    segmenters_of(main_thread, text).grapheme.get_or_init(|| {
+        // OPTIMIZATION: Cloning a segmenter is much cheaper than making one, so the document keeps one to clone.
+        let segmenter = segmenters_of(main_thread, text.document())
+            .grapheme
+            .get_or_init(|| Segmenter::new(&[], SegmenterGranularity::Grapheme))
+            .clone();
+        segmenter.set_text(&text.read(main_thread).data().units());
+        segmenter
+    })
+}
+
+/// The segmenter of the data of the Text node `text` into words.
+pub(crate) fn word_segmenter<'a>(main_thread: &mut MainThread<'_>, text: NodeRef) -> &'a Segmenter {
+    segmenters_of(main_thread, text).word.get_or_init(|| {
+        // OPTIMIZATION: As in grapheme_segmenter().
+        let segmenter = segmenters_of(main_thread, text.document())
+            .word
+            .get_or_init(|| Segmenter::new(&[], SegmenterGranularity::Word))
+            .clone();
+        set_text_of_word_segmenter(main_thread, text, &segmenter);
+        segmenter
+    })
+}
+
+fn set_text_of_word_segmenter(main_thread: &MainThread<'_>, text: NodeRef, segmenter: &Segmenter) {
+    let units = text.read(main_thread).data().units();
+    // INTEROP: Like in other browsers, a password is a single word. Moving, selecting or deleting by word would
+    //          otherwise give away where it has spaces and punctuation.
+    if text.core().is_password_input_text() {
+        segmenter.set_text(&Utf16StringUnits::Ascii(&vec![b'x'; units.len()]));
+        return;
+    }
+    segmenter.set_text(&units);
+}
+
+/// Has the segmenters `text` keeps segment its new data.
+fn update_segmenters(main_thread: &MainThread<'_>, text: NodeRef) {
+    let Some(rarer) = rare_extras(text).and_then(RareExtras::rarer) else {
+        return;
+    };
+    if let Some(segmenter) = rarer.segmenters.grapheme.get() {
+        segmenter.set_text(&text.read(main_thread).data().units());
+    }
+    if let Some(segmenter) = rarer.segmenters.word.get() {
+        set_text_of_word_segmenter(main_thread, text, segmenter);
     }
 }
 
-/// "Replace data" of the CharacterData node, with the data whose code units C++ passes as a view of `length` Latin-1
-/// code units at `latin1`, where it is not null, or UTF-16 code units at `utf16`, and that is the string whose raw word
-/// is `data_string`, where it is not 0. Answers false where it throws an "IndexSizeError" DOMException.
-/// https://dom.spec.whatwg.org/#concept-cd-replace
+/// https://dom.spec.whatwg.org/#dom-characterdata-data
 ///
 /// # Safety
 ///
-/// The node must be a live CharacterData node, the code units live for the call, `data_string` the raw word of a live
-/// string with those code units or 0, and the call must be made on the main thread.
+/// `data` must be the raw word of a live string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace_data(
-    node: &NodeCell,
-    offset: usize,
-    count: usize,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    data_string: usize,
-) -> bool {
+pub unsafe extern "C" fn rust_dom_set_data(node: EntryNode<'_>, data: usize) {
+    let (mut main_thread, node) = node.enter();
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
-    // SAFETY: The code units and the string are live for the call.
-    let (data, data_string) = unsafe {
-        (
-            units_of_view(latin1, utf16, length),
-            (data_string != 0).then(|| BorrowedString::from_raw(data_string)),
-        )
-    };
-    replace_data(&mut main_thread, node, offset, count, data, data_string)
+    let data = unsafe { BorrowedString::from_raw(data) };
+    // [The data] setter must replace data with node this, offset 0, count this's length, and data new value.
+    let length = length_of(&main_thread, node);
+    replace_data(&mut main_thread, node, 0, length, data.units(), Some(data));
 }
 
 /// "Substring data" of the CharacterData node with `offset` and `count`, or none where it throws an "IndexSizeError"
@@ -351,28 +464,6 @@ fn is_exclusive_text(node: NodeRef) -> bool {
     node.node_type() == NodeType::TEXT_NODE
 }
 
-/// The contiguous exclusive Text nodes of `node`, excluding itself, in tree order.
-/// https://dom.spec.whatwg.org/#contiguous-exclusive-text-nodes
-fn contiguous_exclusive_text_nodes_excluding_itself(node: NodeRef) -> impl Iterator<Item = NodeRef> {
-    // The contiguous exclusive Text nodes of a node node are node, node's previous sibling exclusive Text node, if any,
-    // and its contiguous exclusive Text nodes, and node's next sibling exclusive Text node, if any, and its contiguous
-    // exclusive Text nodes, avoiding any duplicates.
-    let mut first = node;
-    while let Some(previous) = first.previous_sibling().filter(|&previous| is_exclusive_text(previous)) {
-        first = previous;
-    }
-    let mut current = Some(first);
-    core::iter::from_fn(move || {
-        loop {
-            let candidate = current?;
-            current = candidate.next_sibling().filter(|&next| is_exclusive_text(next));
-            if candidate != node {
-                return Some(candidate);
-            }
-        }
-    })
-}
-
 /// The length of the CharacterData node `node`.
 /// https://dom.spec.whatwg.org/#concept-node-length
 #[inline(always)]
@@ -383,7 +474,8 @@ fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
 /// https://dom.spec.whatwg.org/#dom-node-normalize
 /// `nodes` is an empty list that holds the descendant exclusive Text nodes, which the steps remove from their trees.
 pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: &mut RootedNodes<'_>) {
-    // The normalize() method steps are to run these steps for each descendant exclusive Text node node of this:
+    // The normalize() method steps are to run these steps for each descendant exclusive Text node node of this, in tree
+    // order:
     // NB: The nodes are collected first, as the steps change the tree.
     let mut current = this.first_child();
     while let Some(node) = current {
@@ -396,57 +488,44 @@ pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: 
     for index in 0..nodes.len() {
         let node = nodes.get(index);
 
-        // NB: A node that an earlier node merged removed from its parent is no longer a descendant of this.
-        if node.parent().is_none() {
-            continue;
-        }
-
-        // 1. Let length be node's length.
-        let mut length = length_of(main_thread, node);
-
-        // 2. If length is zero, then remove node and continue with the next exclusive Text node, if any.
-        if length == 0 {
+        // 1. If node is empty, then remove node and continue.
+        if length_of(main_thread, node) == 0 {
             remove(main_thread, node, false);
             continue;
         }
 
-        // 3. Let data be the concatenation of the data of node's contiguous exclusive Text nodes (excluding itself), in
-        //    tree order.
-        let data = concatenated_data(main_thread, contiguous_exclusive_text_nodes_excluding_itself(node));
+        // 2. Let previousSibling be node's previous sibling.
+        let previous_sibling = node.previous_sibling();
 
-        // 4. Replace data with node node, offset length, count 0, and data data.
-        let data_units = data.as_units();
-        let replaced = replace_data(main_thread, node, length, 0, data_units, None);
-        debug_assert!(replaced, "the offset is the node's length");
-        drop(data);
+        // 3. If previousSibling is not an exclusive Text node, then continue.
+        let Some(previous_sibling) = previous_sibling.filter(|&sibling| is_exclusive_text(sibling)) else {
+            continue;
+        };
 
-        // 5. Let currentNode be node's next sibling.
-        let mut current_node = node.next_sibling();
+        // 4. Let length be previousSibling's length.
+        let length = length_of(main_thread, previous_sibling);
 
-        // 6. While currentNode is an exclusive Text node:
-        while let Some(text) = current_node.filter(|&current_node| is_exclusive_text(current_node)) {
-            // 1. For each live range whose start node is currentNode: add length to its start offset and set its start
-            //    node to node.
-            // 2. For each live range whose end node is currentNode: add length to its end offset and set its end node
-            //    to node.
-            // 3. For each live range whose start node is currentNode's parent and start offset is currentNode's index:
-            //    set its start node to node and its start offset to length.
-            // 4. For each live range whose end node is currentNode's parent and end offset is currentNode's index: set
-            //    its end node to node and its end offset to length.
-            adjust_live_ranges_for_normalize(main_thread, node.read(main_thread), text.read(main_thread), length);
+        // 5. Replace data of previousSibling with length, 0, and node's data.
+        let data = node.read(main_thread).data().to_utf16_string();
+        let replaced = replace_data(main_thread, previous_sibling, length, 0, data.as_units(), None);
+        debug_assert!(replaced, "the offset is the length of previousSibling");
 
-            // 5. Add currentNode's length to length.
-            length += length_of(main_thread, text);
+        // 6. For each live range whose start node is node, set its start to (previousSibling, length + its start
+        //    offset).
+        // 7. For each live range whose end node is node, set its end to (previousSibling, length + its end offset).
+        // 8. For each live range whose start node is node's parent and start offset is node's index, set its start to
+        //    (previousSibling, length).
+        // 9. For each live range whose end node is node's parent and end offset is node's index, set its end to
+        //    (previousSibling, length).
+        adjust_live_ranges_for_normalize(
+            main_thread,
+            previous_sibling.read(main_thread),
+            node.read(main_thread),
+            length,
+        );
 
-            // 6. Set currentNode to its next sibling.
-            current_node = text.next_sibling();
-        }
-
-        // 7. Remove node's contiguous exclusive Text nodes (excluding itself), in tree order.
-        // NB: Each removal changes the siblings, so the first one left is removed until none is.
-        while let Some(text) = contiguous_exclusive_text_nodes_excluding_itself(node).next() {
-            remove(main_thread, text, false);
-        }
+        // 10. Remove node.
+        remove(main_thread, node, false);
     }
 }
 

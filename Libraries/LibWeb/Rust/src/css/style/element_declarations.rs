@@ -690,7 +690,7 @@ impl ElementDeclarationStore {
         let block = self.inline_block(node)?;
         // NB: The element's block is immutable, and what is derived from it is made by the first thread to read it, as
         //     an element nothing styles costs nothing here.
-        block.make_cascade_data(super::pipeline::rule_store::BlockCascadeData::new);
+        block.make_cascade_data();
         Some(ElementDeclarations::of_block(block))
     }
 
@@ -738,6 +738,19 @@ impl ElementDeclarationStore {
             prefetch(all.written.as_ptr());
             prefetch(all.checks.as_ptr());
         }
+    }
+
+    /// A short hash for the style sharing cache to rule out elements that
+    /// cannot share. Two matching elements must hold the same declaration
+    /// row. A hit still compares the rows and the inline declarations.
+    pub(super) fn row_hash(&self, node: StyleNodeID) -> u8 {
+        use std::hash::{Hash, Hasher};
+        let Some(row) = self.row(node) else {
+            return 0;
+        };
+        let mut hasher = crate::fast_hash::fast_hasher();
+        row.0.hash(&mut hasher);
+        hasher.finish() as u8
     }
 
     /// The row of presentation hints and custom declarations is shared
@@ -972,6 +985,8 @@ mod tests {
         assert_eq!(store.declared_properties(node, hints), &[declared(4)][..]);
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panic_while_a_row_is_written_drops_no_value() {
         let ends = [1; ElementDeclarationKind::COUNT];

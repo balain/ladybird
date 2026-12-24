@@ -53,8 +53,8 @@ public:
     ErrorOr<IPC::MessageBuffer> encode() const override
     {
         IPC::MessageBuffer buffer;
-        u32 id = static_cast<u32>(m_id);
-        TRY(buffer.append_data(reinterpret_cast<u8 const*>(&id), sizeof(id)));
+        IPC::Encoder encoder { buffer };
+        TRY(encoder.encode(IPC::MessageHeader { m_magic, m_id }));
         return buffer;
     }
 
@@ -119,10 +119,10 @@ public:
 protected:
     OwnPtr<IPC::Message> try_parse_message(IPC::ReceivedMessageBytes const& received_bytes, Queue<IPC::Attachment>&) override
     {
-        auto bytes = received_bytes.bytes();
-        if (bytes.size() != sizeof(u32))
+        auto header = IPC::MessageHeader::read(received_bytes.bytes());
+        if (!header.has_value())
             return nullptr;
-        return make<TestMessage>(static_cast<int>(AK::ByteReader::load32(bytes.data())));
+        return make<TestMessage>(header->message_id);
     }
 
 private:
@@ -622,7 +622,7 @@ TEST_CASE(sync_request_to_a_closed_peer_that_owns_this_process_shuts_down)
 
     // Whether the post itself fails is up to the transport. If it doesn't, then the wait for the response finds the
     // peer gone.
-    if (!connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }).is_error())
+    if (!connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }, TARGET_MESSAGE_ID).is_error())
         EXPECT(!connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID));
 
     EXPECT(connection->die_count() > 0);
@@ -680,7 +680,7 @@ TEST_CASE(sync_request_to_a_closed_peer_dies_from_the_event_loop)
     }
     connection->wait_for_transport_to_become_readable();
 
-    EXPECT(connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }).is_error());
+    EXPECT(connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }, TARGET_MESSAGE_ID).is_error());
     EXPECT_EQ(connection->die_count(), 0u);
     EXPECT_EQ(connection->lost_peer_during_sync_request_count(), 0u);
 

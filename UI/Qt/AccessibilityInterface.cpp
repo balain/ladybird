@@ -101,14 +101,14 @@ QAccessibleInterface* WebContentViewAccessible::childAt(int x, int y) const
 }
 #endif
 
-static bool is_ignored_role(Utf16View role, String const& name)
+bool AccessibilityInterface::is_unnamed_container(WebView::AccessibilityNodeData const& data)
 {
     // Generic containers without a name (div, span, etc.) add no meaning — and cluttering Orca's tree with them hurts
     // navigation. Paragraphs must *not* be ignored: Orca relies on the PARAGRAPH role being present in the AT-SPI2 tree
     // for is_text_block_element() and for sentence-extension logic during Say All. If we ignore paragraphs, their
     // text-leaf children bubble up and Orca sees them as Role.LABEL — which isn't a text_block_element — and sentence
     // extension then walks across paragraph boundaries undesirably pulling in everything up to the nearest heading.
-    return role == "generic"sv && name.is_empty();
+    return data.role.view() == "generic"sv && data.name.is_empty() && !data.has_click_listener;
 }
 
 // An ARIA grid or treegrid is a table to the AT, as a table element is: Blink's IsTableLike() and WebKit's
@@ -128,12 +128,6 @@ static bool is_text_control(WebView::AccessibilityNodeData const& data)
         || (role == "combobox"sv && data.is_editable);
 }
 
-// This gets roles that Orca (and other AT-SPI2 clients) read as whole units via Atspi.Text. When the container has
-// embedded children (e.g. a link inside a list item), Atspi.Text by itself only carries U+FFFC object-replacement
-// markers; expanding those requires the Atspi.Hypertext interface, which Qt's built-in AT-SPI2 bridge doesn't
-// implement. So, to keep screen-reader speech complete for those container-as-unit reads, we flatten descendant text
-// directly into the returned string. Finer-grained hypertext navigation (arrow-key caret movement across a paragraph
-// with a link, etc.) still runs on the general code path that preserves the U+FFFCs.
 static bool is_leaf_like_container_role(Utf16View role)
 {
     return role == "link"sv
@@ -146,6 +140,17 @@ static bool is_leaf_like_container_role(Utf16View role)
         || role == "checkbox"sv
         || role == "radio"sv
         || role == "listitem"sv;
+}
+
+// Qt lacks AT-SPI Hypertext. Orca can still find a link in a heading or list item by matching its U+FFFC marker
+// to the child at the same index. Flattening the link into its parent would lose that mapping.
+static bool flattens_descendant_text(Utf16View role)
+{
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    if (role == "heading"sv || role == "listitem"sv)
+        return false;
+#endif
+    return is_leaf_like_container_role(role);
 }
 
 AccessibilityInterface::AccessibilityInterface(i64 node_id, WebView::AccessibilityTreeManager const* manager, WebContentView* view)
@@ -174,13 +179,12 @@ bool AccessibilityInterface::is_ignored(WebView::AccessibilityNodeData const* da
 {
     if (!data)
         return true;
-    return is_ignored_role(data->role.view(), data->name);
+    return is_unnamed_container(*data);
 }
 
-// The ordered unignored children of node_id, with ignored generic containers flattened recursively so their unignored
-// descendants are promoted to this level. This single traversal defines the hypertext offset space: build_hypertext(),
-// characterRect(), and append_offset_ys() all walk it, so their offsets stay aligned.
-static void gather_unignored_children(WebView::AccessibilityTreeManager const* manager, i64 node_id, QList<i64>& out)
+// Hypertext and character geometry must flatten the same containers so their offsets agree. Table queries also
+// look through generic containers that expose a name or an action.
+static void gather_children(WebView::AccessibilityTreeManager const* manager, i64 node_id, QList<i64>& out, auto should_flatten)
 {
     auto const* data = manager->node(node_id);
     if (!data)
@@ -191,8 +195,8 @@ static void gather_unignored_children(WebView::AccessibilityTreeManager const* m
         if (!child_data)
             continue;
 
-        if (is_ignored_role(child_data->role.view(), child_data->name))
-            gather_unignored_children(manager, child_id, out);
+        if (should_flatten(*child_data))
+            gather_children(manager, child_id, out, should_flatten);
         else
             out.append(child_id);
     }
@@ -200,14 +204,14 @@ static void gather_unignored_children(WebView::AccessibilityTreeManager const* m
 
 void AccessibilityInterface::collect_unignored_children(i64 node_id, QList<i64>& out) const
 {
-    gather_unignored_children(m_manager, node_id, out);
+    gather_children(m_manager, node_id, out, is_unnamed_container);
 }
 
 // Hide text-leaf children from AT-SPI2 — matching Firefox's EmbeddedObjCollector pattern.
 //
 // We expose two kinds of containers:
 //
-//   - Leaf-like containers (listitem, link, heading, button, etc.) flatten descendant text into their own Atspi.Text
+//   - Leaf-like containers (link, button, etc.) flatten descendant text into their own Atspi.Text
 //     via flatten_descendant_text() - so text-leaf children are already reachable through the parent's text content.
 //
 //   - Hypertext-exposing containers (paragraph, section, etc.) expose the descendant text interleaved with U+FFFC
@@ -269,11 +273,6 @@ i64 AccessibilityInterface::find_unignored_parent(i64 node_id) const
 bool AccessibilityInterface::is_exposed(WebView::AccessibilityNodeData const* data)
 {
     return data && !is_unnamed_container(*data) && data->role.view() != "text leaf"sv;
-}
-
-bool AccessibilityInterface::is_unnamed_container(WebView::AccessibilityNodeData const& data)
-{
-    return is_ignored_role(data.role.view(), data.name);
 }
 
 #if defined(Q_OS_WIN)
@@ -678,8 +677,12 @@ QAccessible::State AccessibilityInterface::state() const
 #if defined(Q_OS_WIN)
     if (data->is_focused && m_view && m_view->hasFocus())
         accessible_state.focused = true;
-#else
+#elif defined(Q_OS_MACOS)
     if (data->is_focused)
+        accessible_state.focused = true;
+#else
+    // Orca needs the document's focus announcement on load even when the address bar has keyboard focus.
+    if (data->is_focused && (data == m_manager->root() || (m_view && m_view->hasFocus())))
         accessible_state.focused = true;
 #endif
     if (data->is_disabled)
@@ -817,7 +820,7 @@ QStringList AccessibilityInterface::actionNames() const
 
     QStringList actions;
     auto role = data->role.view();
-    if (role == "button"sv || role == "link"sv || role == "checkbox"sv
+    if (data->has_click_listener || role == "button"sv || role == "link"sv || role == "checkbox"sv
         || role == "radio"sv || role == "menuitem"sv || role == "tab"sv
         || role == "switch"sv || role == "menuitemcheckbox"sv || role == "menuitemradio"sv)
         actions << QAccessibleActionInterface::pressAction();
@@ -834,9 +837,13 @@ void AccessibilityInterface::doAction(QString const& actionName)
     if (actionName == QAccessibleActionInterface::pressAction()
         || actionName == QAccessibleActionInterface::toggleAction()
         || actionName == QAccessibleActionInterface::showMenuAction()) {
+        if (!m_view->isVisible() || !m_view->window()->isActiveWindow())
+            return;
         m_view->perform_accessibility_action(m_node_id, "press"_string);
     } else if (actionName == QAccessibleActionInterface::setFocusAction()) {
-#if defined(Q_OS_WIN)
+#if !defined(Q_OS_MACOS)
+        if (!m_view->isVisible())
+            return;
         m_view->setFocus(Qt::OtherFocusReason);
 #endif
         m_view->perform_accessibility_action(m_node_id, "focus"_string);
@@ -914,6 +921,7 @@ static QRect leaf_character_rect_local(WebView::AccessibilityTreeManager const& 
 
 static void append_offset_ys(WebView::AccessibilityTreeManager const* manager, i64 node_id, Vector<i32>& out);
 static int representative_line_height(WebView::AccessibilityTreeManager const* manager, i64 node_id);
+static bool should_use_visual_line_boundary(AccessibilityInterface const&);
 
 // Return the rect of the character at offset in this interface's Atspi.Text. Text leaves: use per-character layout
 // data. General containers exposing hypertext (paragraphs, sections, etc.): walk the unignored children concatenated
@@ -934,7 +942,7 @@ QRect AccessibilityInterface::characterRect(int offset) const
     if (role == "text leaf"sv)
         return to_global(leaf_character_rect_local(*m_manager, data, offset));
 
-    if (is_leaf_like_container_role(role))
+    if (flattens_descendant_text(role))
         return rect();
 
     // Qt's AT-SPI2 bridge GetRangeExtents iterates characterRect over [startOffset..endOffset] *inclusive* — while
@@ -943,7 +951,7 @@ QRect AccessibilityInterface::characterRect(int offset) const
     // breaks Orca's flat-review line clustering (5px middle-y tolerance). Compensate by returning an empty rect when
     // that offset begins a new visual line. Qt's operator| treats isNull() rects as no-ops — so the union stays
     // confined to the intended line.
-    if (offset > 0) {
+    if (offset > 0 && should_use_visual_line_boundary(*this)) {
         // Compare the y of offset-1 and offset; if y jumps, treat offset as a line start and return empty.
         Vector<i32> ys;
         append_offset_ys(m_manager, m_node_id, ys);
@@ -957,6 +965,10 @@ QRect AccessibilityInterface::characterRect(int offset) const
 
     QList<i64> children;
     collect_unignored_children(m_node_id, children);
+    if (children.isEmpty() && (role == "heading"sv || role == "listitem"sv)
+        && offset >= 0 && static_cast<size_t>(offset) < data->name.code_points().length())
+        return rect();
+
     int cumulative = 0;
     for (auto child_id : children) {
         auto const* child_data = m_manager->node(child_id);
@@ -992,10 +1004,7 @@ void AccessibilityInterface::selection(int, int* startOffset, int* endOffset) co
     *endOffset = 0;
 }
 
-// This builds hypertext-aware text for this node. Text-leaf children contribute their text content; non-text children
-// contribute U+FFFC (object replacement character) as embedded objects — except for leaf-like container roles
-// (listitem, heading, link, button, etc.), where we flatten the full descendant text directly. That's because Qt's
-// bridge doesn't expose AtkHypertext — and AT clients therefore can't expand the U+FFFC markers into child content.
+// Inline text leaves and count each embedded object as one character, except in controls read as a single label.
 QString AccessibilityInterface::build_hypertext() const
 {
     auto const* data = node_data();
@@ -1016,7 +1025,7 @@ QString AccessibilityInterface::build_hypertext() const
         return QString::fromUtf8(reinterpret_cast<char const*>(data->details->value.bytes().data()), data->details->value.bytes().size());
 
     // Leaf-like containers: flatten all descendant text so the whole unit speaks as one string.
-    if (is_leaf_like_container_role(role))
+    if (flattens_descendant_text(role))
         return flatten_descendant_text(m_node_id);
 
     // General containers: text-leaf children inline, other children become U+FFFC.
@@ -1189,7 +1198,7 @@ static void gather_offset_line_extents(WebView::AccessibilityTreeManager const* 
     }
 
     QList<i64> children;
-    gather_unignored_children(manager, node_id, children);
+    gather_children(manager, node_id, children, AccessibilityInterface::is_unnamed_container);
     for (auto child_id : children) {
         auto const* child = manager->node(child_id);
         if (!child)
@@ -1299,14 +1308,7 @@ static QList<int> compute_visual_line_starts(AccessibilityInterface const& iface
     return starts;
 }
 
-// We want visual-line boundary iteration for *text-block* containers (paragraphs, sections), whose inline content can
-// wrap across multiple visual lines — so Orca's flat review clusters zones by line, and line-by-line navigation walks
-// the wrapped lines. But we do *not* want it for *leaf-like* containers (listitem, link, heading, button, image,
-// menuitem, tab, checkbox, radio) — because those are *atomic units* whose full flattened text is one presentation
-// unit. Orca's _generate_text_line (reached via structural navigation's I key for list items, H for headings, etc.)
-// calls get_string_at_offset(obj, 0, LINE). And for an atomic unit, that's supposed to be the *whole* text — not the
-// first visual sub-line. Falling through to Qt's default textAtOffset here matches what the base does (split on \n) —
-// which gives the full flattened text for leaf-like containers whose content has no embedded \n.
+// Orca reads the first line on structural navigation. A heading or list item must read as a unit even when it wraps.
 static bool should_use_visual_line_boundary(AccessibilityInterface const& iface)
 {
     auto const* data = iface.node_data();
@@ -1521,10 +1523,12 @@ struct TableCellPlacement {
     int column_span { 1 };
 };
 
-static QList<i64> unignored_children(WebView::AccessibilityTreeManager const& manager, i64 node_id)
+static QList<i64> table_children(WebView::AccessibilityTreeManager const& manager, i64 node_id)
 {
     QList<i64> children;
-    gather_unignored_children(&manager, node_id, children);
+    gather_children(&manager, node_id, children, [](auto const& child) {
+        return child.role.view() == "generic"sv;
+    });
     return children;
 }
 
@@ -1533,7 +1537,7 @@ static Vector<Vector<WebView::AccessibilityNodeData const*>> table_row_groups(We
     // NB: Consecutive rows that are children of the table form a row group of their own.
     Vector<Vector<WebView::AccessibilityNodeData const*>> row_groups;
     bool previous_child_was_row = false;
-    for (auto child_id : unignored_children(manager, table.id)) {
+    for (auto child_id : table_children(manager, table.id)) {
         auto const* child = manager.node(child_id);
         if (!child)
             continue;
@@ -1545,7 +1549,7 @@ static Vector<Vector<WebView::AccessibilityNodeData const*>> table_row_groups(We
             previous_child_was_row = true;
         } else if (role == "rowgroup"sv) {
             Vector<WebView::AccessibilityNodeData const*> rows;
-            for (auto row_id : unignored_children(manager, child->id)) {
+            for (auto row_id : table_children(manager, child->id)) {
                 if (auto const* row = manager.node(row_id); row && row->role.view() == "row"sv)
                     rows.append(row);
             }
@@ -1566,7 +1570,7 @@ static constexpr int max_column_count = 10'000;
 static constexpr int max_row_index = 1'000'000;
 
 // The cells of a table and the slots they cover, with the rows counted in tree order: the table's rows and the rows of
-// its row groups, looking through ignored generic containers as the rest of the bridge does.
+// its row groups, looking through generic containers.
 //
 // LibWeb gives the cells and rows of an HTML table their slots in the table model of HTML, which counts the cells and
 // rows the accessibility tree leaves out, so those are used as they are, with the row spans measured in the indices of
@@ -1598,7 +1602,7 @@ static Vector<TableCellPlacement> table_cell_placements(WebView::AccessibilityTr
         for (int row_in_group = 0; row_in_group < row_count; ++row_in_group) {
             auto row_position = row_positions[row_in_group];
             int column = 0;
-            for (auto cell_id : unignored_children(manager, rows[row_in_group]->id)) {
+            for (auto cell_id : table_children(manager, rows[row_in_group]->id)) {
                 auto const* cell = manager.node(cell_id);
                 if (!cell)
                     continue;

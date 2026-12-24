@@ -1,0 +1,7 @@
+#include <LibScreenCapture/ScreenCaptureTypes.h>
+
+endpoint ScreenCaptureServerControlClient
+{
+    // Said once of each session whose source was selected, however it ended.
+    session_ended(u64 session_id, ScreenCapture::SessionEndReason reason) =|
+}

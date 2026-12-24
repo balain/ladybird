@@ -117,13 +117,11 @@ class GenerationContext:
                 seen_included_mixins.add(key)
                 included_mixins.setdefault(key[0], []).append(included_mixin)
         self.interfaces = {
-            type_: with_rust_bindings_members(
-                merge_interface(
-                    interface,
-                    partial_interfaces.get(type_, []),
-                    included_mixins.get(type_, []),
-                    self.mixins,
-                )
+            type_: merge_interface(
+                interface,
+                partial_interfaces.get(type_, []),
+                included_mixins.get(type_, []),
+                self.mixins,
             )
             for type_, interface in interfaces.items()
         }
@@ -355,74 +353,8 @@ def merge_interface(
         mixin = mixins.get(included_mixin.mixin_name)
         if mixin is None:
             raise RuntimeError(f"Included mixin '{included_mixin.mixin_name}' does not exist")
-        if merged_interface.extended_attributes.get("ImplementedIn") == "Rust":
-            mixin = without_implemented_in_rust(mixin)
         merge_interface_members(merged_interface, mixin)
     return merged_interface
-
-
-def with_rust_bindings_members(interface: Interface) -> Interface:
-    """An interface implemented in C++ that is [RustBindings] gives that extended attribute to its regular attributes
-    and operations, its static operations, and its special operations with an identifier, whose bindings the Rust bindings do not have
-    another way to implement: those that are not [ImplementedIn=Rust], [CachedAttribute], [FIXME], [Reflect],
-    [Default] or event handler IDL attributes."""
-    if "RustBindings" not in interface.extended_attributes:
-        return interface
-
-    def mark(members):
-        return [
-            member
-            if any(
-                name in member.extended_attributes
-                for name in ("CachedAttribute", "Default", "FIXME", "ImplementedIn", "Reflect")
-            )
-            or getattr(getattr(member, "type", None), "name", None)
-            in ("EventHandler", "EventHandlerNonNull", "OnBeforeUnloadEventHandler", "OnErrorEventHandler")
-            else replace(member, extended_attributes={**member.extended_attributes, "RustBindings": ""})
-            for member in members
-        ]
-
-    def mark_special(special_operation):
-        # NB: Only a special operation with an identifier has a regular operation, see named_special_operations().
-        if special_operation is None or not special_operation.name:
-            return special_operation
-        return mark([special_operation])[0]
-
-    return replace(
-        interface,
-        regular_attributes=mark(interface.regular_attributes),
-        regular_operations=mark(interface.regular_operations),
-        static_operations=mark(interface.static_operations),
-        indexed_property_getter=mark_special(interface.indexed_property_getter),
-        named_property_getter=mark_special(interface.named_property_getter),
-        named_property_setter=mark_special(interface.named_property_setter),
-        named_property_deleter=mark_special(interface.named_property_deleter),
-    )
-
-
-def without_implemented_in_rust(mixin: Interface) -> Interface:
-    """A mixin whose members say nothing of being implemented in Rust. A member of a mixin that an interface
-    implemented in C++ includes says it is implemented in Rust, which an interface implemented in Rust as a whole
-    says of every member it includes."""
-
-    def strip(members):
-        return [
-            replace(
-                member,
-                extended_attributes={
-                    name: value for name, value in member.extended_attributes.items() if name != "ImplementedIn"
-                },
-            )
-            if member.extended_attributes.get("ImplementedIn") == "Rust"
-            else member
-            for member in members
-        ]
-
-    return replace(
-        mixin,
-        regular_attributes=strip(mixin.regular_attributes),
-        regular_operations=strip(mixin.regular_operations),
-    )
 
 
 def merge_mixin(mixin: Interface, partial_mixins: list[Interface]) -> Interface:

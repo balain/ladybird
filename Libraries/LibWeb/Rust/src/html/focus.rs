@@ -12,6 +12,8 @@
 //! focus algorithms reach, the focus events they fire, and the style engine that hears about focus moving are C++ too,
 //! and reached through hooks.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::entry_node::LentNode;
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::ptr::NonNull;
@@ -19,14 +21,14 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 
 use crate::css::state_invalidation::{
-    invalidate_after_pseudo_class_state_change, record_focus_of_elements_that_have_the_focus,
+    invalidate_after_pseudo_class_state_change, push_focus_within_chain, record_focus_of_elements_that_have_the_focus,
 };
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::cssom_view::document_element;
 use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
+use crate::dom::editability;
 use crate::dom::element::as_element;
-use crate::dom::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
 use crate::dom::element_core::ELEMENT_IS_INERT;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_BUTTON, INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_COLOR, INPUT_TYPE_STATE_FILE_UPLOAD,
@@ -39,8 +41,11 @@ use crate::dom::hooks::FocusAction;
 use crate::dom::hooks::FocusStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::RawNodeRef;
+use crate::dom::node_ref::RawNullableNodeRef;
 use crate::dom::queries::flat_tree_parent;
 use crate::dom::queries::is_before;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
@@ -53,11 +58,13 @@ use crate::dom::slots::NodeListField;
 use crate::dom::top_layer;
 use crate::html::date_time_fields;
 use crate::html::dialog;
+use crate::html::form_controls::is_actually_disabled;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::hyperlink;
 use crate::html::input_state::type_state;
 use crate::html::label;
 use crate::html::microsyntaxes::parse_integer_units;
+use crate::html::navigable::has_cross_origin_ancestor;
 use crate::html::popover;
 use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group::checked_element_in_group;
@@ -84,6 +91,10 @@ unsafe extern "C" {
     ) -> bool;
     /// Whether `document` or the active document of an ancestor navigable of its has a target element.
     fn web_dom_document_or_an_ancestor_has_target_element(document: NonNull<NodeCell>) -> bool;
+    fn web_html_document_has_sandboxed_automatic_features(document: RawNodeRef) -> bool;
+    fn web_html_document_allow_focus(document: RawNodeRef) -> bool;
+    /// The active document of the top-level traversable of the node navigable of `document`, if this process hosts it.
+    fn web_html_document_top_level_document(document: RawNodeRef) -> RawNullableNodeRef;
 }
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -143,10 +154,10 @@ fn is_inert_html_element(node: NodeRef) -> bool {
             .is_some_and(|core| core.flags() & ELEMENT_IS_INERT != 0)
 }
 
-/// Whether `node` is inert, as DOM::Node::is_inert() works it out: an HTML element is inert where its inert flag is set,
-/// which takes the inert attributes of its ancestors and a modal dialog that blocks the document into account. Any other
-/// node is inert where its nearest flat tree ancestor that is an HTML element is, or, with none, where it is connected to
-/// a document blocked by a modal dialog, as an unassigned slottable whose flat tree ends short of the document is.
+/// Whether `node` is inert: an HTML element is inert where its inert flag is set, which takes the inert attributes of its
+/// ancestors and a modal dialog that blocks the document into account. Any other node is inert where its nearest flat
+/// tree ancestor that is an HTML element is, or, with none, where it is connected to a document blocked by a modal
+/// dialog, as an unassigned slottable whose flat tree ends short of the document is.
 pub(crate) fn is_inert(node: NodeRef) -> bool {
     if node.class_id().is_a(NodeClassId::HTMLElement) {
         return is_inert_html_element(node);
@@ -174,7 +185,7 @@ fn shadow_root_delegating_focus(element: NodeRef) -> Option<NodeRef> {
 /// Whether the DOM anchor of `node` is inert, as the focusing steps need it.
 pub(crate) fn is_inert_for_focus(node: NodeRef) -> bool {
     // NB: The shapes of area elements in an image map have their associated img element as their DOM anchor, so
-    //     inertness applies to the image rather than the area element. HTMLElement::is_focusable() accounts for the
+    //     inertness applies to the image rather than the area element. map::is_area_focusable() accounts for the
     //     inertness of the associated image.
     if node.class_id().is_a(NodeClassId::HTMLAreaElement) {
         return false;
@@ -691,6 +702,46 @@ pub(crate) fn tabindex_value(main_thread: &MainThread<'_>, element: NodeRef) -> 
     parse_integer_units(attribute(element, ak::fly_string_raw!("tabindex"))?.units())
 }
 
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+pub(crate) fn is_focusable_by_tabindex(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // Elements that have their tabindex focus flag set, that are not actually disabled, that are not expressly inert,
+    // and that are either being rendered, delegating its rendering to its children, or being used as relevant canvas
+    // fallback content.
+    tabindex_value(main_thread, element).is_some()
+        && !is_actually_disabled(main_thread, element)
+        && meets_focusable_area_rendering_requirements(main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+pub(crate) fn is_html_element_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    is_focusable_by_tabindex(main_thread, element)
+        || (editability::is_editing_host(main_thread, element)
+            && meets_focusable_area_rendering_requirements(main_thread, element))
+}
+
+pub(crate) fn meets_focusable_area_rendering_requirements(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    hooks::focus_step(main_thread, element, FocusStep::MeetsFocusableAreaRenderingRequirements).0
+}
+
+/// Whether `node` is inert, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_is_inert(node: EntryNode<'_>) -> bool {
+    let (_, node) = node.enter();
+    is_inert(node)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_is_focusable_by_tabindex(element: EntryNode<'_>) -> bool {
+    let (mut main_thread, element) = element.enter();
+    is_focusable_by_tabindex(&mut main_thread, element)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_element_is_focusable(element: EntryNode<'_>) -> bool {
+    let (mut main_thread, element) = element.enter();
+    is_html_element_focusable(&mut main_thread, element)
+}
+
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
 pub(crate) fn tab_index(main_thread: &MainThread<'_>, element: NodeRef) -> i32 {
     // The tabIndex getter steps are:
@@ -1170,7 +1221,7 @@ fn currently_focused_area_of_top_level_traversable(
 }
 
 /// Designates `focused_area`, or the viewport where it is none, as the focused area of `document`.
-fn set_focused_area(
+pub(crate) fn set_focused_area(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     focused_area: Option<NodeRef>,
@@ -1212,6 +1263,10 @@ fn set_focused_area(
     publish_focused_text_control_nodes(main_thread, old_focused_area, false);
     publish_focused_text_control_nodes(main_thread, focused_area, true);
 
+    // NB: The selection of the text control that has the focus is highlighted.
+    document
+        .document_core()
+        .add_highlight_flags(DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE);
     // SAFETY: The nodes are live.
     unsafe {
         web_dom_document_did_change_focused_area(document.cell().into(), focused_area.map(|area| area.cell().into()));
@@ -1219,36 +1274,56 @@ fn set_focused_area(
 }
 
 /// See [`set_focused_area`], for C++, with the focus pseudo-classes invalidated.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_set_focused_area(document: &NodeCell, focused_area: Option<&NodeCell>) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: As above.
-    let focused_area = focused_area.map(|area| unsafe { NodeRef::from_cell(area, &main_thread) });
+pub extern "C" fn rust_html_set_focused_area(document: EntryNode<'_>, focused_area: Option<&LentNode>) {
+    let (mut main_thread, document) = document.enter();
+    let focused_area = focused_area.map(|area| area.hold(&main_thread));
     set_focused_area(&mut main_thread, document, focused_area, true);
 }
 
-/// Step 7 of the steps for an element with the autofocus attribute that is inserted into a document, given
-/// `top_document` and `element`.
-/// https://html.spec.whatwg.org/multipage/interaction.html#the-autofocus-attribute
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_add_autofocus_candidate(top_document: &NodeCell, element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, top_document) = unsafe { main_thread_and_node(top_document) };
-    // SAFETY: As above.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    let focus = ensure_document_focus(&mut main_thread, top_document);
+/// https://html.spec.whatwg.org/multipage/interaction.html#register-an-autofocus-candidate
+pub(super) fn register_an_autofocus_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // FIXME: 1. If the user has indicated (for example, by starting to type in a form control) that they do not
+    //           wish focus to be changed, then optionally return.
 
-    // 7. If topDocument's autofocus processed flag is false, then remove the element from topDocument's autofocus
-    //    candidates, and append the element to topDocument's autofocus candidates.
+    // 2. Let target be element's node document.
+    let target = element.document();
+
+    // 3. If target is not fully active, then return.
+    if !hooks::is_fully_active(main_thread, target) {
+        return;
+    }
+
+    // 4. If target's active sandboxing flag set has the sandboxed automatic features browsing context flag, then
+    //    return.
+    // SAFETY: The document is live.
+    if unsafe { web_html_document_has_sandboxed_automatic_features(target) } {
+        return;
+    }
+
+    // 5. If the allow focus steps given target return false, then return.
+    // SAFETY: As above.
+    if !unsafe { web_html_document_allow_focus(target) } {
+        return;
+    }
+
+    // AD-HOC: An element in a document with a cross-origin ancestor does not become an autofocus candidate.
+    if has_cross_origin_ancestor(target) {
+        return;
+    }
+
+    // 6. Let topDocument be target's node navigable's top-level traversable's active document.
+    // FIXME: The candidates of a top-level document hosted by another process are kept there. Only an element same
+    //        origin with that document is flushed, which a document isolated from it never is, save for a
+    //        same-origin document under a cross-site one.
+    // SAFETY: As above.
+    let Some(top_document): Option<NodeRef> = (unsafe { web_html_document_top_level_document(target) }).into() else {
+        return;
+    };
+
+    // 7. If topDocument's autofocus processed flag is false, then remove element from topDocument's autofocus
+    //    candidates, and append element to topDocument's autofocus candidates.
+    let focus = ensure_document_focus(main_thread, top_document);
     if !focus.autofocus_processed_flag.get() {
         let candidates = &focus.autofocus_candidates;
         if let Some(index) = candidates.position(element) {
@@ -1356,14 +1431,9 @@ fn flush_autofocus_candidates(main_thread: &mut MainThread<'_>, top_document: No
 }
 
 /// See [`flush_autofocus_candidates`], for C++.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_flush_autofocus_candidates(top_document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, top_document) = unsafe { main_thread_and_node(top_document) };
+pub extern "C" fn rust_html_flush_autofocus_candidates(top_document: EntryNode<'_>) {
+    let (mut main_thread, top_document) = top_document.enter();
     flush_autofocus_candidates(&mut main_thread, top_document);
 }
 
@@ -1522,24 +1592,6 @@ pub(crate) fn focus_chain(main_thread: &mut MainThread<'_>, subject: Option<Node
     // 4. Return output.
 }
 
-/// Appends to `chain` the elements whose :focus-within the focus of `source` holds on: its flat tree inclusive ancestors
-/// that are elements, up to and including the first one rendered in the top layer.
-fn build_focus_within_chain(source: Option<NodeRef>, chain: &mut RootedNodes<'_>) {
-    let mut current = source;
-    while let Some(node) = current {
-        if node.is_element() {
-            chain.push(node);
-            if node
-                .element_core()
-                .is_some_and(|core| core.extra_flags() & ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER != 0)
-            {
-                break;
-            }
-        }
-        current = flat_tree_parent(node);
-    }
-}
-
 /// The CSS focus state of the old focused area that the focus update steps keep pending, see run_focus_update_steps().
 struct FocusTransition<'list, 'nodes> {
     source: Option<NodeRef>,
@@ -1586,7 +1638,7 @@ impl FocusTransition<'_, '_> {
 
         let old_focus_within_chain = &*self.old_focus_within_chain;
         with_rooted_nodes(main_thread, |main_thread, new_focus_within_chain| {
-            build_focus_within_chain(destination, new_focus_within_chain);
+            push_focus_within_chain(destination, new_focus_within_chain);
             with_rooted_nodes(main_thread, |_, changed| {
                 for &element in old_focus_within_chain.as_slice() {
                     if !new_focus_within_chain.as_slice().contains(&element) {
@@ -1800,7 +1852,7 @@ pub(crate) fn run_focus_update_steps(
                     if preserve_focus_state {
                         transition.source = Some(entry);
                         transition.old_focus_within_chain.truncate(0);
-                        build_focus_within_chain(Some(entry), transition.old_focus_within_chain);
+                        push_focus_within_chain(Some(entry), transition.old_focus_within_chain);
                         transition.source_indicated_focus =
                             hooks::focus_step(main_thread, entry, FocusStep::ShouldIndicateFocus).0;
                     }
@@ -2066,23 +2118,6 @@ pub(crate) fn run_focus_fixup_rule(main_thread: &mut MainThread<'_>, document: N
     set_focus_changed_during_ongoing_navigation(main_thread, document, false);
 }
 
-/// Has the focused element of `document` indicate focus as `focus_visible` asks, where it asks anything.
-fn request_focus_visibility_for_focused_element(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    focus_visible: RequestedFocusVisibility,
-) {
-    if focus_visible == RequestedFocusVisibility::Unspecified {
-        return;
-    }
-    hooks::focus_action(
-        main_thread,
-        document,
-        FocusAction::RequestFocusVisibilityForFocusedElement,
-        u8::from(focus_visible == RequestedFocusVisibility::Visible),
-    );
-}
-
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 // FIXME: This should accept more types.
 pub(crate) fn run_focusing_steps(
@@ -2152,10 +2187,7 @@ pub(crate) fn run_focusing_steps(
 
         // AD-HOC: Match Chromium and WebKit: refocusing the container preserves descendant focus.
         //         https://github.com/whatwg/html/issues/11873
-        if container_has_explicit_focus(explicitly_focused_container)
-            && let Some(container) = explicitly_focused_container
-        {
-            request_focus_visibility_for_focused_element(main_thread, container.document(), focus_visible);
+        if container_has_explicit_focus(explicitly_focused_container) {
             return;
         }
 
@@ -2174,9 +2206,7 @@ pub(crate) fn run_focusing_steps(
             let old_area = focused_area(document).unwrap_or(document);
             let explicitly_focused_container =
                 explicitly_focused_container.filter(|container| *container == new_focus_target);
-            if old_area == new_focus_target && explicitly_focused_container.is_none() {
-                request_focus_visibility_for_focused_element(main_thread, document, focus_visible);
-            } else {
+            if old_area != new_focus_target || explicitly_focused_container.is_some() {
                 hooks::focus_action(
                     main_thread,
                     new_focus_target,
@@ -2218,9 +2248,6 @@ pub(crate) fn run_focusing_steps(
         let (_, currently_or_otherwise_focused_area) =
             hooks::focus_step(main_thread, document, FocusStep::CurrentlyFocusedAreaOfFocusRoot);
         if currently_or_otherwise_focused_area == Some(new_focus_target) && explicitly_focused_container.is_none() {
-            // NB: focus()'s focusVisible option still applies to the element that already has focus, e.g. the delegate
-            //     a shadow host resolved to.
-            request_focus_visibility_for_focused_element(main_thread, document, focus_visible);
             return;
         }
 
@@ -2302,8 +2329,8 @@ pub(crate) fn run_focusing_steps(
         }
 
         // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
-        // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto",
-        //    "center", and "center".
+        // 4. If focusUpdated is true and options["preventScroll"] is false, then scroll a target into view given this,
+        //    "auto", "center", and "center".
         // AD-HOC: Use the same alignment for sequential keyboard focus, for interoperability. Any other focus scrolls
         //         the element to the nearest edge.
         let (alignment, scroll_mode) = if matches!(focus_trigger, FocusTrigger::Script | FocusTrigger::Key) {
@@ -2682,13 +2709,9 @@ fn focus_sequential_navigation_candidate(
 
 /// Carries on sequential focus navigation, forward or backward, from `container`, whose content navigable the focus
 /// moved out of in another process.
-///
-/// # Safety
-///
-/// The container must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigate_focus_sequentially_from_container(
-    container: &NodeCell,
+pub extern "C" fn rust_html_navigate_focus_sequentially_from_container(
+    container: EntryNode<'_>,
     forward: bool,
 ) -> bool {
     let direction = if forward {
@@ -2696,10 +2719,7 @@ pub unsafe extern "C" fn rust_html_navigate_focus_sequentially_from_container(
     } else {
         SequentialFocusDirection::Backward
     };
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The container is live.
-    let container = unsafe { NodeRef::from_cell(container, &main_thread) };
+    let (mut main_thread, container) = container.enter();
     let mut document = container.document();
     // NB: Where the focus has already moved on from the container, as for a second key the user pressed before the
     //     focus left the content navigable, the navigation goes on from where the focus is now, in the deepest focused
@@ -2724,21 +2744,14 @@ pub unsafe extern "C" fn rust_html_navigate_focus_sequentially_from_container(
 /// Focuses the first sequentially focusable area in `document`, or the last one where `forward` is false, as
 /// sequential focus navigation moves into the document's navigable from its container in another process. Where it has
 /// none, the document's viewport gets the focus, since the navigable is a stop of its own.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigate_focus_sequentially_into(document: &NodeCell, forward: bool) {
+pub extern "C" fn rust_html_navigate_focus_sequentially_into(document: EntryNode<'_>, forward: bool) {
     let direction = if forward {
         SequentialFocusDirection::Forward
     } else {
         SequentialFocusDirection::Backward
     };
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = document.enter();
     with_rooted_nodes(&mut main_thread, |main_thread, pins| {
         let Some(candidate) =
             sequential_navigation_search(main_thread, document, true, direction, SelectionMechanism::Sequential)
@@ -2799,21 +2812,17 @@ pub(crate) fn focus(
     let (has_root, currently_focused_area) =
         currently_focused_area_of_top_level_traversable(main_thread, element.document());
     if has_root && currently_focused_area == Some(element) {
-        // NB: Step 3 still applies to an element that already has focus, since it doesn't depend on the focusing
-        //     steps having moved focus.
-        request_focus_visibility_for_focused_element(main_thread, element.document(), focus_visible);
         return;
     }
 
-    // 2. Run the focusing steps for this.
-    // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto", "center", and
-    //    "center".
-    // NB: The scroll into view of step 4 is performed by the focus update steps, which scroll the newly focused
-    //     element into  view for every way of focusing it.
-    // 3. If options["focusVisible"] is true, or does not exist but in an implementation-defined way the user agent
-    //    determines it would be best to do so, then indicate focus.
-    // NB: The focusing steps record the option, and Element::should_indicate_focus() answers with it while the element
-    //     stays focused.
+    // 2. Let focusUpdated be the result of running the focusing steps for this.
+    // 3. If focusUpdated is true, and options["focusVisible"] is true or does not exist but in an
+    //    implementation-defined way the user agent determines it would be best to do so, then indicate focus.
+    // NB: The focusing steps record the option when they move focus, and Element::should_indicate_focus() answers with
+    //     it while the element stays focused.
+    // 4. If focusUpdated is true and options["preventScroll"] is false, then scroll a target into view given this,
+    //    "auto", "center", and "center".
+    // NB: The focusing steps scroll the newly focused element into view themselves, for every way of focusing it.
     run_focusing_steps(
         main_thread,
         Some(element),
@@ -2822,23 +2831,6 @@ pub(crate) fn focus(
         scroll_into_view,
         focus_visible,
     );
-}
-
-/// Runs the focus() method steps for `element`, an HTML, SVG or MathML element, for C++.
-/// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_focus(
-    element: &NodeCell,
-    scroll_into_view: ScrollIntoViewOnFocus,
-    focus_visible: RequestedFocusVisibility,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    focus(&mut main_thread, element, scroll_into_view, focus_visible);
 }
 
 /// Runs the focusing steps for `new_focus_target`, or for `fallback_target` where it gives no focusable area.
@@ -2857,10 +2849,8 @@ pub unsafe extern "C" fn rust_html_run_focusing_steps(
 ) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let new_focus_target = new_focus_target.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
-    // SAFETY: The nodes are live.
-    let fallback_target = fallback_target.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let new_focus_target = new_focus_target.map(|node| NodeRef::from_cell(node, &main_thread));
+    let fallback_target = fallback_target.map(|node| NodeRef::from_cell(node, &main_thread));
     run_focusing_steps(
         &mut main_thread,
         new_focus_target,
@@ -2871,29 +2861,11 @@ pub unsafe extern "C" fn rust_html_run_focusing_steps(
     );
 }
 
-/// Runs the unfocusing steps for `old_focus_target`.
-/// https://html.spec.whatwg.org/multipage/interaction.html#unfocusing-steps
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_unfocusing_steps(old_focus_target: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, old_focus_target) = unsafe { main_thread_and_node(old_focus_target) };
-    run_unfocusing_steps(&mut main_thread, old_focus_target);
-}
-
 /// Fires the focus events, or the blur events, at the focused element of `document` and at its relevant global object,
 /// as its page gains system focus where `has_focus` is true, and loses it otherwise.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_dispatch_system_focus_events(document: &NodeCell, has_focus: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_dispatch_system_focus_events(document: EntryNode<'_>, has_focus: bool) {
+    let (mut main_thread, document) = document.enter();
     dispatch_system_focus_events(&mut main_thread, document, has_focus);
 }
 
@@ -2910,10 +2882,8 @@ pub unsafe extern "C" fn rust_html_run_focus_update_steps_between(
 ) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let old_focused_area = old_focused_area.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
-    // SAFETY: The nodes are live.
-    let new_focused_area = new_focused_area.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let old_focused_area = old_focused_area.map(|node| NodeRef::from_cell(node, &main_thread));
+    let new_focused_area = new_focused_area.map(|node| NodeRef::from_cell(node, &main_thread));
     run_focus_update_steps_between(&mut main_thread, old_focused_area, new_focused_area);
 }
 
@@ -2926,35 +2896,24 @@ pub unsafe extern "C" fn rust_html_run_focus_update_steps_between(
 pub unsafe extern "C" fn rust_html_focus_fixup_rule_may_apply(focused_area: Option<&NodeCell>) -> bool {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let focused_area = focused_area.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let focused_area = focused_area.map(|node| NodeRef::from_cell(node, &main_thread));
     focus_fixup_rule_may_apply(&mut main_thread, focused_area)
 }
 
 /// Whether the focus fixup rule applies to `document`: whether its focused area is not a focusable area.
 /// https://html.spec.whatwg.org/multipage/interaction.html#focus-fixup-rule
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_focus_fixup_rule_applies(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_focus_fixup_rule_applies(document: EntryNode<'_>) -> bool {
+    let (mut main_thread, document) = document.enter();
     focus_fixup_rule_applies(&mut main_thread, document)
 }
 
 /// Runs the focusing steps for the viewport of `document`, which the focus fixup rule applies to, and sets the focus
 /// changed during ongoing navigation flag of its navigation API to false.
 /// https://html.spec.whatwg.org/multipage/interaction.html#focus-fixup-rule
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_focus_fixup_rule(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_html_run_focus_fixup_rule(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     run_focus_fixup_rule(&mut main_thread, document);
 }
 
@@ -2964,17 +2923,9 @@ pub unsafe extern "C" fn rust_html_run_focus_fixup_rule(document: &NodeCell) {
 ///
 /// The answer moves only when the focused area does, or when a node arrives in the focused control's shadow tree, and a
 /// node in no user agent shadow tree never holds it, so the published set holds one control's shadow tree at a time.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_publish_is_in_focused_text_control(
-    node: &NodeCell,
-    is_in_focused_text_control: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_html_publish_is_in_focused_text_control(node: EntryNode<'_>, is_in_focused_text_control: bool) {
+    let (main_thread, node) = node.enter();
     publish_is_in_focused_text_control(&main_thread, node, is_in_focused_text_control);
 }
 

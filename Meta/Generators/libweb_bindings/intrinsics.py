@@ -9,16 +9,10 @@ from typing import Optional
 from typing import Set
 from typing import TextIO
 
-from Generators.libweb_bindings.context import GenerationContext
-from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
-from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
 from Generators.libweb_bindings.rust_bindings import interface_name_values
-from Generators.libweb_bindings.rust_bindings import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import legacy_factory_function
 from Generators.libweb_bindings.rust_types import rust_legacy_factory_function_entry_point
-from Generators.libweb_bindings.wrappers import interface_needs_wrapper as wrapper_interface_needs_wrapper
-from Generators.libweb_bindings.wrappers import wrapper_is_only_created_with_kept_shape
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import Module
 
@@ -26,12 +20,12 @@ ALL_WORKERS_EXPOSURE = {
     "DedicatedWorker",
     "SharedWorker",
     "ServiceWorker",
-    "AudioWorklet",
 }
 
 ALL_EXPOSURE = ALL_WORKERS_EXPOSURE | {
     "Window",
     "Worklet",
+    "AudioWorklet",
 }
 
 
@@ -145,34 +139,6 @@ def should_have_interface_object(interface: Interface) -> bool:
     return True
 
 
-def interface_needs_wrapper(interface: Interface) -> bool:
-    if interface.is_namespace or interface.is_callback_interface:
-        return False
-
-    if interface.parent_name or interface.has_non_constant_member:
-        return True
-
-    if "LegacyNoInterfaceObject" in interface.extended_attributes:
-        return True
-
-    if interface.has_special_member:
-        return True
-
-    if interface.named_property_getter is not None or interface.indexed_property_getter is not None:
-        return True
-
-    return not interface.constants
-
-
-def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
-    # NB: This currently assumes only Workers and Window can be globals.
-    return (
-        "Global" in interface.extended_attributes
-        or interface.name == "WorkerGlobalScope"
-        or interface.name == "EventTarget"
-    )
-
-
 def lookup_legacy_constructor(interface: Interface) -> Optional[LegacyConstructor]:
     legacy_factory = legacy_factory_function(interface)
     if legacy_factory is None:
@@ -192,12 +158,6 @@ def write_intrinsic_definitions_header(out: TextIO, interface_sets: InterfaceSet
 
 #include <AK/Types.h>
 
-namespace Web::HTML {
-
-struct EnvironmentSettingsObject;
-
-}
-
 namespace Web::Bindings {
 
 enum class InterfaceName : u16 {
@@ -210,296 +170,6 @@ enum class InterfaceName : u16 {
 
     out.write(
         """};
-
-bool is_exposed(InterfaceName, HTML::EnvironmentSettingsObject&);
-
-}
-"""
-    )
-
-
-def write_intrinsic_definitions_implementation(
-    out: TextIO, interface_sets: InterfaceSets, context: GenerationContext
-) -> None:
-    out.write(
-        """#include <LibWeb/Bindings/IntrinsicDefinitions.h>
-#include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
-#include <LibWeb/HTML/SharedWorkerGlobalScope.h>
-#include <LibWeb/Loader/ResourceLoader.h>
-#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
-#include <LibWeb/WebAudio/AudioWorkletGlobalScope.h>
-#include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
-"""
-    )
-
-    out.write(
-        """
-namespace Web::Bindings {
-"""
-    )
-
-    write_secure_context_switch(out, interface_sets.intrinsics)
-    write_experimental_switch(out, interface_sets.intrinsics)
-    write_experimental_name_switch(out, interface_sets.intrinsics)
-    write_navigator_compatibility_mode_switch(out, interface_sets.intrinsics)
-    write_global_exposed_switch(out, "window", interface_sets.window_exposed)
-    write_global_exposed_switch(out, "dedicated_worker", interface_sets.dedicated_worker_exposed)
-    write_global_exposed_switch(out, "shared_worker", interface_sets.shared_worker_exposed)
-    write_global_exposed_switch(out, "service_worker", interface_sets.service_worker_exposed)
-    write_global_exposed_switch(out, "audio_worklet", interface_sets.audio_worklet_exposed)
-
-    out.write(
-        """
-// An interface, callback interface, namespace, or member construct is exposed in a given realm realm if the following steps return true:
-// NB: The realm is the principal realm of the settings object: what these steps read is the same in every world.
-bool is_exposed(InterfaceName name, HTML::EnvironmentSettingsObject& settings)
-{
-    auto const& global_object = settings.global_object_impl();
-
-    // 1. If construct’s exposure set is not *, and realm.[[GlobalObject]] does not implement an interface that is in construct’s exposure set, then return false.
-    if (is<HTML::Window>(global_object)) {
-       if (!is_window_exposed(name))
-           return false;
-    } else if (is<HTML::DedicatedWorkerGlobalScope>(global_object)) {
-       if (!is_dedicated_worker_exposed(name))
-           return false;
-    } else if (is<HTML::SharedWorkerGlobalScope>(global_object)) {
-        if (!is_shared_worker_exposed(name))
-            return false;
-    } else if (is<ServiceWorker::ServiceWorkerGlobalScope>(global_object)) {
-        if (!is_service_worker_exposed(name))
-            return false;
-    } else if (is<WebAudio::AudioWorkletGlobalScope>(global_object)) {
-        if (!is_audio_worklet_exposed(name))
-            return false;
-    } else {
-        TODO(); // FIXME: Non-audio WorkletGlobalScopes.
-    }
-
-    // 2. If realm’s settings object is not a secure context, and construct is conditionally exposed on
-    //    [SecureContext], then return false.
-    if (is_secure_context_interface(name) && HTML::is_non_secure_context(settings))
-        return false;
-
-    // AD-HOC: Do not expose experimental interfaces unless the global switch or a site-compatibility rule says so.
-    if (is_experimental_interface(name) && !HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(settings, experimental_interface_name(name)))
-        return false;
-
-    // AD-HOC: An interface only one engine has exists only while the navigator claims to be that engine.
-    if (auto mode = navigator_compatibility_mode_of_interface(name); mode.has_value() && *mode != ResourceLoader::navigator_compatibility_mode())
-        return false;
-
-    // FIXME: 3. If realm’s settings object’s cross-origin isolated capability is false, and construct is
-    //           conditionally exposed on [CrossOriginIsolated], then return false.
-
-    // 4. Return true.
-    return true;
-}
-
-"""
-    )
-
-    out.write(
-        """}
-"""
-    )
-
-
-def write_secure_context_switch(out: TextIO, interfaces: List[Interface]) -> None:
-    out.write(
-        """static constexpr bool is_secure_context_interface(InterfaceName name)
-{
-    switch (name) {
-"""
-    )
-    for interface in interfaces:
-        if "SecureContext" not in interface.extended_attributes:
-            continue
-        out.write(f"    case InterfaceName::{interface.name}:\n")
-
-    out.write(
-        """        return true;
-    default:
-        return false;
-    }
-}
-"""
-    )
-
-
-def write_experimental_name_switch(out: TextIO, interfaces: List[Interface]) -> None:
-    # The name a site-compatibility rule lists to expose the interface for the sites it matches.
-    out.write(
-        """static constexpr StringView experimental_interface_name(InterfaceName name)
-{
-    switch (name) {
-"""
-    )
-    for interface in interfaces:
-        if "Experimental" not in interface.extended_attributes:
-            continue
-        out.write(f'    case InterfaceName::{interface.name}:\n        return "{interface.name}"sv;\n')
-
-    out.write(
-        """    default:
-        return {};
-    }
-}
-
-"""
-    )
-
-
-def write_navigator_compatibility_mode_switch(out: TextIO, interfaces: List[Interface]) -> None:
-    # The engine an interface belongs to, for one that only exists while the navigator claims that engine.
-    out.write(
-        """static constexpr Optional<NavigatorCompatibilityMode> navigator_compatibility_mode_of_interface(InterfaceName name)
-{
-    switch (name) {
-"""
-    )
-    for interface in interfaces:
-        if "NavigatorCompatibilityMode" not in interface.extended_attributes:
-            continue
-        mode = interface.extended_attributes["NavigatorCompatibilityMode"]
-        out.write(f"    case InterfaceName::{interface.name}:\n        return NavigatorCompatibilityMode::{mode};\n")
-
-    out.write(
-        """    default:
-        return {};
-    }
-}
-
-"""
-    )
-
-
-def write_experimental_switch(out: TextIO, interfaces: List[Interface]) -> None:
-    out.write(
-        """static constexpr bool is_experimental_interface(InterfaceName name)
-{
-    switch (name) {
-"""
-    )
-    for interface in interfaces:
-        if "Experimental" not in interface.extended_attributes:
-            continue
-        out.write(f"    case InterfaceName::{interface.name}:\n")
-
-    out.write(
-        """        return true;
-    default:
-        return false;
-    }
-}
-"""
-    )
-
-
-def write_global_exposed_switch(out: TextIO, global_name: str, interfaces: List[Interface]) -> None:
-    out.write(
-        f"""static constexpr bool is_{global_name}_exposed(InterfaceName name)
-{{
-    switch (name) {{
-"""
-    )
-
-    for interface in interfaces:
-        out.write(f"    case InterfaceName::{interface.name}:\n")
-
-    out.write(
-        """        return true;
-    default:
-        return false;
-    }
-}
-"""
-    )
-
-
-def write_wrapper_factory_implementation(
-    out: TextIO, interface_sets: InterfaceSets, context: GenerationContext
-) -> None:
-    """The tables by which the Rust bindings find the interface of a node from its class id, to create its wrapper with,
-    see create_wrapper() in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs."""
-    # NB: The implementation of an interface implemented in Rust is not a Wrappable, so it never reaches the factory.
-    interfaces = [
-        interface
-        for interface in interface_sets.intrinsics
-        if wrapper_interface_needs_wrapper(interface) and not is_implemented_in_rust(interface)
-    ]
-    out.write(
-        """#include <AK/Array.h>
-#include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/Bindings/Wrappable.h>
-"""
-    )
-
-    for interface in interfaces:
-        out.write(f"#include <{implementation_header_for_interface(interface)}>\n")
-
-    out.write(
-        """
-namespace Web::Bindings {
-
-// The Web::Bindings::InterfaceName of the nodes of each class, by class id, for a class whose nodes implement an
-// interface of their own, and the same for a class whose wrappers are created with nothing beyond the shape that the
-// realm keeps for the wrappers of the interface, once it keeps one. The entries of any other class are 0.
-// OPTIMIZATION: The Rust bindings find the interface of a node without a virtual call, and create the wrapper of a node
-//               of a class of the second table with nothing more.
-extern "C" WEB_API Array<u16, DOM::node_class_id_count> const web_bindings_node_interface_names;
-extern "C" WEB_API Array<u16, DOM::node_class_id_count> const web_bindings_node_wrapper_interface_names;
-
-using NodeInterfaceNames = Array<u16, DOM::node_class_id_count>;
-
-// Makes `interface_name` the entry for the class id of Implementation, if Implementation is a class of nodes whose
-// interface_name() is `interface_name`.
-template<typename Implementation, InterfaceName interface_name>
-static constexpr void add_node_interface_name(NodeInterfaceNames& interface_names)
-{
-    if constexpr (DOM::HasNodeClassId<Implementation> && requires { Implementation::s_interface_name; }) {
-        if constexpr (Implementation::s_interface_name == interface_name)
-            interface_names[to_underlying(DOM::NodeClassTraits<Implementation>::id)] = to_underlying(interface_name);
-    }
-}
-
-constinit NodeInterfaceNames const web_bindings_node_interface_names = [] {
-    NodeInterfaceNames interface_names {};
-"""
-    )
-
-    for interface in interfaces:
-        out.write(
-            f"    add_node_interface_name<{fully_qualified_name_for_interface(interface)}, InterfaceName::{interface.name}>(interface_names);\n"
-        )
-
-    out.write(
-        """    return interface_names;
-}();
-
-constinit NodeInterfaceNames const web_bindings_node_wrapper_interface_names = [] {
-    NodeInterfaceNames interface_names {};
-"""
-    )
-
-    for interface in interfaces:
-        if not wrapper_is_only_created_with_kept_shape(context, interface):
-            continue
-        out.write(
-            f"    add_node_interface_name<{fully_qualified_name_for_interface(interface)}, InterfaceName::{interface.name}>(interface_names);\n"
-        )
-
-    out.write(
-        """    return interface_names;
-}();
-
-// The Web::Bindings::InterfaceName of the interface of the wrappable, for the Rust bindings, which create its wrapper.
-extern "C" u16 web_bindings_wrappable_interface_name(Wrappable*);
-u16 web_bindings_wrappable_interface_name(Wrappable* wrappable)
-{
-    return to_underlying(wrappable->interface_name());
-}
 
 }
 """

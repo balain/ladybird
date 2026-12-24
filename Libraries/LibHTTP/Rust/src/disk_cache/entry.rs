@@ -269,6 +269,7 @@ pub struct CacheEntryWriter {
 
     request_time: UnixDateTime,
     response_time: UnixDateTime,
+    request_sent_stored_authorization: bool,
 
     current_time_offset_for_testing: Duration,
 }
@@ -304,8 +305,14 @@ impl CacheEntryWriter {
             data_offset: 0,
             request_time,
             response_time: request_time,
+            request_sent_stored_authorization: false,
             current_time_offset_for_testing,
         })
+    }
+
+    /// The stored credentials that a request sent are not among its headers.
+    pub fn set_request_sent_stored_authorization(&mut self) {
+        self.request_sent_stored_authorization = true;
     }
 
     pub(super) fn open_state(&self) -> &Rc<OpenEntryState> {
@@ -366,17 +373,19 @@ impl CacheEntryWriter {
             self.entry.cache_header.reason_phrase_hash = string_hash(reason_phrase.as_bytes());
         }
 
-        if !is_cacheable_response(status_code, response_headers) {
-            return Err(Error::Message("Response is not cacheable"));
-        }
-
         // This 304 answers the client's preconditions, not the cache's validators.
         if status_code == 304 {
             return Err(Error::Message("Response is not modified"));
         }
 
-        let Some(vary_key) = create_vary_key(request_headers, response_headers) else {
-            return Err(Error::Message("Response cannot be selected by any request"));
+        let vary_key = create_vary_key(request_headers, response_headers)
+            .filter(|_| is_cacheable_response(status_code, response_headers));
+        let Some(vary_key) = vary_key else {
+            // A response that cannot be stored still replaces the stored responses that the request selects.
+            self.entry
+                .disk_cache
+                .remove_entries_selected_by(&self.entry.cache_key, request_headers);
+            return Err(Error::Message("Response is not cacheable"));
         };
 
         self.entry.vary_key = vary_key;
@@ -534,6 +543,7 @@ impl CacheEntryWriter {
                 self.entry.cache_footer.data_size,
                 self.request_time,
                 self.response_time,
+                self.request_sent_stored_authorization,
             )
         });
         if let Err(error) = created {
@@ -604,6 +614,7 @@ pub struct CacheEntryReader {
     response_headers: HeaderList,
 
     revalidation_type: RevalidationType,
+    request_sent_authorization: bool,
 
     data_offset: u64,
     data_size: u64,
@@ -626,6 +637,7 @@ impl CacheEntryReader {
         expected_url: &str,
         response_headers: HeaderList,
         data_size: u64,
+        request_sent_authorization: bool,
     ) -> Result<Self, Error> {
         let path = path_for_cache_entry(disk_cache.cache_directory(), cache_key, vary_key);
 
@@ -686,6 +698,7 @@ impl CacheEntryReader {
             reason_phrase,
             response_headers,
             revalidation_type: RevalidationType::None,
+            request_sent_authorization,
             data_offset,
             data_size,
         })
@@ -705,6 +718,10 @@ impl CacheEntryReader {
 
     pub fn revalidation_type(&self) -> RevalidationType {
         self.revalidation_type
+    }
+
+    pub fn request_sent_authorization(&self) -> bool {
+        self.request_sent_authorization
     }
 
     /// Whether the entry still has a response to read, which it no longer has once it is closed or deleted.
@@ -737,12 +754,14 @@ impl CacheEntryReader {
         response_headers: &HeaderList,
         request_time: UnixDateTime,
         response_time: UnixDateTime,
+        request_sent_authorization: bool,
     ) {
         if !self.entry.is_open() {
             return;
         }
 
         update_header_fields(&mut self.response_headers, response_headers);
+        self.request_sent_authorization |= request_sent_authorization;
 
         // The stored response is now as fresh as the response to the validation request, so its age counts from that
         // request rather than from the one that stored it.
@@ -754,6 +773,7 @@ impl CacheEntryReader {
                 &self.response_headers,
                 request_time,
                 response_time,
+                request_sent_authorization,
             )
         });
         if updated.is_err() {

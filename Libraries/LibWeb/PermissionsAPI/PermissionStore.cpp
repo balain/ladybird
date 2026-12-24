@@ -6,8 +6,8 @@
 
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/Page/Page.h>
@@ -139,14 +139,12 @@ void PermissionStore::apply_snapshot(Web::Permissions::PermissionSnapshot snapsh
         auto document = navigable.active_document();
         if (!document || !document->window())
             continue;
-        if (auto navigator = document->window()->navigator_if_created(); navigator) {
-            if (auto media_devices = navigator->media_devices_if_created())
-                media_devices->end_tracks_without_permission();
-        }
+        if (auto media_devices = document->window()->media_devices_if_created())
+            media_devices->end_tracks_without_permission();
     }
 }
 
-Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::PermissionName name, URL::Origin const& key, Page& page)
+Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::PermissionName name, URL::Origin const& key, HTML::EnvironmentSettingsObject& settings)
 {
     // NB: The caller holds the lock.
     auto default_state = [&] {
@@ -175,7 +173,7 @@ Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::Pe
     }();
     if (!is_cached) {
         // No status has seen this site's state yet, so there's nothing to tell them about.
-        if (auto snapshot = page.client().page_did_request_permission_snapshot(key); snapshot.has_value())
+        if (auto snapshot = settings.page().client().page_did_request_permission_snapshot(settings.id); snapshot.has_value())
             apply_snapshot(snapshot.release_value(), Notify::No);
     }
 

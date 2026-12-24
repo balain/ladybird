@@ -17,17 +17,20 @@ use libcrypto_rust::{ShaHashKind, sha_digest};
 use libhttp_rust::cache::{CacheMode, TEST_CACHE_STATUS_HEADER};
 use libhttp_rust::disk_cache::{DiskCache, Mode};
 use libipc_rust::transport::Transport;
-use libipc_rust::wire::{ByteString, Decoder, EndpointMessage, decode_message_header};
+use libipc_rust::wire::ByteString;
+use libipc_rust::{
+    AsyncMessage, CallId, ChannelEnd, Connection, Dispatcher, Endpoint, EndpointMessage, ReplyTo, SyncMessage,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::{Notify, oneshot};
 
 use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
-    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding,
-    Requests_CertificateError, Requests_NetworkError, URL_URL, request_client, request_server, request_server_control,
-    request_server_control_client,
+    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding, RequestServer_SiteGrant,
+    Requests_CertificateError, Requests_ExportedRequest, Requests_NetworkError, URL_URL, request_client,
+    request_server, request_server_control, request_server_control_client,
 };
 use crate::request::{MAXIMUM_WAIT_FOR_CACHE, REVALIDATION_STALL_TIMEOUT, WAIT_FOR_CACHE_TIMEOUT};
 use crate::server::{self, Options};
@@ -76,7 +79,7 @@ pub fn run_test_with_two_services<Test: Future<Output = ()>>(
     });
 }
 
-fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncFnOnce([TestService; COUNT])) {
+fn test_runtime() -> tokio::runtime::Runtime {
     static INITIALIZE: Once = Once::new();
     INITIALIZE.call_once(|| {
         // SAFETY: Nothing uses libcurl before this, and no other test gets here meanwhile.
@@ -85,16 +88,40 @@ fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncF
         tls::initialize(true);
     });
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("the runtime starts");
+        .expect("the runtime starts")
+}
+
+fn service_pair() -> (Transport, TestService) {
+    let (control, handle) = Transport::create_paired().expect("a pair of sockets");
+    let service = TestService::new(Transport::from_handle(handle).expect("a transport for the other socket"));
+    (control, service)
+}
+
+pub fn run_test_with_deferred_tasks(test: impl AsyncFnOnce(TestService, &tokio::task::LocalSet)) {
+    let runtime = test_runtime();
+    let tasks = tokio::task::LocalSet::new();
+    let _guard = tasks.enter();
+    runtime.block_on(async {
+        let (control, service) = service_pair();
+        tokio::time::timeout(4 * TIMEOUT, async {
+            tokio::join!(server::run(control, default_options()), test(service, &tasks));
+        })
+        .await
+        .expect("the test finishes in time");
+    });
+}
+
+fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncFnOnce([TestService; COUNT])) {
+    let runtime = test_runtime();
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let mut services = Vec::new();
         let test_services = options.map(|options| {
-            let (control, handle) = Transport::create_paired().expect("a pair of sockets");
+            let (control, service) = service_pair();
             services.push(tokio::task::spawn_local(server::run(control, options)));
-            TestService::new(Transport::from_handle(handle).expect("a transport for the other socket"))
+            service
         });
 
         tokio::time::timeout(4 * TIMEOUT, test(test_services))
@@ -148,80 +175,103 @@ impl Drop for TemporaryDirectory {
     }
 }
 
-/// A message of either direction of a connection: what the service sends on its own, or its answer to a message that
-/// waits for one.
-pub enum Received<Message, Response> {
-    Message(Message),
-    Response(Response),
+/// The end of a connection that a test holds.
+struct TestConnection<Local: Endpoint, Peer: Endpoint> {
+    dispatcher: Dispatcher<Local, Peer>,
+    arrived: Arc<Notify>,
 }
 
-/// The end of a connection that a test holds, with a thread that reads what the service sends.
-struct Connection<Message, Response> {
-    transport: Arc<Transport>,
-    received: UnboundedReceiver<Received<Message, Response>>,
-}
-
-impl<Message: Send + 'static, Response: Send + 'static> Connection<Message, Response> {
-    fn new(
-        transport: Transport,
-        message_magic: u32,
-        decode_message: fn(&[u8], Vec<libipc_rust::Attachment>) -> Result<Message, libipc_rust::DecodeError>,
-        decode_response: fn(&[u8], Vec<libipc_rust::Attachment>) -> Result<Response, libipc_rust::DecodeError>,
-    ) -> Self {
-        let transport = Arc::new(transport);
-        let (sender, received) = unbounded_channel();
-
-        let reading_transport = transport.clone();
-        std::thread::spawn(move || {
-            while let Some(message) = reading_transport.receive() {
-                let (bytes, attachments) = message.into_parts();
-                let bytes: &[u8] = bytes.as_ref();
-
-                let magic = decode_message_header(&mut Decoder::new(bytes, std::iter::empty()))
-                    .expect("the service sends well-formed messages")
-                    .0;
-                let received = if magic == message_magic {
-                    Received::Message(decode_message(bytes, attachments).expect("a well-formed message"))
-                } else {
-                    Received::Response(decode_response(bytes, attachments).expect("a well-formed response"))
-                };
-                if sender.send(received).is_err() {
-                    return;
-                }
-            }
+impl<Local: Endpoint, Peer: Endpoint> TestConnection<Local, Peer> {
+    fn new(transport: Transport) -> Self {
+        let arrived = Arc::new(Notify::new());
+        let (_, dispatcher) = Connection::new(transport, {
+            let arrived = arrived.clone();
+            move |_| arrived.notify_one()
         });
-
-        Self { transport, received }
+        Self { dispatcher, arrived }
     }
 
-    fn post(&self, message: impl EndpointMessage) {
-        let (bytes, attachments) = message.encode_message().expect("the message encodes");
-        self.transport
-            .post_message(bytes, attachments)
+    fn post(&self, message: impl EndpointMessage<Endpoint = Peer>) {
+        self.dispatcher
+            .connection()
+            .post(message)
             .expect("the service is there to take the message");
     }
 
-    /// Waits for something that `select` picks, and drops whatever arrives before it.
-    async fn wait_for<Selected>(
+    async fn request<Request>(&self, request: Request) -> Request::Response
+    where
+        Request: SyncMessage<Endpoint = Peer> + Send + 'static,
+        Request::Response: Send + 'static,
+    {
+        // The service runs on the test thread, so wait for the synchronous response on another thread.
+        let connection = self.dispatcher.connection().clone();
+        let response = tokio::task::spawn_blocking(move || connection.request(request));
+        tokio::time::timeout(TIMEOUT, response)
+            .await
+            .expect("the service answers in time")
+            .expect("the request does not panic")
+            .expect("the service answers the request")
+    }
+
+    /// Makes a request that the service answers when it can, and observes the messages that arrive before the answer.
+    async fn call<Request>(
         &mut self,
-        select: impl FnMut(Received<Message, Response>) -> Option<Selected>,
-    ) -> Selected {
-        self.wait_for_within(TIMEOUT, select).await
+        timeout: Duration,
+        request: Request,
+        mut observe: impl FnMut((Local::Message, ReplyTo)),
+    ) -> Request::Response
+    where
+        Request: AsyncMessage<Endpoint = Peer>,
+        Request::Response: Send + 'static,
+    {
+        let (sender, mut response) = oneshot::channel();
+        self.dispatcher
+            .connection()
+            .call(request, move |response| {
+                let _ = sender.send(response);
+            })
+            .expect("the service is there to take the request");
+        let wait = async {
+            loop {
+                let message = self.dispatcher.next_message_with_reply();
+                if let Ok(response) = response.try_recv() {
+                    // NB: The dispatcher only goes on to a message that came after the response.
+                    if let Ok(Some(message)) = message {
+                        observe(message);
+                    }
+                    return response.expect("the service answers the request");
+                }
+                match message {
+                    Ok(Some(message)) => observe(message),
+                    Ok(None) => self.arrived.notified().await,
+                    Err(_) => panic!("the service closed the connection"),
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .expect("the service answers in time")
+    }
+
+    async fn receive(&mut self) -> Option<(Local::Message, ReplyTo)> {
+        loop {
+            match self.dispatcher.next_message_with_reply() {
+                Ok(Some(message)) => return Some(message),
+                Ok(None) => self.arrived.notified().await,
+                Err(_) => return None,
+            }
+        }
     }
 
     async fn wait_for_within<Selected>(
         &mut self,
         timeout: Duration,
-        mut select: impl FnMut(Received<Message, Response>) -> Option<Selected>,
+        mut select: impl FnMut(Local::Message, ReplyTo) -> Option<Selected>,
     ) -> Selected {
         let wait = async {
             loop {
-                let received = self
-                    .received
-                    .recv()
-                    .await
-                    .expect("the service keeps the connection open");
-                if let Some(selected) = select(received) {
+                let (message, reply_to) = self.receive().await.expect("the service keeps the connection open");
+                if let Some(selected) = select(message, reply_to) {
                     return selected;
                 }
             }
@@ -231,40 +281,54 @@ impl<Message: Send + 'static, Response: Send + 'static> Connection<Message, Resp
             .expect("the service sends what the test waits for")
     }
 
-    /// Waits for the service to close the connection.
     async fn wait_until_closed(&mut self) {
-        let wait = async { while self.received.recv().await.is_some() {} };
+        let wait = async { while self.receive().await.is_some() {} };
         tokio::time::timeout(TIMEOUT, wait)
             .await
             .expect("the service closes the connection");
     }
 }
 
-impl<Message, Response> Drop for Connection<Message, Response> {
+impl<Local: Endpoint, Peer: Endpoint> Drop for TestConnection<Local, Peer> {
     fn drop(&mut self) {
-        self.transport.close();
+        // Unblock a synchronous request even if the test timed out waiting for it.
+        self.dispatcher.connection().close();
     }
 }
 
 /// The UI process, as the service sees it.
 pub struct TestService {
-    connection: Connection<request_server_control_client::Message, request_server_control::Message>,
+    connection: TestConnection<request_server_control_client::Endpoint, request_server_control::Endpoint>,
+    next_client_id: i32,
 }
 
 impl TestService {
     fn new(control: Transport) -> Self {
         Self {
-            connection: Connection::new(
-                control,
-                request_server_control_client::ENDPOINT_MAGIC,
-                request_server_control_client::Message::decode,
-                request_server_control::Message::decode,
-            ),
+            connection: TestConnection::new(control),
+            next_client_id: 0,
         }
     }
 
-    pub fn post(&self, message: impl EndpointMessage) {
+    pub fn post(&self, message: impl EndpointMessage<Endpoint = request_server_control::Endpoint>) {
         self.connection.post(message);
+    }
+
+    pub fn post_unsolicited_reply(&self, message: impl EndpointMessage) {
+        let (mut bytes, attachments) = message.encode_message().unwrap();
+        libipc_rust::wire::set_request_id(&mut bytes, 1);
+        self.connection
+            .dispatcher
+            .connection()
+            .post_encoded(libipc_rust::transport::OutgoingPayload::Owned(bytes), attachments)
+            .unwrap();
+    }
+
+    pub async fn wait_for_request<Selected>(
+        &mut self,
+        select: impl FnMut(request_server_control_client::Message, ReplyTo) -> Option<Selected>,
+    ) -> Selected {
+        self.connection.wait_for_within(TIMEOUT, select).await
     }
 
     /// Waits for a message that `select` picks, and drops whatever the service sends before it.
@@ -282,10 +346,7 @@ impl TestService {
         mut select: impl FnMut(request_server_control_client::Message) -> Option<Selected>,
     ) -> Selected {
         self.connection
-            .wait_for_within(timeout, |received| match received {
-                Received::Message(message) => select(message),
-                Received::Response(_) => None,
-            })
+            .wait_for_within(timeout, |message, _| select(message))
             .await
     }
 
@@ -293,13 +354,13 @@ impl TestService {
     pub async fn handle_messages_until<Output>(
         &mut self,
         done: impl Future<Output = Output>,
-        mut handle: impl FnMut(&Self, request_server_control_client::Message),
+        mut handle: impl FnMut(&Self, request_server_control_client::Message, ReplyTo),
     ) -> Output {
         tokio::pin!(done);
         loop {
             tokio::select! {
                 output = &mut done => return output,
-                message = self.wait_for(Some) => handle(self, message),
+                (message, reply) = self.wait_for_request(|message, reply| Some((message, reply))) => handle(self, message, reply),
             }
         }
     }
@@ -308,26 +369,38 @@ impl TestService {
         self.connection.wait_until_closed().await;
     }
 
+    pub async fn set_web_request_interception(
+        &mut self,
+        events: request_server_control::messages::SetWebRequestInterception,
+    ) {
+        self.connection.request(events).await;
+    }
+
     /// Waits until the service has handled every message that the UI process posted so far, which shows that the
     /// service still listens to the UI process. Whatever the service sends before then is dropped.
     pub async fn wait_until_messages_are_handled(&mut self) {
-        static NEXT_CACHE_SIZE_ESTIMATION_ID: AtomicU64 = AtomicU64::new(0);
+        self.observe_until_messages_are_handled(|_| {}).await;
+    }
 
+    /// As `wait_until_messages_are_handled()`, but observes what the service sends before then.
+    pub async fn observe_until_messages_are_handled(
+        &mut self,
+        observe: impl FnMut((request_server_control_client::Message, ReplyTo)),
+    ) {
         // NB: The service answers this message whatever state it is in, and answers it after the messages before it.
-        let cache_size_estimation_id = NEXT_CACHE_SIZE_ESTIMATION_ID.fetch_add(1, Ordering::Relaxed);
-        self.post(request_server_control::messages::EstimateCacheSizeAccessedSince {
-            cache_size_estimation_id,
+        let request = request_server_control::messages::EstimateCacheSizeAccessedSince {
             since: ak::time::UnixDateTime::epoch(),
-        });
-        self.wait_for(|message| match message {
-            request_server_control_client::Message::EstimatedCacheSize(estimated)
-                if estimated.cache_size_estimation_id == cache_size_estimation_id =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+        };
+        self.connection.call(TIMEOUT, request, observe).await;
+    }
+
+    /// Makes a request that the service answers when it can, and drops what it sends before the answer.
+    pub async fn call<Request>(&mut self, timeout: Duration, request: Request) -> Request::Response
+    where
+        Request: AsyncMessage<Endpoint = request_server_control::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        self.connection.call(timeout, request, |_| {}).await
     }
 
     /// Lets a bound client make requests for documents of a frame site under a top-level site.
@@ -339,17 +412,15 @@ impl TestService {
         may_be_without_cross_site_ancestor: bool,
         may_be_same_site: bool,
     ) {
-        self.post(request_server_control::messages::BindClientToSite {
-            client_id,
-            top_level_site: top_level_site.into(),
-            frame_site: frame_site.map(Into::into),
-            may_be_without_cross_site_ancestor,
-            may_be_same_site,
-        });
         self.connection
-            .wait_for(|received| match received {
-                Received::Response(request_server_control::Message::BindClientToSiteResponse(_)) => Some(()),
-                _ => None,
+            .request(request_server_control::messages::BindClientToSite {
+                client_id,
+                site: RequestServer_SiteGrant {
+                    top_level_site: top_level_site.into(),
+                    frame_site: frame_site.map(Into::into),
+                    may_be_without_cross_site_ancestor,
+                    may_be_same_site,
+                },
             })
             .await;
     }
@@ -364,17 +435,13 @@ impl TestService {
         errors: Requests_CertificateError,
         error_details: &str,
     ) {
-        self.post(request_server_control::messages::TrustCertificate {
-            host: ByteString(host.as_bytes().to_vec()),
-            port,
-            fingerprint: ByteString(fingerprint.as_bytes().to_vec()),
-            errors,
-            error_details: ByteString(error_details.as_bytes().to_vec()),
-        });
         self.connection
-            .wait_for(|received| match received {
-                Received::Response(request_server_control::Message::TrustCertificateResponse(_)) => Some(()),
-                _ => None,
+            .request(request_server_control::messages::TrustCertificate {
+                host: ByteString(host.as_bytes().to_vec()),
+                port,
+                fingerprint: ByteString(fingerprint.as_bytes().to_vec()),
+                errors,
+                error_details: ByteString(error_details.as_bytes().to_vec()),
             })
             .await;
     }
@@ -390,30 +457,23 @@ impl TestService {
         site_binding: RequestServer_SiteBinding,
         is_private: RequestServer_IsPrivate,
     ) -> TestClient {
-        self.post(request_server_control::messages::ConnectNewClient {
-            is_private,
-            site_binding,
-        });
-        let response = self
-            .connection
-            .wait_for(|received| match received {
-                Received::Response(request_server_control::Message::ConnectNewClientResponse(response)) => {
-                    Some(response)
-                }
-                _ => None,
+        let (transport, client) = ChannelEnd::with_transport_of_peer().expect("a channel for the client");
+        self.next_client_id += 1;
+        let id = self.next_client_id;
+        self.connection
+            .request(request_server_control::messages::ConnectNewClient {
+                client_id: id,
+                client,
+                is_private,
+                site_binding,
+                sites: Vec::new(),
             })
             .await;
 
-        let transport = Transport::from_handle(response.handle.0).expect("a transport for the client");
         TestClient {
-            id: response.client_id,
+            id,
             requests: RequestBookkeeping::default(),
-            connection: Connection::new(
-                transport,
-                request_client::ENDPOINT_MAGIC,
-                request_client::Message::decode,
-                request_server::Message::decode,
-            ),
+            connection: TestConnection::new(transport),
         }
     }
 }
@@ -523,7 +583,7 @@ impl Drop for RequestBookkeeping {
 pub struct TestClient {
     pub id: i32,
     requests: RequestBookkeeping,
-    connection: Connection<request_client::Message, request_server::Message>,
+    connection: TestConnection<request_client::Endpoint, request_server::Endpoint>,
 }
 
 /// A request as a test starts it, with what most tests have no opinion on filled in.
@@ -552,6 +612,7 @@ pub fn start_request(request_id: u64, url: &str) -> request_server::messages::St
         web_request_document_local_id: None,
         web_request_chain_id: 0,
         allows_http_authentication: false,
+        authentication_entry_id: None,
     }
 }
 
@@ -592,8 +653,53 @@ pub fn header(name: &str, value: &str) -> HTTP_Header {
 }
 
 impl TestClient {
-    pub fn post(&self, message: impl EndpointMessage) {
+    pub fn post(&self, message: impl EndpointMessage<Endpoint = request_server::Endpoint>) {
         self.connection.post(message);
+    }
+
+    pub fn call<Request>(
+        &self,
+        request: Request,
+    ) -> oneshot::Receiver<Result<Request::Response, libipc_rust::CallError>>
+    where
+        Request: AsyncMessage<Endpoint = request_server::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        self.call_that_may_be_cancelled(request).1
+    }
+
+    pub fn call_that_may_be_cancelled<Request>(
+        &self,
+        request: Request,
+    ) -> (
+        CallId,
+        oneshot::Receiver<Result<Request::Response, libipc_rust::CallError>>,
+    )
+    where
+        Request: AsyncMessage<Endpoint = request_server::Endpoint>,
+        Request::Response: Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let call = self
+            .connection
+            .dispatcher
+            .connection()
+            .call(request, move |response| {
+                let _ = sender.send(response);
+            })
+            .unwrap();
+        (call, receiver)
+    }
+
+    pub fn cancel(&self, call: CallId) {
+        self.connection.dispatcher.connection().cancel_call(call);
+    }
+
+    pub async fn answer<T>(&mut self, response: oneshot::Receiver<Result<T, libipc_rust::CallError>>) -> T {
+        tokio::select! {
+            result = response => result.unwrap().expect("the service answers the request"),
+            _ = self.wait_for::<()>(|_| None) => unreachable!(),
+        }
     }
 
     /// Has the client leave the bodies of its responses unread, as a client with delivery paused does.
@@ -624,38 +730,28 @@ impl TestClient {
         &mut self,
         mut select: impl FnMut(request_client::Message) -> Option<Selected>,
     ) -> Selected {
-        let Self {
-            connection, requests, ..
-        } = self;
-        connection
-            .wait_for(|received| match received {
-                Received::Message(message) => {
-                    requests.observe(&message);
-                    select(message)
-                }
-                Received::Response(_) => None,
+        self.connection
+            .wait_for_within(TIMEOUT, |message, _| {
+                self.requests.observe(&message);
+                select(message)
             })
             .await
     }
 
-    /// Waits for the answer to a message that waits for one. What the service sends before it is noted, and otherwise
-    /// dropped.
-    pub async fn wait_for_response<Selected>(
-        &mut self,
-        mut select: impl FnMut(request_server::Message) -> Option<Selected>,
-    ) -> Selected {
-        let Self {
-            connection, requests, ..
-        } = self;
-        connection
-            .wait_for(|received| match received {
-                Received::Message(message) => {
-                    requests.observe(&message);
-                    None
-                }
-                Received::Response(response) => select(response),
-            })
+    /// Returns once the service has stopped the request.
+    pub async fn stop_request(&mut self, request_id: u64) {
+        self.connection.post(request_server::messages::StopRequest {
+            request_id,
+            follows_redirect: false,
+        });
+        self.connection.request(request_server::messages::GetClientId).await;
+    }
+
+    pub async fn export_request(&mut self, request_id: u64) -> Option<Requests_ExportedRequest> {
+        self.connection
+            .request(request_server::messages::ExportRequest { request_id })
             .await
+            .exported_request
     }
 
     /// Waits for the service to say that a request has finished.
@@ -735,17 +831,16 @@ impl TestClient {
         std::mem::take(&mut self.requests.bodies[&request_id].borrow_mut().bytes)
     }
 
-    /// Waits until the service has handled every message that the client posted so far, which shows that the service
-    /// has not disconnected the client. What the service sends before then is noted, and otherwise dropped.
+    /// Waits until the service has handled every message that the client posted so far.
     pub async fn wait_until_messages_are_handled(&mut self) {
-        self.post(request_server::messages::GetClientId);
-        let client_id = self
-            .wait_for_response(|response| match response {
-                request_server::Message::GetClientIdResponse(response) => Some(response.client_id),
-                _ => None,
-            })
-            .await;
-        assert_eq!(client_id, self.id);
+        let response = self.connection.request(request_server::messages::GetClientId).await;
+        assert_eq!(response.client_id, self.id);
+
+        // The synchronous reply bypasses the dispatcher. Account for the request notifications queued before it.
+        let dispatcher = &mut self.connection.dispatcher;
+        while let Some(message) = dispatcher.next_message().expect("the client stays connected") {
+            self.requests.observe(&message);
+        }
     }
 
     /// Waits for the service to disconnect the client.

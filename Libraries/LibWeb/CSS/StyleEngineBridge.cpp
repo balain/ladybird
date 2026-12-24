@@ -9,7 +9,6 @@
 #include <AK/Time.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontResolution.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -88,15 +87,12 @@ void StyleEngine::trim_scratch()
 
 StyleNodeID StyleEngine::mint_style_node()
 {
-    u32 node = 0;
-    StyleEngineFFI::style_engine_mint_style_nodes(m_render_document->host(), false, { &node, 1 });
-    return StyleNodeID { node };
+    return StyleNodeID { StyleEngineFFI::style_engine_mint_style_node(m_render_document->host()) };
 }
 
 void StyleEngine::note_element_awaiting_preparation_for_style_computation(DOM::Element& element)
 {
-    if (element.needs_preparation_for_style_computation())
-        StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
+    StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
 }
 
 Vector<StyleNodeID> StyleEngine::take_elements_awaiting_preparation_for_style_computation()
@@ -133,11 +129,6 @@ void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, S
 StyleRecordID StyleEngine::install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store)
 {
     return StyleRecordID { StyleEngineFFI::style_engine_install_host_style_record(host(), &read, payloads.data(), payloads.size(), inherited.bits, inherited.effective_zoom_bits, reset, custom_property_environment, counter_style_environment_identity, source_record, custom_property_store) };
-}
-
-StyleEngineFFI::Record const* StyleEngine::host_record(Layout::BegunRead const& read, StyleRecordID style_record) const
-{
-    return StyleEngineFFI::style_engine_host_record(host(), &read, style_record.value());
 }
 
 ParkedRandomBaseValues StyleEngine::park_element_random_base_values(StyleNodeID node)
@@ -209,7 +200,7 @@ bool StyleEngine::has_starting_style_rules()
         };
         check_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            check_scope(shadow_root.style_scope());
+            check_scope(StyleScope { shadow_root });
         });
     }
     return m_document_has_starting_style_rules;
@@ -339,19 +330,19 @@ bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u
         return false;
     switch (static_cast<FfiStateFact>(fact)) {
     case FfiStateFact::Buffering:
-        return media->blocked();
+        return HTML::is_media_blocked(*media);
     case FfiStateFact::Muted:
-        return media->muted();
+        return HTML::is_media_muted(*media);
     case FfiStateFact::Paused:
-        return media->paused();
+        return HTML::is_media_paused(*media);
     // :playing tracks the paused attribute alone: it flips synchronously on play() and load(), and does not require a
     // playable media resource.
     case FfiStateFact::Playing:
-        return !media->paused();
+        return !HTML::is_media_paused(*media);
     case FfiStateFact::Seeking:
-        return media->seeking();
+        return HTML::is_media_seeking(*media);
     case FfiStateFact::Stalled:
-        return media->stalled();
+        return HTML::is_media_stalled(*media);
     default:
         VERIFY_NOT_REACHED();
     }
@@ -375,13 +366,6 @@ void StyleEngine::note_staged_first_input()
     request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
-void StyleEngine::record_hover(Optional<StyleNodeID> target)
-{
-    if (!StyleEngineFFI::style_engine_request_hover(host(), target.value_or(StyleNodeID {}).value()))
-        return;
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-}
-
 void StyleEngine::record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const& delta)
 {
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
@@ -396,21 +380,6 @@ void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_no
         request_frame_for_first_recorded_input(*this, m_style_computer);
         StyleEngineFFI::style_engine_record_derived_element_style_input(host(), style_node, reaction, inherited_style_groups);
     }
-}
-
-void StyleEngine::set_highlight_observing_elements(PseudoElement pseudo_element, ReadonlySpan<StyleNodeID> style_nodes)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_highlight_observing_elements(host(), to_underlying(pseudo_element), style_nodes);
-}
-
-void StyleEngine::set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names)
-{
-    VERIFY(style_nodes.size() == names.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_custom_highlight_observing_elements(host(), style_nodes, names);
 }
 
 void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
@@ -482,7 +451,7 @@ void StyleEngine::record_deferred_validity_states()
 void StyleEngine::submit_recorded_input()
 {
     if (m_style_computer) {
-        m_style_computer->document().assign_slottables_if_needed();
+        DOM::RustFFI::rust_dom_document_assign_slottables_if_needed(&m_style_computer->document());
         record_deferred_validity_states();
     }
     Layout::ForcedReadScope read { render_document() };
@@ -572,7 +541,7 @@ Vector<CollectedStyleSheetResourceContext> collect_style_sheet_resource_contexts
     for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User, CascadeOrigin::Author })
         document.style_scope().for_each_stylesheet(origin, collect);
     document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-        shadow_root.style_scope().for_each_stylesheet(CascadeOrigin::Author, collect);
+        StyleScope { shadow_root }.for_each_stylesheet(CascadeOrigin::Author, collect);
     });
     return move(collection.contexts);
 }
@@ -594,7 +563,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     if (!m_style_computer)
         return;
     auto& document = m_style_computer->document();
-    document.publish_animation_keyframes_for_style_update();
+    StyleEngineFFI::rust_style_scope_publish_rule_caches_of_document(&document);
     lent.document_base_url = document.serialized_base_url();
     auto document_api_base_url = HTML::relevant_settings_object(document).api_base_url();
     if (!m_style_sheet_resource_contexts.has_value()
@@ -632,7 +601,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         auto has_function_rules = [](StyleScope const& scope) { return StyleEngineFFI::style_engine_rule_cache_has_functions(scope.rule_cache()); };
         m_document_has_function_rules = has_function_rules(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(shadow_root.style_scope());
+            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(StyleScope { shadow_root });
         });
     }
     if (m_document_has_function_rules) {
@@ -644,31 +613,17 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
                 bit_cast<FlatPtr>(parent), scope.style_engine_tree_scope().value());
         };
         publish_scope(document.style_scope());
-        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });
+        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(StyleScope { shadow_root }); });
     }
-    auto const& root_font_metrics = m_style_computer->root_element_font_metrics();
-    auto const& initial_font = m_style_computer->document().font_computer().initial_font();
-    Length::FontMetrics const initial_font_metrics { initial_font.pixel_size(), initial_font.pixel_metrics(), normal_line_height(initial_font.pixel_metrics()) };
+    m_last_style_update_has_starting_style_rules = has_starting_style_rules();
     lent.inputs = {
         .in_quirks_mode = m_style_computer->document().in_quirks_mode(),
         .viewport_width = viewport_rect.width().to_double(),
         .viewport_height = viewport_rect.height().to_double(),
-        .root_font_size = root_font_metrics.font_size,
-        .root_font_x_height = root_font_metrics.x_height.to_double(),
-        .root_font_cap_height = root_font_metrics.cap_height.to_double(),
-        .root_font_zero_advance = root_font_metrics.zero_advance.to_double(),
-        .root_line_height = root_font_metrics.line_height.to_double(),
-        .root_font_metrics_depend_on_viewport_metrics = m_style_computer->root_element_font_metrics_depend_on_viewport_metrics(),
-        .root_effective_zoom = m_style_computer->root_element_effective_zoom(),
-        .initial_font_size = initial_font_metrics.font_size,
-        .initial_font_x_height = initial_font_metrics.x_height.to_double(),
-        .initial_font_cap_height = initial_font_metrics.cap_height.to_double(),
-        .initial_font_zero_advance = initial_font_metrics.zero_advance.to_double(),
-        .initial_line_height = initial_font_metrics.line_height.to_double(),
         .initial_font_size_raw = InitialValues::font_size().raw_value(),
         .default_font_size_raw = StyleComputer::default_user_font_size().raw_value(),
         .device_pixels_per_css_pixel = m_style_computer->document().page().client().device_pixels_per_css_pixel(),
-        .font_environment_generation = m_style_computer->document().font_computer().environment_generation(),
+        .font_environment_generation = web_css_font_computer_environment_generation(m_style_computer->document().font_computer()),
         .preferred_color_scheme = static_cast<u8>(to_underlying(m_style_computer->document().page().preferred_color_scheme())),
         .has_document_supported_schemes = false,
         .document_supported_scheme_count = 0,
@@ -680,12 +635,10 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .style_sheet_resource_contexts = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_sheet_resource_contexts->entries.data()),
         .style_sheet_resource_context_count = m_style_sheet_resource_contexts->entries.size(),
         .style_sheet_resource_contexts_version = m_style_sheet_resource_contexts->version,
-        .media_feature_values = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.values),
-        .media_feature_value_count = media_environment.value_count,
-        .media_length_resolution_context = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.length_resolution_context),
+        .media_features = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.features),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
-        .has_starting_style_rules = has_starting_style_rules(),
+        .has_starting_style_rules = m_last_style_update_has_starting_style_rules,
     };
     if (auto supported = m_style_computer->document().supported_color_schemes(); supported.has_value()) {
         lent.inputs.has_document_supported_schemes = true;
@@ -719,7 +672,7 @@ StyleEngine::StyleUpdateTimings StyleEngine::run_style_update(Layout::BegunRead 
     gather_computation_inputs(lent);
     auto bridge_started_at = MonotonicTime::now();
     if (m_style_computer)
-        publish_font_faces(m_style_computer->document().font_computer());
+        publish_font_faces(m_style_computer->document());
     StyleEngineFFI::style_engine_run_style_update(m_render_document->host(), &read, root.value(), lent.inputs);
     note_style_update_for_scratch_trim();
     return style_update_timings(submission_started_at, bridge_started_at);
@@ -749,7 +702,7 @@ void StyleEngine::end_flown_style_drain()
             restyle_children_reading_sibling_position(*element);
     }
     // So are the elements whose styles use a font that resolves differently since the transaction flew.
-    m_style_computer->document().font_computer().did_end_flown_style_drain();
+    web_css_font_computer_did_end_flown_style_drain(m_style_computer->document().font_computer());
 }
 
 void StyleEngine::take_in_fonts_resolved_against_older_tables()
@@ -758,8 +711,8 @@ void StyleEngine::take_in_fonts_resolved_against_older_tables()
         return;
     // NB: A pass resolves against an older table than the memo's only while the one the engine holds is behind.
     auto& font_computer = m_style_computer->document().font_computer();
-    if (m_published_font_environment_generation != font_computer.environment_generation())
-        font_computer.take_in_resolutions_against_older_tables();
+    if (m_published_font_environment_generation != web_css_font_computer_environment_generation(font_computer))
+        web_css_font_computer_take_in_resolutions_against_older_tables(font_computer);
 }
 
 void StyleEngine::restyle_children_reading_sibling_position(DOM::Element& parent)
@@ -784,7 +737,7 @@ bool StyleEngine::let_style_update_fly(StyleUpdateInputs const&, StyleNodeID roo
     submit_recorded_input();
     LentComputationInputs lent;
     gather_computation_inputs(lent);
-    publish_font_faces(m_style_computer->document().font_computer());
+    publish_font_faces(m_style_computer->document());
     // The reactions are read inside the style record view epoch the transaction is taken in, which stays open until
     // run_style_update() takes them.
     m_style_computer->begin_style_record_view_epoch();
@@ -834,40 +787,6 @@ bool StyleEngine::begin_deferred_geometry_transaction_flush(Layout::BegunRead co
 {
     submit_recorded_input();
     return StyleEngineFFI::style_engine_begin_deferred_geometry_transaction_flush(m_render_document->host(), &read);
-}
-
-bool StyleEngine::matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>& matches)
-{
-    // A synchronous match is an observation boundary. Most matching follows a published style
-    // transaction, but detached-document style reads can arrive directly while mutation facts are
-    // still staged. Settle those facts before asking the committed arrangement.
-    if (has_pending_transaction(read))
-        flush();
-    auto raw_node = node.value();
-    matches.resize(64);
-    auto match = [&] {
-        return StyleEngineFFI::style_engine_matched_rules(host(), &read, { &raw_node, 1 }, matches.span(), true);
-    };
-    auto count = match();
-    if (count > matches.size()) {
-        // Nothing was written, so grow and ask again rather than reporting a truncated answer.
-        matches.resize(count);
-        count = match();
-        VERIFY(count <= matches.size());
-    }
-    matches.shrink(count);
-    // An element that could not be matched is reported with a rule of zero.
-    return !(count == 1 && matches[0].rule == 0);
-}
-
-bool StyleEngine::counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const
-{
-    size_t name_length = 0;
-    auto const* name = StyleEngineFFI::style_engine_counter(m_render_document->host(), &read, index, &out_value, &name_length);
-    if (!name)
-        return false;
-    out_name = StringView { name, name_length };
-    return true;
 }
 
 // Resolves the children's environments over what the element hands down, and substitutes the element's own values under
@@ -922,15 +841,10 @@ static_assert(to_underlying(PseudoElement::KnownPseudoElementCount) <= 64);
 
 // The engine resolves fonts against the @font-face table and cascade memo it was given, at the generation of the
 // computation inputs it was given with them. It names the @font-feature-values of the nearest of the shadow tree scopes
-// declaring some around an element, so it is given those scopes too.
-void StyleEngine::publish_font_faces(FontComputer const& font_computer)
+// declaring some around an element, which the table carries.
+void StyleEngine::publish_font_faces(DOM::Document const& document)
 {
-    if (m_published_font_environment_generation == font_computer.environment_generation())
-        return;
-    m_published_font_environment_generation = font_computer.environment_generation();
-    auto snapshot = font_computer.font_face_snapshot();
-    auto shadow_scopes = snapshot->font_feature_values_shadow_scopes();
-    StyleEngineFFI::style_engine_publish_font_faces(m_render_document->host(), &snapshot.leak_ref(), &NonnullRefPtr { font_computer.font_cascade_memo() }.leak_ref(), reinterpret_cast<u32 const*>(shadow_scopes.data()), shadow_scopes.size());
+    m_published_font_environment_generation = web_css_font_computer_publish(document.font_computer(), m_published_font_environment_generation);
 }
 
 }

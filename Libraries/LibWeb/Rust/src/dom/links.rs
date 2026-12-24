@@ -15,14 +15,13 @@
 
 use super::attributes::add_to_subtree_name_filter;
 use super::child_index;
-use super::node::NodeCell;
 use super::node_core::NodePointer;
-use super::node_objects::create_text;
+use super::node_objects::ParserAllocations;
+use super::node_objects::create_text_with_links;
 use super::node_ref::NodeRef;
 use super::tree_version;
+use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Inserts `node`, the root of a tree of its own, into `parent`'s children before `child`, or appends it if `child` is
 /// null, and makes `parent`'s root the root of every node of `node`'s subtree. Begins a new generation of `parent`'s
@@ -130,11 +129,17 @@ pub(crate) fn change_associated_animation_count(node: NodeRef, delta: i32) {
 #[inline(always)]
 fn link_last_child(parent: NodeRef, node: NodeRef) {
     let last_child = parent.core().last_child();
+    update_last_child(parent, node);
+    node.core().set_previous_sibling(last_child);
+}
+
+/// Link the parent and any previous sibling to the new last child.
+#[inline(always)]
+fn update_last_child(parent: NodeRef, node: NodeRef) {
     match parent.last_child() {
         Some(last_child) => last_child.core().set_next_sibling(Some(node.pointer())),
         None => parent.core().set_first_child(Some(node.pointer())),
     }
-    node.core().set_previous_sibling(last_child);
     parent.core().set_last_child(Some(node.pointer()));
 }
 
@@ -206,14 +211,9 @@ pub(super) fn set_descendant_roots(node: NodeRef, mut visit: impl FnMut(NodeRef)
 /// Makes the root of `node`, which has just joined a parent's children, the root of every node of its subtree, for the
 /// C++ steps of inserting it that read the root of a node below it before the walk that would give it its root, see
 /// SubtreeRoots::RootOnly. Where the nodes have their root already, they keep it.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_settle_subtree_roots(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_settle_subtree_roots(node: EntryNode<'_>) {
+    let (_, node) = node.enter();
     set_descendant_roots(node, |_| {});
 }
 
@@ -263,21 +263,25 @@ pub(crate) fn finish_element_for_parser(element: NodeRef) -> Option<NodeRef> {
 
 /// Makes a Text node whose data is `data`, with the node document of `parent`, and appends it to the children of
 /// `parent`, for the fragment parser, see append_new_child_for_parser().
-pub(crate) fn append_new_text_for_parser(main_thread: &mut MainThread<'_>, parent: NodeRef, data: ak::Utf16String) {
-    let text = create_text(main_thread, parent, data);
-    append_new_child_for_parser(parent, text);
+pub(crate) fn append_new_text_for_parser(
+    main_thread: &mut MainThread<'_>,
+    allocator: &ParserAllocations<'_>,
+    parent: NodeRef,
+    data: ak::Utf16String,
+) {
+    debug_assert!(parent.is_element() && !parent.is_connected());
+    // Initialize the Text node's own links during construction. Only the stores to existing nodes need barriers.
+    let text = create_text_with_links(main_thread, parent, data, Some(allocator), |core| {
+        core.initialize_as_last_child(parent);
+    });
+    update_last_child(parent, text);
 }
 
 /// Adds `delta` to the count of animations associated with the shadow-including inclusive subtree of `node` and of each
 /// of its shadow-including ancestors, for the animations of an element and for a shadow root that is attached.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_change_associated_animation_count(node: &NodeCell, delta: i32) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_change_associated_animation_count(node: EntryNode<'_>, delta: i32) {
+    let (_, node) = node.enter();
     change_associated_animation_count(node, delta);
 }
 

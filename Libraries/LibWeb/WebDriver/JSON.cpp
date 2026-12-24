@@ -5,19 +5,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Variant.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/WebDriver/Contexts.h>
-#include <LibWeb/WebDriver/ElementReference.h>
 #include <LibWeb/WebDriver/JSON.h>
 
 namespace Web::WebDriver {
@@ -95,6 +93,8 @@ public:
         else
             container.as_object().set(slot.get<String>(), move(value));
     }
+
+    bool has_result() const { return m_result.has_value(); }
 
     JsonValue take_result()
     {
@@ -190,32 +190,37 @@ void lend_json_nodes(JsonValue const& value, Function<void(ReadonlySpan<JSONNode
     callback(nodes.span());
 }
 
-// NB: The error codes of the errors that the Rust bindings report themselves.
-enum class JSONErrorCode : u8 {
-    JavascriptError,
-    InvalidArgument,
-    NoSuchHandle,
-    NoSuchFrame,
-    UnknownError,
-    UnsupportedOperation,
-    InvalidSelector,
+// NB: The codes of the errors that the Rust bindings report, in the order of ErrorCode in json.rs.
+static constexpr Array rust_error_codes {
+    ErrorCode::JavascriptError,
+    ErrorCode::InvalidArgument,
+    ErrorCode::NoSuchHandle,
+    ErrorCode::NoSuchFrame,
+    ErrorCode::UnknownError,
+    ErrorCode::UnsupportedOperation,
+    ErrorCode::InvalidSelector,
+    ErrorCode::NoSuchElement,
+    ErrorCode::NoSuchNode,
+    ErrorCode::NoSuchShadowRoot,
+    ErrorCode::StaleElementReference,
+    ErrorCode::DetachedShadowRoot,
+    ErrorCode::NoSuchWindow,
+    ErrorCode::ElementNotInteractable,
+    ErrorCode::MoveTargetOutOfBounds,
+    ErrorCode::UnknownCommand,
+    ErrorCode::ElementClickIntercepted,
+    ErrorCode::InvalidElementState,
+    ErrorCode::ScriptTimeoutError,
 };
 
 extern "C" {
 
 // Defined in Bindings/Rust/src/webdriver/json.rs.
-GC::Cell* web_webdriver_json_deserialize_script_arguments(Optional<Error>&, HTML::BrowsingContext const&, HTML::EnvironmentSettingsObject&, ReadonlySpan<JSONNode>);
 DOM::Event* web_webdriver_json_deserialize_into_custom_event(Optional<Error>&, HTML::BrowsingContext const&, HTML::EnvironmentSettingsObject&, FlatPtr type, ReadonlySpan<JSONNode>);
-bool web_webdriver_get_element_property(JSONBuilder&, Optional<Error>&, HTML::BrowsingContext const&, HTML::EnvironmentSettingsObject&, DOM::Node& element, ReadonlyBytes name);
 
 void web_webdriver_json_append(JSONBuilder&, JSONPart, bool boolean, double number, u32 length, ReadonlyBytes string);
-void web_webdriver_set_error(Optional<Error>&, JSONErrorCode, ReadonlyBytes message);
-bool web_webdriver_json_append_element_reference(JSONBuilder&, Optional<Error>&, HTML::BrowsingContext const&, DOM::Node& element);
-bool web_webdriver_json_append_shadow_root_reference(JSONBuilder&, Optional<Error>&, HTML::BrowsingContext const&, DOM::Node& shadow_root);
-bool web_webdriver_json_append_window_proxy_reference(JSONBuilder&, Optional<Error>&, HTML::WindowProxy&);
-DOM::Node* web_webdriver_get_known_element(Optional<Error>&, HTML::BrowsingContext const&, ReadonlyBytes reference);
-DOM::Node* web_webdriver_get_known_shadow_root(Optional<Error>&, HTML::BrowsingContext const&, ReadonlyBytes reference);
-HTML::WindowProxy* web_webdriver_deserialize_web_frame_or_window(Optional<Error>&, ReadonlyBytes reference, bool is_window);
+void web_webdriver_set_error(Optional<Error>&, u8 code, ReadonlyBytes message);
+bool web_webdriver_json_append_window_proxy_reference(JSONBuilder&, HTML::WindowProxy&);
 }
 
 void web_webdriver_json_append(JSONBuilder& builder, JSONPart part, bool boolean, double number, u32 length, ReadonlyBytes string)
@@ -223,110 +228,18 @@ void web_webdriver_json_append(JSONBuilder& builder, JSONPart part, bool boolean
     builder.append(part, boolean, number, length, string);
 }
 
-void web_webdriver_set_error(Optional<Error>& error, JSONErrorCode code, ReadonlyBytes message)
+void web_webdriver_set_error(Optional<Error>& error, u8 code, ReadonlyBytes message)
 {
-    auto error_code = [&] {
-        switch (code) {
-        case JSONErrorCode::JavascriptError:
-            return ErrorCode::JavascriptError;
-        case JSONErrorCode::InvalidArgument:
-            return ErrorCode::InvalidArgument;
-        case JSONErrorCode::NoSuchHandle:
-            return ErrorCode::NoSuchHandle;
-        case JSONErrorCode::NoSuchFrame:
-            return ErrorCode::NoSuchFrame;
-        case JSONErrorCode::UnknownError:
-            return ErrorCode::UnknownError;
-        case JSONErrorCode::UnsupportedOperation:
-            return ErrorCode::UnsupportedOperation;
-        case JSONErrorCode::InvalidSelector:
-            return ErrorCode::InvalidSelector;
-        }
-        VERIFY_NOT_REACHED();
-    }();
-    error = Error::from_code(error_code, StringView { message });
+    error = Error::from_code(rust_error_codes[code], StringView { message });
 }
 
-// NB: Part of internal JSON clone, matching on an instance of Element.
-bool web_webdriver_json_append_element_reference(JSONBuilder& builder, Optional<Error>& error, HTML::BrowsingContext const& browsing_context, DOM::Node& element)
+bool web_webdriver_json_append_window_proxy_reference(JSONBuilder& builder, HTML::WindowProxy& window_proxy)
 {
-    // If the element is stale, return error with error code stale element reference.
-    if (is_element_stale(element)) {
-        error = Error::from_code(ErrorCode::StaleElementReference, "Referenced element has become stale"sv);
-        return false;
-    }
-
-    // Otherwise:
-    // 1. Let reference be the web element reference object for session and value.
-    // 2. Return success with data reference.
-    builder.append_value(web_element_reference_object(browsing_context, element));
-    return true;
-}
-
-// NB: Part of internal JSON clone, matching on an instance of ShadowRoot.
-bool web_webdriver_json_append_shadow_root_reference(JSONBuilder& builder, Optional<Error>& error, HTML::BrowsingContext const& browsing_context, DOM::Node& node)
-{
-    auto& shadow_root = as<DOM::ShadowRoot>(node);
-
-    // If the shadow root is detached, return error with error code detached shadow root.
-    if (is_shadow_root_detached(shadow_root)) {
-        error = Error::from_code(ErrorCode::DetachedShadowRoot, "Referenced shadow root has become detached"sv);
-        return false;
-    }
-
-    // Otherwise:
-    // 1. Let reference be the shadow root reference object for session and value.
-    // 2. Return success with data reference.
-    builder.append_value(shadow_root_reference_object(browsing_context, shadow_root));
-    return true;
-}
-
-// NB: Part of internal JSON clone, matching on a WindowProxy object.
-bool web_webdriver_json_append_window_proxy_reference(JSONBuilder& builder, Optional<Error>& error, HTML::WindowProxy& window_proxy)
-{
-    // If the associated browsing context of the WindowProxy object in value has been destroyed, return error with
-    // error code stale element reference.
     auto browsing_context = window_proxy.associated_browsing_context();
-    if (!browsing_context || browsing_context->has_navigable_been_destroyed()) {
-        error = Error::from_code(ErrorCode::StaleElementReference, "Browsing context has been discarded"sv);
+    if (!browsing_context || browsing_context->has_navigable_been_destroyed())
         return false;
-    }
-
-    // Otherwise:
-    // 1. Let reference be the WindowProxy reference object for value.
-    // 2. Return success with data reference.
     builder.append_value(window_proxy_reference_object(window_proxy));
     return true;
-}
-
-DOM::Node* web_webdriver_get_known_element(Optional<Error>& error, HTML::BrowsingContext const& browsing_context, ReadonlyBytes reference)
-{
-    auto element = get_known_element(browsing_context, StringView { reference });
-    if (element.is_error()) {
-        error = element.release_error();
-        return nullptr;
-    }
-    return element.release_value().ptr();
-}
-
-DOM::Node* web_webdriver_get_known_shadow_root(Optional<Error>& error, HTML::BrowsingContext const& browsing_context, ReadonlyBytes reference)
-{
-    auto shadow_root = get_known_shadow_root(browsing_context, StringView { reference });
-    if (shadow_root.is_error()) {
-        error = shadow_root.release_error();
-        return nullptr;
-    }
-    return shadow_root.release_value().ptr();
-}
-
-HTML::WindowProxy* web_webdriver_deserialize_web_frame_or_window(Optional<Error>& error, ReadonlyBytes reference, bool is_window)
-{
-    auto window_proxy = is_window ? deserialize_web_window(StringView { reference }) : deserialize_web_frame(StringView { reference });
-    if (window_proxy.is_error()) {
-        error = window_proxy.release_error();
-        return nullptr;
-    }
-    return window_proxy.release_value().ptr();
 }
 
 JsonValue build_json_value(Function<void(JSONBuilder&)> const& callback)
@@ -340,25 +253,13 @@ Response json_clone(void* context, JSONCloneSteps steps)
 {
     JSONBuilder builder;
     Optional<Error> error;
-    if (!steps(context, builder, error))
+    if (!steps(context, builder, error)) {
+        // NB: The steps of a script that threw an error append the clone of it before they fail.
+        if (builder.has_result())
+            error->data = builder.take_result();
         return error.release_value();
+    }
     return builder.take_result();
-}
-
-ErrorOr<GC::Ref<GC::Cell>, Error> json_deserialize_script_arguments(HTML::BrowsingContext const& browsing_context, JsonArray const& arguments)
-{
-    // NB: The nodes borrow the strings of the arguments, so the arguments are not copied into a JsonValue.
-    Vector<JSONNode> nodes;
-    nodes.append({ .kind = JSONNode::Kind::Array, .boolean = false, .length = static_cast<u32>(arguments.size()), .number = 0, .key = {}, .string = {} });
-    arguments.for_each([&](auto const& argument) {
-        append_json_nodes(nodes, argument, {});
-    });
-
-    Optional<Error> error;
-    auto* cell = web_webdriver_json_deserialize_script_arguments(error, browsing_context, browsing_context.active_document()->relevant_settings_object(), nodes);
-    if (!cell)
-        return error.release_value();
-    return *cell;
 }
 
 ErrorOr<GC::Ref<DOM::Event>, Error> json_deserialize_into_custom_event(HTML::BrowsingContext const& browsing_context, Utf16FlyString const& type, JsonValue const& detail)
@@ -371,15 +272,6 @@ ErrorOr<GC::Ref<DOM::Event>, Error> json_deserialize_into_custom_event(HTML::Bro
     if (!event)
         return error.release_value();
     return *event;
-}
-
-Response get_element_property(HTML::BrowsingContext const& browsing_context, DOM::Element& element, String const& name)
-{
-    JSONBuilder builder;
-    Optional<Error> error;
-    if (!web_webdriver_get_element_property(builder, error, browsing_context, browsing_context.active_document()->relevant_settings_object(), element, name.bytes()))
-        return error.release_value();
-    return builder.take_result();
 }
 
 }

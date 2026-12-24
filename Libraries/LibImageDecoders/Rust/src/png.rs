@@ -5,7 +5,10 @@
  */
 
 use crate::ffi::{bytes_from_raw, catch_panic_or};
-use ::png::{BlendOp, ColorType, Decoder, DecodingError, DisposeOp, InterlaceInfo, Limits, Reader, Transformations};
+use ::png::{
+    BlendOp, ColorType, Decoder, DecodingError, DisposeOp, Info, InterlaceInfo, Limits, Reader, Transformations,
+};
+use ak::math;
 use std::ffi::c_void;
 use std::io::Cursor;
 
@@ -15,6 +18,7 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 pub struct PNGImageInfo {
     pub width: u32,
     pub height: u32,
+    pub has_animation: bool,
     pub loop_count: u32,
     pub has_cicp: bool,
     pub cicp_color_primaries: u8,
@@ -27,16 +31,6 @@ pub struct PNGImageInfo {
     /// The eXIf chunk, valid only for the duration of the info callback.
     pub exif: *const u8,
     pub exif_len: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PNGDecodeResult {
-    /// The header or the metadata before the image data could not be read.
-    InvalidHeader,
-    /// The header was read, but decoding the frames failed.
-    DecodingFailed,
-    Success,
 }
 
 type PNGImageInfoCallback = unsafe extern "C" fn(context: *mut c_void, info: *const PNGImageInfo) -> bool;
@@ -83,8 +77,25 @@ fn is_truncation(error: &DecodingError) -> bool {
     matches!(error, DecodingError::IoError(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
-/// Converts one row of 8-bit RGBA or gray+alpha samples into unpremultiplied BGRA.
-fn convert_row(color_type: ColorType, source: &[u8], destination: &mut [u8]) {
+/// Converts one row of RGBA or gray+alpha samples into unpremultiplied BGRA8.
+fn convert_row(color_type: ColorType, source: &[u8], destination: &mut [u8], gamma_16: Option<&[u8]>) {
+    if let Some(table) = gamma_16 {
+        let color = |sample| table[u16::from_be_bytes(sample) as usize];
+        let samples = source.as_chunks::<2>().0;
+        let pixels = destination.as_chunks_mut::<4>().0;
+        if color_type == ColorType::Rgba {
+            for (&[r, g, b, [alpha, _]], pixel) in samples.as_chunks::<4>().0.iter().zip(pixels) {
+                *pixel = [color(b), color(g), color(r), alpha];
+            }
+        } else {
+            for (&[gray, [alpha, _]], pixel) in samples.as_chunks::<2>().0.iter().zip(pixels) {
+                let gray = color(gray);
+                *pixel = [gray, gray, gray, alpha];
+            }
+        }
+        return;
+    }
+
     match color_type {
         ColorType::Rgba => {
             for (source, destination) in source.as_chunks::<4>().0.iter().zip(destination.as_chunks_mut::<4>().0) {
@@ -127,9 +138,10 @@ fn decode_frame(
     row_buffer: &mut Vec<u8>,
     destination: &mut [u8],
     stride: usize,
+    gamma_16: Option<&[u8]>,
 ) -> Result<(), DecodingError> {
-    let (color_type, _) = reader.output_color_type();
-    let samples = color_type.samples();
+    let (color_type, depth) = reader.output_color_type();
+    let bytes_per_pixel = color_type.samples() * (depth as usize / 8);
 
     if reader.info().interlaced {
         // Each row of an interlaced pass holds some of the pixels of one row of the frame. It is turned into BGRA, and
@@ -141,8 +153,8 @@ fn decode_frame(
             let InterlaceInfo::Adam7(pass) = *row.interlace() else {
                 unreachable!("an interlaced frame only has Adam7 rows");
             };
-            row_buffer.resize(row.data().len() / samples * 4, 0);
-            convert_row(color_type, row.data(), row_buffer);
+            row_buffer.resize(row.data().len() / bytes_per_pixel * 4, 0);
+            convert_row(color_type, row.data(), row_buffer, gamma_16);
             ::png::expand_interlaced_row(destination, stride, row_buffer, &pass, 32);
         }
     } else {
@@ -152,8 +164,9 @@ fn decode_frame(
             };
             convert_row(
                 color_type,
-                &row.data()[..width * samples],
+                &row.data()[..width * bytes_per_pixel],
                 &mut destination[..width * 4],
+                gamma_16,
             );
         }
     }
@@ -166,10 +179,46 @@ fn decode_frame(
     }
 }
 
-fn decode_still_image(reader: &mut Reader<Cursor<&[u8]>>, callbacks: &mut Callbacks) -> PNGDecodeResult {
+fn gamma_curve(gamma: ::png::ScaledFloat) -> Option<impl Fn(f64) -> u8> {
+    let gamma = gamma.into_scaled();
+    // https://www.w3.org/TR/png-3/#11gAMA
+    // AD-HOC: PNG allows positive gamma values outside this range, but applying them loses almost all color detail.
+    // Treat the conventional encoding of 1/2.2 as sRGB so that those images keep their original sample values.
+    if !(16..=625_000_000).contains(&gamma) || gamma == 45_455 {
+        return None;
+    }
+
+    let exponent = 100_000.0 / f64::from(gamma);
+    Some(move |sample| {
+        let linear = math::pow(sample, exponent);
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * math::pow(linear, 1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round() as u8
+    })
+}
+
+fn apply_gamma(buffer: &mut [u8], stride: usize, width: usize, table: &[u8; 256]) {
+    for row in buffer.chunks_mut(stride) {
+        for [blue, green, red, _] in row[..width * 4].as_chunks_mut::<4>().0 {
+            *blue = table[*blue as usize];
+            *green = table[*green as usize];
+            *red = table[*red as usize];
+        }
+    }
+}
+
+fn decode_still_image(
+    reader: &mut Reader<Cursor<&[u8]>>,
+    callbacks: &mut Callbacks,
+    gamma_table: Option<&[u8; 256]>,
+    gamma_16: Option<&[u8]>,
+) -> bool {
     let (width, height) = reader.info().size();
     let Some((buffer, stride)) = callbacks.frame_buffer(0, width as usize, height as usize) else {
-        return PNGDecodeResult::DecodingFailed;
+        return false;
     };
 
     // A truncated image keeps the rows that arrived, and the rest stays transparent.
@@ -181,15 +230,19 @@ fn decode_still_image(reader: &mut Reader<Cursor<&[u8]>>, callbacks: &mut Callba
         &mut row_buffer,
         buffer,
         stride,
+        gamma_16,
     ) {
-        Err(error) if !is_truncation(&error) => return PNGDecodeResult::DecodingFailed,
+        Err(error) if !is_truncation(&error) => return false,
         _ => {}
     }
 
-    if !callbacks.frame_decoded() {
-        return PNGDecodeResult::DecodingFailed;
+    if let Some(table) = gamma_table {
+        apply_gamma(buffer, stride, width as usize, table);
     }
-    PNGDecodeResult::Success
+    if !callbacks.frame_decoded() {
+        return false;
+    }
+    true
 }
 
 struct Rect {
@@ -314,7 +367,12 @@ fn duration_in_milliseconds(delay_num: u16, delay_den: u16) -> u32 {
 
 /// Decodes the frames of an animation, and returns how many were handed out. Decoding stops at the first error, and the
 /// frames before it are kept.
-fn decode_animation(reader: &mut Reader<Cursor<&[u8]>>, frame_count: u32, callbacks: &mut Callbacks) -> u32 {
+fn decode_animation(
+    reader: &mut Reader<Cursor<&[u8]>>,
+    frame_count: u32,
+    callbacks: &mut Callbacks,
+    gamma_table: Option<&[u8; 256]>,
+) -> u32 {
     let mut decoded_frame_count = 0;
     let (width, height) = reader.info().size();
     let Some(mut canvas) = Canvas::new(width as usize, height as usize) else {
@@ -367,6 +425,7 @@ fn decode_animation(reader: &mut Reader<Cursor<&[u8]>>, frame_count: u32, callba
             &mut row_buffer,
             &mut frame.pixels,
             frame_rect.width * 4,
+            None,
         )
         .is_err()
         {
@@ -403,6 +462,9 @@ fn decode_animation(reader: &mut Reader<Cursor<&[u8]>>, frame_count: u32, callba
         };
         for y in 0..canvas.height {
             buffer[y * stride..y * stride + canvas.width * 4].copy_from_slice(canvas.row(y));
+        }
+        if let Some(table) = gamma_table {
+            apply_gamma(buffer, stride, canvas.width, table);
         }
         if !callbacks.frame_decoded() {
             return decoded_frame_count;
@@ -447,15 +509,19 @@ fn read_until_image_data(mut decoder: Decoder<Cursor<&[u8]>>) -> Result<Reader<C
     decoder.read_info()
 }
 
-/// An ICC profile only applies to an image whose kind of color it describes.
-fn icc_profile_matches_image(profile: &[u8], color_type: ColorType) -> bool {
-    let Some(color_space) = profile.get(16..20) else {
-        return false;
-    };
-    match color_type {
+/// The ICC profile of an image, which only applies to one whose kind of color it describes.
+fn applicable_icc_profile<'a>(info: &'a Info<'_>) -> Option<&'a [u8]> {
+    let profile = info.icc_profile.as_deref()?;
+    let color_space = profile.get(16..20)?;
+    let applies = match info.color_type {
         ColorType::Grayscale | ColorType::GrayscaleAlpha => color_space == b"GRAY",
         ColorType::Rgb | ColorType::Rgba | ColorType::Indexed => color_space == b"RGB ",
-    }
+    };
+    applies.then_some(profile)
+}
+
+fn animation_frame_count(info: &Info<'_>) -> u32 {
+    info.animation_control.map_or(0, |animation| animation.num_frames)
 }
 
 /// # Safety
@@ -470,40 +536,30 @@ pub unsafe extern "C" fn png_rust_sniff(data: *const u8, data_len: usize) -> boo
     })
 }
 
-/// Decodes a PNG or APNG image. Every frame is handed out as unpremultiplied BGRA pixels at the full image size, with
-/// the animation already composed.
+/// Reads what comes before the image data of a PNG or APNG image, and answers whether it could.
 ///
 /// # Safety
 /// - `data` must be valid for `data_len` bytes.
-/// - `image_info` is called once, before any frame. The pointers in the info are only valid during the call.
-/// - `get_frame_buffer` must initialize `buffer` and `stride` with writable storage for a BGRA8 image of the size
-///   passed to `image_info`. The storage must remain valid until `frame_decoded` is called or this function returns.
+/// - `image_info` is called at most once. The pointers in the info are only valid during the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn png_rust_decode(
+pub unsafe extern "C" fn png_rust_read_info(
     data: *const u8,
     data_len: usize,
     context: *mut c_void,
     image_info: PNGImageInfoCallback,
-    get_frame_buffer: PNGGetFrameBuffer,
-    frame_decoded: PNGFrameDecoded,
-) -> PNGDecodeResult {
-    catch_panic_or(PNGDecodeResult::DecodingFailed, || {
+) -> bool {
+    catch_panic_or(false, || {
         let Some(data) = (unsafe { bytes_from_raw(data, data_len) }) else {
-            return PNGDecodeResult::InvalidHeader;
+            return false;
         };
-
-        let Ok(mut reader) = read_info(data) else {
-            return PNGDecodeResult::InvalidHeader;
+        let Ok(reader) = read_info(data) else {
+            return false;
         };
 
         let info = reader.info();
-        let animation_frame_count = info.animation_control.map_or(0, |animation| animation.num_frames);
         let cicp = info.coding_independent_code_points;
-        let (icc_profile, icc_profile_len) = info
-            .icc_profile
-            .as_deref()
-            .filter(|profile| icc_profile_matches_image(profile, info.color_type))
-            .map_or((std::ptr::null(), 0), |profile| (profile.as_ptr(), profile.len()));
+        let (icc_profile, icc_profile_len) =
+            applicable_icc_profile(info).map_or((std::ptr::null(), 0), |profile| (profile.as_ptr(), profile.len()));
         let (exif, exif_len) = info
             .exif_metadata
             .as_deref()
@@ -511,6 +567,7 @@ pub unsafe extern "C" fn png_rust_decode(
         let image_info_value = PNGImageInfo {
             width: info.width,
             height: info.height,
+            has_animation: animation_frame_count(info) != 0,
             loop_count: info.animation_control.map_or(0, |animation| animation.num_plays),
             has_cicp: cicp.is_some(),
             cicp_color_primaries: cicp.map_or(0, |cicp| cicp.color_primaries),
@@ -523,25 +580,81 @@ pub unsafe extern "C" fn png_rust_decode(
             exif_len,
         };
         // SAFETY: The callback contract is documented on this function.
-        if !unsafe { image_info(context, &raw const image_info_value) } {
-            return PNGDecodeResult::InvalidHeader;
-        }
+        unsafe { image_info(context, &raw const image_info_value) }
+    })
+}
 
+/// Decodes a PNG or APNG image, and answers whether it could. Every frame is handed out as unpremultiplied BGRA pixels at
+/// the full image size, with the animation already composed.
+///
+/// # Safety
+/// - `data` must be valid for `data_len` bytes.
+/// - `get_frame_buffer` must initialize `buffer` and `stride` with writable storage for a BGRA8 image of the size that
+///   `png_rust_read_info` told. The storage must remain valid until `frame_decoded` is called or this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn png_rust_decode(
+    data: *const u8,
+    data_len: usize,
+    context: *mut c_void,
+    get_frame_buffer: PNGGetFrameBuffer,
+    frame_decoded: PNGFrameDecoded,
+) -> bool {
+    catch_panic_or(false, || {
+        let Some(data) = (unsafe { bytes_from_raw(data, data_len) }) else {
+            return false;
+        };
+        let Ok(mut reader) = read_info(data) else {
+            return false;
+        };
+
+        let info = reader.info();
+        let animation_frame_count = animation_frame_count(info);
+        let curve = if info.coding_independent_code_points.is_none()
+            && applicable_icc_profile(info).is_none()
+            && info.srgb.is_none()
+        {
+            info.gama_chunk.and_then(gamma_curve)
+        } else {
+            None
+        };
         let mut callbacks = Callbacks {
             context,
             get_frame_buffer,
             frame_decoded,
         };
+        if info.animation_control.is_none()
+            && info.bit_depth == ::png::BitDepth::Sixteen
+            && let Some(convert) = &curve
+        {
+            // The decoder needs its transformations before read_info() tells us if gAMA applies.
+            let mut decoder = Decoder::new(Cursor::new(data));
+            decoder.set_ignore_iccp_chunk(true);
+            decoder.set_ignore_text_chunk(true);
+            decoder.set_transformations(Transformations::EXPAND | Transformations::ALPHA);
+            let Ok(mut reader) = decoder.read_info() else {
+                return false;
+            };
+            let table: Vec<_> = (0..=u16::MAX)
+                .map(|sample| convert(f64::from(sample) / 65_535.0))
+                .collect();
+            return decode_still_image(&mut reader, &mut callbacks, None, Some(&table));
+        }
+        let gamma_table = curve.map(|convert| std::array::from_fn(|sample| convert(sample as f64 / 255.0)));
         if animation_frame_count == 0 {
-            return decode_still_image(&mut reader, &mut callbacks);
+            return decode_still_image(&mut reader, &mut callbacks, gamma_table.as_ref(), None);
         }
         if let Ok(mut animation_reader) = read_animation_info(data)
-            && decode_animation(&mut animation_reader, animation_frame_count, &mut callbacks) > 0
+            && decode_animation(
+                &mut animation_reader,
+                animation_frame_count,
+                &mut callbacks,
+                gamma_table.as_ref(),
+            ) > 0
         {
-            return PNGDecodeResult::Success;
+            return true;
         }
 
         // An animation that is broken before its first frame shows the default image instead.
-        decode_still_image(&mut reader, &mut callbacks)
+        decode_still_image(&mut reader, &mut callbacks, gamma_table.as_ref(), None)
     })
 }

@@ -60,9 +60,9 @@ private:
         m_is_extension_background_page = true;
 
         // NB: Nobody sees the page, or answers its dialogs, so they close at once.
-        on_request_alert = [this](auto const&) { alert_closed(); };
-        on_request_confirm = [this](auto const&) { confirm_closed(false); };
-        on_request_prompt = [this](auto const&, auto const&) { prompt_closed({}); };
+        on_request_alert = [this](auto const&, auto const&) { alert_closed(); };
+        on_request_confirm = [this](auto const&, auto const&) { confirm_closed(false); };
+        on_request_prompt = [this](auto const&, auto const&, auto const&) { prompt_closed({}); };
         on_request_before_unload = [](auto const&, auto on_complete) { on_complete(true); };
     }
 };
@@ -222,14 +222,14 @@ void ExtensionBackgroundPage::request_waits_for_start()
     // NB: Placement moves the page to the extension's process as it loads, and a page that closes leaves the document
     //     to another, so the watch follows the process that runs the document. A request may wait before the view
     //     exists; the watch then watches nothing until it does.
-    m_start_responsiveness_watch = ResponsivenessWatch::create_following([this]() -> RefPtr<WebContentPage> {
+    m_start_responsiveness_watch = ResponsivenessWatch::create_following([this]() -> Vector<NonnullRefPtr<WebContentPage>> {
         if (!m_view || !m_view->has_traversable())
             return {};
         auto host = m_view->traversable().active_document().host();
         if (!host || !host->is_open())
             return {};
         m_watched_start_serial = m_start_serial;
-        return host; }, [this] {
+        return { host.release_nonnull() }; }, [this] {
         // NB: The page stopped responding before it crashed and started again, so the watch goes on with the new one.
         if (m_watched_start_serial != m_start_serial) {
             m_start_responsiveness_watch = nullptr;

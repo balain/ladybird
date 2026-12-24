@@ -25,10 +25,16 @@ use libweb_rust::dom::event::{EVENT_CORE_OFFSET, EventCore, EventKind};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs, window_proxy_in_realm};
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::wrap_wrappable;
+use crate::bindings::dom_node::{DomNode, wrap_wrappable};
 use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Interface, InterfaceWrapper, Ref, Wrappable, Wrapped, allocate, cell_into_abi};
+use crate::bindings::event_target::current_high_resolution_time_of_node_document;
+use crate::bindings::interface::{
+    Inherits, InlineParent, Interface, InterfaceWrapper, Ref, Wrappable, Wrapped, allocate, cell_into_abi,
+};
 use crate::bindings::world::BrandedCallContext;
+use libweb_rust::dom::bindings::EventRef;
+use libweb_rust::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, EVENT_INIT_COMPOSED};
+use libweb_rust::dom::node::NodeCell;
 
 /// https://dom.spec.whatwg.org/#dictdef-eventinit
 #[derive(Clone, Copy, Default)]
@@ -50,20 +56,46 @@ unsafe extern "C" {
     fn web_dom_event_window_proxy(window: *mut c_void, which: EventWindowValue) -> *mut c_void;
 }
 
-/// # Safety
-///
-/// The Event of an implementation must be at its start.
-pub(crate) unsafe trait EventInterface: Interface {
-    #[inline(always)]
-    fn event(&self) -> &Event {
-        // SAFETY: Guaranteed by the implementation of the trait.
-        unsafe { &*core::ptr::from_ref(self).cast() }
+pub(crate) trait EventInterface: Interface + InlineParent<Self::BaseEvent> {
+    type BaseEvent: EventInterface;
+
+    fn event(&self) -> &Event;
+}
+
+impl Inherits<Event> for Event {
+    const PARENT_IS_AT_START: bool = true;
+
+    fn parent(&self) -> &Event {
+        self
     }
 }
 
-// SAFETY: Nothing creates an object without the generated bindings.
-#[cfg(not(web_idl_bindings))]
-unsafe impl<T: Interface> EventInterface for T {}
+// SAFETY: Event is the root of the event hierarchy.
+unsafe impl InlineParent<Event> for Event {}
+
+impl EventInterface for Event {
+    type BaseEvent = Event;
+
+    fn event(&self) -> &Event {
+        self
+    }
+}
+
+macro_rules! inherits_event {
+    ($child:ty, $parent:ty, $field:ident) => {
+        $crate::bindings::interface::inherits!($child, $parent, $field);
+
+        impl $crate::dom::event::EventInterface for $child {
+            type BaseEvent = $parent;
+
+            fn event(&self) -> &$crate::dom::event::Event {
+                <$parent as $crate::dom::event::EventInterface>::event(&self.$field)
+            }
+        }
+    };
+}
+
+pub(crate) use inherits_event;
 
 // https://dom.spec.whatwg.org/#interface-event
 #[derive(Trace)]
@@ -506,6 +538,11 @@ impl AnyEvent {
         unsafe { self.0.as_non_null().cast().as_ref() }
     }
 
+    /// The event as the dispatch in libweb_rust holds it.
+    pub(crate) fn event_ref(&self) -> EventRef {
+        EventRef::of(on_main_thread(), self.cell())
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         cell_into_abi(self.0)
     }
@@ -541,4 +578,30 @@ pub(crate) unsafe extern "C" fn web_dom_event_create(
     cell_into_abi(allocate(Vm::of_this_thread(), |_| {
         Event::new_of_kind::<Event>(EventKind::Other, r#type, &init, time_stamp)
     }))
+}
+
+/// Creates a trusted event in the relevant realm of `target`, for the dispatch in libweb_rust, whose bubbles, cancelable
+/// and composed attributes are as the EVENT_INIT_* bits `init` say. https://dom.spec.whatwg.org/#concept-event-create
+pub(crate) fn create_trusted_event(target: &NodeCell, event_type: Utf16FlyString, init: u8) -> EventRef {
+    let init = EventInit {
+        bubbles: init & EVENT_INIT_BUBBLES != 0,
+        cancelable: init & EVENT_INIT_CANCELABLE != 0,
+        composed: init & EVENT_INIT_COMPOSED != 0,
+    };
+    let time_stamp = current_high_resolution_time_of_node_document(target);
+    let event = allocate(Vm::of_this_thread(), |_| {
+        Event::new_of_kind::<Event>(EventKind::Other, event_type, &init, time_stamp)
+    });
+    AnyEvent::from(event).event_ref()
+}
+
+/// Dispatches `event`, which must not be an activation triggering input event, to `target`, a node, and answers whether
+/// it was not canceled. https://dom.spec.whatwg.org/#concept-event-dispatch
+pub(crate) fn dispatch_an_event_of_the_user_agent(target: DomNode, event: impl Into<AnyEvent>) -> bool {
+    let event = event.into();
+    dom_bindings::dispatch_event(
+        on_main_thread(),
+        event.cell(),
+        dom_bindings::event_target_of_node(target.cell()),
+    )
 }

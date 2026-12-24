@@ -5,7 +5,7 @@
  */
 
 use ak::error::ErrorOr;
-use libcore_rust::anonymous_buffer::{AnonymousBuffer, WritableSharedMemoryMapping};
+use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
 use libmedia_rust::video_decoder::StorageFreedCallback;
 use libmedia_rust::video_frame::VideoFramePixels;
 use libmedia_rust::video_frame_pool::VideoFrameStorage;
@@ -21,6 +21,7 @@ struct VideoFramePoolStandInState {
 struct VideoFramePoolStandInShared {
     mutex: Mutex<VideoFramePoolStandInState>,
     byte_budget: usize,
+    max_slot_count: u32,
 }
 
 // Stands in for libmediadecoders_rust::ffi::VideoFramePool in unit tests that are built without the C++ libraries,
@@ -36,6 +37,10 @@ pub struct AcquiredSlotStandIn {
 }
 
 impl AcquiredSlotStandIn {
+    pub fn write_bgra_as_i420(&mut self, _: libmedia_rust::gfx::IntSize, _: &SharedMemoryMapping, _: usize) -> bool {
+        unreachable!("The conversion needs the C++ media libraries")
+    }
+
     pub fn into_storage(self) -> Arc<VideoFrameStorage> {
         self.storage
     }
@@ -53,6 +58,13 @@ impl AcquiredSlotStandIn {
         // SAFETY: The range is within the mapping, which is mapped for writing, and the source is not in it.
         unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), self.bytes.as_mut_ptr().add(offset), source.len()) };
     }
+
+    pub fn copy_from_mapping(&mut self, source: &SharedMemoryMapping) {
+        assert!(source.len() <= self.size());
+        // SAFETY: The source is mapped for reading for its whole length, and this mapping is mapped for writing and
+        // holds as many bytes. These are two mappings, so the ranges do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), self.bytes.as_mut_ptr(), source.len()) };
+    }
 }
 
 impl VideoFramePoolStandIn {
@@ -67,6 +79,11 @@ impl VideoFramePoolStandIn {
 
     #[allow(clippy::unnecessary_wraps)]
     pub fn create_with_byte_budget(byte_budget: usize) -> ErrorOr<Self> {
+        Self::create_with_limits(byte_budget, Self::MAX_SLOT_COUNT)
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn create_with_limits(byte_budget: usize, max_slot_count: u32) -> ErrorOr<Self> {
         Ok(Self {
             shared: Arc::new(VideoFramePoolStandInShared {
                 mutex: Mutex::new(VideoFramePoolStandInState {
@@ -76,6 +93,7 @@ impl VideoFramePoolStandIn {
                     slot_freed_callback: None,
                 }),
                 byte_budget,
+                max_slot_count,
             }),
         })
     }
@@ -99,7 +117,7 @@ impl VideoFramePoolStandIn {
         assert!(byte_count > 0);
         {
             let mut state = self.shared.mutex.lock().unwrap();
-            if state.held_slot_count >= Self::MAX_SLOT_COUNT {
+            if state.held_slot_count >= self.shared.max_slot_count {
                 return None;
             }
             let held_byte_count_after = state.held_byte_count.checked_add(byte_count)?;

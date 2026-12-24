@@ -16,25 +16,16 @@ from typing import TextIO
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from Generators.libweb_bindings import interfaces
 from Generators.libweb_bindings import rust_bindings
 from Generators.libweb_bindings import rust_types
 from Generators.libweb_bindings.context import GenerationContext
-from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.intrinsics import collect_interface_sets
 from Generators.libweb_bindings.intrinsics import write_intrinsic_definitions_header
-from Generators.libweb_bindings.intrinsics import write_intrinsic_definitions_implementation
-from Generators.libweb_bindings.intrinsics import write_wrapper_factory_implementation
-from Generators.libweb_bindings.json_conversions import check_no_cpp_json_conversions
 from Generators.libweb_bindings.property_keys import names_that_are_no_constants
 from Generators.libweb_bindings.rust_interface_objects import write_rust_interface_objects
 from Generators.libweb_bindings.rust_interface_objects import write_rust_wrapper_classes
 from Generators.libweb_bindings.rust_usage import DefinitionUsage
-from Generators.libweb_bindings.to_idl_value import dictionaries_in_dependency_order
-from Generators.libweb_bindings.to_idl_value import write_dictionary_declaration
 from Generators.libweb_bindings.to_idl_value import write_enumeration_definition
-from Generators.libweb_bindings.to_js_value import write_enumeration_to_javascript_value_conversion
-from Generators.libweb_bindings.to_js_value import write_enumeration_to_javascript_value_declaration
 from Utils.webidl_parser import Module
 from Utils.webidl_parser import parse_module
 
@@ -78,14 +69,6 @@ def cpp_namespace_for_module_path(path: Path) -> str:
     return parts[parts.index("LibWeb") + 1]
 
 
-def local_type_names(module: Module) -> set[str]:
-    local_types = {enumeration.name for enumeration in module.enumerations}
-    local_types.update(dictionary.name for dictionary in module.dictionaries)
-    if module.interface is not None:
-        local_types.add(module.interface.name)
-    return local_types
-
-
 # NB: A module's enumerations are defined in LibWebCommon rather than alongside the rest of its bindings, so that
 #     processes which do not link LibWeb can use them.
 def write_common_enumerations_header(out: TextIO, module: Module) -> None:
@@ -96,49 +79,6 @@ def write_common_enumerations_header(out: TextIO, module: Module) -> None:
     out.write("\n#include <AK/Types.h>\n\nnamespace Web::Bindings {\n\n")
     for enumeration in module.enumerations:
         write_enumeration_definition(out, enumeration)
-    out.write("} // namespace Web::Bindings\n")
-
-
-def write_idl_header(out: TextIO, module: Module, context: GenerationContext, usage: DefinitionUsage) -> None:
-    includes = GeneratedIncludes(local_type_names(module))
-    body = StringIO()
-
-    if module.enumerations:
-        includes.add(f"LibWebCommon/Bindings/{module.path.stem}.h")
-
-    # NB: The bindings of an interface implemented in Rust are all Rust code.
-    if module.interface is not None and not rust_bindings.is_implemented_in_rust(module.interface):
-        interfaces.write_declaration(body, includes, context, module.interface)
-
-    for enumeration in module.enumerations:
-        write_enumeration_to_javascript_value_declaration(body, enumeration, includes)
-
-    # NB: A dictionary that only the bindings of the interfaces implemented in Rust convert has no C++ representation.
-    for dictionary in dictionaries_in_dependency_order(usage.cpp_dictionaries(module), context):
-        write_dictionary_declaration(body, dictionary, includes, context)
-        check_no_cpp_json_conversions(dictionary)
-
-    out.write("#pragma once\n\n")
-    includes.write(out)
-    out.write("namespace Web::Bindings {\n\n")
-    out.write(body.getvalue())
-    out.write("} // namespace Web::Bindings\n")
-
-
-def write_idl_implementation(out: TextIO, module: Module, context: GenerationContext, usage: DefinitionUsage) -> None:
-    includes = GeneratedIncludes(local_type_names(module))
-    includes.add_binding(module.path.stem)
-    body = StringIO()
-
-    if module.interface is not None and not rust_bindings.is_implemented_in_rust(module.interface):
-        interfaces.write_implementation(body, includes, context, module.interface)
-
-    for enumeration in module.enumerations:
-        write_enumeration_to_javascript_value_conversion(body, enumeration)
-
-    includes.write(out)
-    out.write("namespace Web::Bindings {\n\n")
-    out.write(body.getvalue())
     out.write("} // namespace Web::Bindings\n")
 
 
@@ -184,23 +124,6 @@ def write_forward_header(out: TextIO, modules: List[Module], usage: DefinitionUs
 
 """
         )
-
-    dictionary_names = {dictionary.name for module in modules for dictionary in usage.cpp_dictionaries(module)}
-
-    out.write(
-        """namespace Web::Bindings {
-
-"""
-    )
-
-    for dictionary_name in sorted(dictionary_names):
-        out.write(f"struct {dictionary_name};\n")
-
-    out.write(
-        """
-}
-"""
-    )
 
 
 def write_generated_file(path: Path, writer, *args) -> None:
@@ -259,37 +182,18 @@ def main() -> int:
     output_files: List[Path] = []
 
     for module in modules:
-        path = module.path
-        header_path = output_directory / f"{path.stem}.h"
-        implementation_path = output_directory / f"{path.stem}.cpp"
-
-        common_header_path = common_output_directory / f"{path.stem}.h"
-        write_generated_file(header_path, write_idl_header, module, context, usage)
-        write_generated_file(implementation_path, write_idl_implementation, module, context, usage)
+        common_header_path = common_output_directory / f"{module.path.stem}.h"
         write_generated_file(common_header_path, write_common_enumerations_header, module)
         output_files.append(common_header_path)
 
-        output_files.append(header_path)
-        output_files.append(implementation_path)
-
     intrinsic_definitions_header_path = output_directory / "IntrinsicDefinitions.h"
-    intrinsic_definitions_implementation_path = output_directory / "IntrinsicDefinitions.cpp"
 
     write_generated_file(intrinsic_definitions_header_path, write_intrinsic_definitions_header, interface_sets)
-    write_generated_file(
-        intrinsic_definitions_implementation_path, write_intrinsic_definitions_implementation, interface_sets, context
-    )
-    output_files.extend([intrinsic_definitions_header_path, intrinsic_definitions_implementation_path])
+    output_files.append(intrinsic_definitions_header_path)
 
     forward_header_path = output_directory / "Forward.h"
     write_generated_file(forward_header_path, write_forward_header, modules, usage)
     output_files.append(forward_header_path)
-
-    wrapper_factory_implementation_path = output_directory / "WrapperFactory.cpp"
-    write_generated_file(
-        wrapper_factory_implementation_path, write_wrapper_factory_implementation, interface_sets, context
-    )
-    output_files.append(wrapper_factory_implementation_path)
 
     rust_bindings_path = output_directory / "RustBindings.rs"
     write_generated_file(rust_bindings_path, write_rust_bindings, context, usage, interface_sets)

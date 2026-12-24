@@ -23,7 +23,7 @@ use super::document_intersection_observers::register_intersection_observer;
 use super::element_registrations;
 use super::intersection_observer_entry::IntersectionObserverEntry;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::CppInterface;
+use crate::bindings::conversions::{CppInterface, FrozenArray, WorldArrays};
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::{DomNode, wrap_wrappable};
 use crate::bindings::global_object::window_from_global_object;
@@ -101,6 +101,7 @@ pub(crate) struct IntersectionObserver {
     // https://www.w3.org/TR/intersection-observer/#dom-intersectionobserver-thresholds
     #[gc(untraced)]
     thresholds: Vec<f64>,
+    thresholds_arrays: WorldArrays,
 
     // https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-delay
     #[gc(untraced)]
@@ -213,6 +214,7 @@ impl IntersectionObserver {
             root_margin,
             scroll_margin,
             thresholds,
+            thresholds_arrays: WorldArrays::default(),
             delay,
             track_visibility: options.track_visibility,
             queued_entries: GcRefCell::default(),
@@ -444,8 +446,9 @@ impl IntersectionObserver {
     }
 
     // https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-thresholds
-    pub(crate) fn thresholds(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<f64>> {
-        Ok(self.thresholds.clone())
+    pub(crate) fn thresholds(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.thresholds_arrays
+            .get_or_create(cx, || FrozenArray::from_values(cx, self.thresholds.clone()))
     }
 
     // https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-delay
@@ -469,7 +472,8 @@ impl IntersectionObserver {
 
 fn node_document(node: &CppCell, cx: impl OnMainThread) -> *mut c_void {
     let cell = element_node_cell(node);
-    // SAFETY: A node keeps its node document alive, and the caller holds the node.
-    let document = unsafe { dom_bindings::owner_document(cx, cell) }.unwrap_or(cell);
-    core::ptr::from_ref(document).cast_mut().cast()
+    let document = dom_bindings::owner_document(cx, cell);
+    core::ptr::from_ref(document.as_ref().map_or(cell, |document| document.cell()))
+        .cast_mut()
+        .cast()
 }

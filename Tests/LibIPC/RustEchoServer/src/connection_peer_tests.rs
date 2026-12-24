@@ -13,10 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ak::time::MonotonicTime;
-use libipc_rust::transport::Transport;
+use libipc_rust::transport::{OutgoingPayload, Transport};
 use libipc_rust::{
-    Arrival, Connection, ConnectionClosed, DispatchStatus, Dispatcher, Endpoint, EndpointMessage, Misbehavior,
-    RequestError,
+    Arrival, Connection, ConnectionClosed, DispatchStatus, Dispatcher, Encoder, Endpoint, EndpointMessage,
+    MessageHeader, Misbehavior, RequestError,
 };
 
 use crate::connection_peer::{Event, Server};
@@ -139,6 +139,56 @@ fn posted_messages_are_dispatched_in_order() {
 }
 
 #[test]
+fn pre_encoded_messages_go_in_the_same_queue() {
+    let (server, client) = ends();
+    let server = serve_on_a_thread(server);
+    let (bytes, attachments) = Note { number: 2 }.encode_message().unwrap();
+    let payload = OutgoingPayload::Lent {
+        bytes: &bytes,
+        hand_over: &mut || panic!("An immediate send should leave the bytes with the caller"),
+    };
+    client.connection.post(Note { number: 1 }).unwrap();
+    client.connection.post_encoded(payload, attachments).unwrap();
+    client.connection.post(Stop).unwrap();
+    assert_eq!(
+        server.join().unwrap(),
+        [Event::Note(1), Event::Note(2), Event::PeerDisconnected]
+    );
+}
+
+#[test]
+fn a_queued_message_takes_over_its_lent_bytes() {
+    // Keep the peer from reading until the transport has to queue messages.
+    let (transport, handle) = Transport::create_paired().unwrap();
+    let mut expected = Vec::new();
+    while transport.pending_message_count() == 0 {
+        let (bytes, attachments) = Note { number: 1 }.encode_message().unwrap();
+        transport.post_message(bytes, attachments).unwrap();
+        expected.push(Event::Note(1));
+    }
+
+    let client = ClientEnd::new(transport);
+    let (mut bytes, attachments) = Note { number: 2 }.encode_message().unwrap();
+    let mut handed_over = false;
+    let payload = OutgoingPayload::Lent {
+        bytes: &bytes,
+        hand_over: &mut || {
+            assert!(!handed_over);
+            handed_over = true;
+            Box::new(bytes.clone())
+        },
+    };
+    client.connection.post_encoded(payload, attachments).unwrap();
+    assert!(handed_over);
+    bytes.fill(0);
+
+    let server = serve_on_a_thread(ServerEnd::new(Transport::from_handle(handle).unwrap()));
+    client.connection.post(Stop).unwrap();
+    expected.extend([Event::Note(2), Event::PeerDisconnected]);
+    assert_eq!(server.join().unwrap(), expected);
+}
+
+#[test]
 fn a_thread_requests_while_the_dispatcher_keeps_dispatching() {
     let (server, mut client) = ends();
     let server = serve_on_a_thread(server);
@@ -251,12 +301,23 @@ fn a_response_that_the_peer_sends_as_it_leaves_is_received() {
     assert_eq!(requester.join().unwrap(), 3);
 }
 
+fn encoded_header(header: MessageHeader) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder.encode(&header).unwrap();
+    encoder.finish().0
+}
+
 #[test]
 fn a_message_the_server_cannot_take_closes_the_connection() {
-    let magic = rust_connection_server::ENDPOINT_MAGIC.to_ne_bytes();
-    let truncated_add = [magic, Add::MESSAGE_ID.to_ne_bytes()].concat();
-    let unknown_message = [magic, 1000i32.to_ne_bytes()].concat();
-    let unknown_endpoint = [[0xff; 4], Note::MESSAGE_ID.to_ne_bytes(), [0; 4]].concat();
+    let truncated_add = encoded_header(MessageHeader::of::<Add>());
+    let unknown_message = encoded_header(MessageHeader {
+        message_id: 1000,
+        ..MessageHeader::of::<Add>()
+    });
+    let unknown_endpoint = encoded_header(MessageHeader {
+        endpoint_magic: u32::MAX,
+        ..MessageHeader::of::<Note>()
+    });
     let response = AddResponse { sum: 1 }.encode_message().unwrap().0;
     let refused_note = Note {
         number: Server::REFUSED_NOTE,
@@ -453,12 +514,9 @@ fn closing_the_connection_ends_a_wait_for_a_message() {
 fn a_message_waited_for_that_does_not_decode_closes_the_connection() {
     let (server, client) = transports();
     let server = ServerEnd::new(server);
-    let truncated_note = [
-        rust_connection_server::ENDPOINT_MAGIC.to_ne_bytes(),
-        Note::MESSAGE_ID.to_ne_bytes(),
-    ]
-    .concat();
-    client.post_message(truncated_note, vec![]).unwrap();
+    client
+        .post_message(encoded_header(MessageHeader::of::<Note>()), vec![])
+        .unwrap();
     assert!(matches!(
         server.connection.wait_for_message::<Note>(None),
         Err(RequestError::Decode(_))

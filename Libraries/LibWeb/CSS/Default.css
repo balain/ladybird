@@ -428,6 +428,13 @@ listing, plaintext, pre, xmp {
     white-space: pre;
 }
 
+/* https://drafts.csswg.org/css-text-4/#text-autospace-property
+ * NB: Code and preformatted text keep their spacing as written, as the spec suggests for the UA stylesheet.
+ */
+code, kbd, listing, plaintext, pre, samp, tt, xmp {
+    text-autospace: no-autospace;
+}
+
 dialog:not([open]) {
     display: none;
 }
@@ -553,6 +560,7 @@ rt {
 
 rtc, rt {
     font-size: 50%;
+    text-emphasis: none;
     text-indent: 0;
 }
 
@@ -849,6 +857,11 @@ table[rules=rows i] > tfoot > tr > td, table[rules=rows i] > tfoot > tr > th,
 table[rules=cols i] > tfoot > tr > td, table[rules=cols i] > tfoot > tr > th,
 table[rules=all i] > tfoot > tr > td, table[rules=all i] > tfoot > tr > th {
     border-color: black;
+}
+
+/* https://html.spec.whatwg.org/multipage/rendering.html#tables-2 */
+:is(html|table, html|thead, html|tbody, html|tfoot, html|tr) > html|form:-libweb-html-document {
+    display: none !important;
 }
 
 /* 15.3.10 Form controls

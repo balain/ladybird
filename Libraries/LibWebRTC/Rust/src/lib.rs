@@ -10,10 +10,12 @@ pub mod ipc;
 #[cfg(feature = "test-tools")]
 pub mod media;
 pub mod peer;
+mod retransmissions;
 pub mod service;
+#[cfg(feature = "test-tools")]
 pub mod signal;
 pub mod video;
 pub mod video_sender;
+mod vpx_payload_descriptors;
 
-pub(crate) use ipc::ipc_types;
 pub use webrtc;

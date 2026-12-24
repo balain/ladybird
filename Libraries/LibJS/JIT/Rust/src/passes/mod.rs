@@ -31,9 +31,10 @@ mod key_strings;
 mod licm;
 mod loop_rotation;
 mod representation;
-mod simplify;
+pub(crate) mod simplify;
 pub(crate) use simplify::may_stand_for_result;
 mod truncation;
+mod uint32_conversions;
 pub mod verify;
 
 #[cfg(test)]
@@ -127,6 +128,10 @@ const EARLY_PASSES: &[Pass] = &[
     Pass {
         name: "trivial phi removal",
         run: Run::Once(edit::remove_trivial_phis),
+    },
+    Pass {
+        name: "uint32 conversions",
+        run: Run::Once(uint32_conversions::run),
     },
     Pass {
         name: "truncation",
@@ -277,6 +282,7 @@ fn run_passes(
     // NB: Nodes that took different refinements of one value compute the
     //     same once the refinements are gone, and nothing moves anymore.
     work.scope(|work| edit::remove_refinements(graph, work));
+    work.scope(|work| edit::fold_constant_addresses(graph, work));
     run_pass(Run::Once(gvn::run), graph, work, steps, &mut needs_dce)?;
     // NB: Checks that merged took their frame states along, which may have been the last uses of what those refer to.
     // Frame initialization only moves and inserts nodes without frame states.

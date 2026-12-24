@@ -3,11 +3,9 @@ ladybird_test_suite(LibGfx)
 set(TEST_SOURCES
     TestColor.cpp
     TestFont.cpp
-    TestFontCatalog.cpp
     TestImageDecoder.cpp
     TestImageWriter.cpp
     TestRect.cpp
-    TestSharedFontProvider.cpp
     TestWOFF.cpp
     TestWOFF2.cpp
     TestYUVData.cpp
@@ -41,17 +39,30 @@ if (BUILD_SHARED_LIBS AND (APPLE OR LINUX))
     endif()
 endif()
 
+if (APPLE OR LINUX)
+    list(APPEND TEST_SOURCES TestFontService.cpp)
+endif()
+
+if (HAS_FONTCONFIG)
+    list(APPEND TEST_SOURCES
+        TestFontconfigFallback.cpp
+        TestFontconfigFamilies.cpp
+        TestFontconfigMonospacedDefault.cpp
+        TestFontconfigRendering.cpp
+        TestFontconfigRules.cpp
+    )
+    target_link_libraries(TestLibGfx PRIVATE Fontconfig::Fontconfig)
+    if (NOTO_EMOJI_FONT)
+        add_dependencies(TestLibGfx ladybird_build_resource_files)
+        set_property(SOURCE TestFontconfigFallback.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_RESOURCE_ROOT="${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom")
+    endif()
+
+    # This test replaces FcFontSort for its whole executable, so it is kept apart from the other tests.
+    if (LINUX AND BUILD_SHARED_LIBS)
+        ladybird_test(TestFontconfigFallbackCache.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig ${CMAKE_DL_LIBS})
+        target_link_options(TestFontconfigFallbackCache PRIVATE LINKER:--export-dynamic-symbol=FcFontSort)
+    endif()
+endif()
+
 target_sources(TestLibGfx PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC LibThreading harfbuzz)
-set_property(SOURCE TestSharedFontProvider.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
-
-# These tests install their own process-wide Fontconfig configuration.
-if (HAS_FONTCONFIG)
-    ladybird_test(TestFontconfigFallback.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
-    if (NOTO_EMOJI_FONT)
-        add_dependencies(TestFontconfigFallback ladybird_build_resource_files)
-        target_compile_definitions(TestFontconfigFallback PRIVATE TEST_RESOURCE_ROOT="${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom")
-    endif()
-    ladybird_test(TestFontconfigFamilies.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
-    ladybird_test(TestFontconfigMonospacedDefault.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
-endif()

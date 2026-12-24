@@ -10,6 +10,7 @@ use libjs_abi::Builtin;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
+use crate::interpreter::slow_paths::calls::ArgumentStorage;
 use crate::interpreter::slow_paths::feedback::record_forwarded_call_from_native;
 use crate::interpreter::vm::Vm;
 use crate::runtime::common_property_names::NAMES;
@@ -65,7 +66,7 @@ use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::ordinary_has_instance;
-use crate::utf16::{Utf16StringBuilder, Utf16View, concatenate};
+use crate::utf16::{Utf16View, concatenate};
 
 fn this_function_with_legacy_caller_and_arguments(vm: &Vm) -> ThrowCompletionOr<Gc<EcmascriptFunctionObject>> {
     match value_as_ecmascript_function_object(vm.this_value()) {
@@ -88,10 +89,82 @@ define_object_class!(FunctionPrototype, extends: [FunctionObject, Object], metho
     ..FUNCTION_OBJECT_METHODS
 });
 
+/// Steps 4 to 6 of Function.prototype.apply, which Reflect.apply shares: calls the function `function_value` with
+/// `this_arg` and the elements of `arg_array` (CreateListFromArrayLike) as its arguments.
+#[inline(always)]
+pub(crate) fn call_with_array_like(
+    vm: &Vm,
+    function_value: Value,
+    this_arg: Value,
+    arg_array: Value,
+) -> ThrowCompletionOr<Value> {
+    let function = function_value.as_function();
+
+    // NOTE: Do the check performed by CreateListFromArrayLike here, so we could avoid branching in optimized code path.
+    if !arg_array.is_object() {
+        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&arg_array]);
+    }
+
+    let arg_array_object = arg_array.as_object();
+
+    // 4. Let argList be ? CreateListFromArrayLike(argArray).
+    let length = length_of_array_like(vm, &arg_array_object)?;
+    throw_if_too_many_arguments(vm, length)?;
+    record_forwarded_call_from_native(
+        vm,
+        function_value.as_cell(),
+        CallFeedbackForwarding::Apply,
+        usize::try_from(length).unwrap_or(usize::MAX),
+    );
+
+    // FIXME: 5. Perform PrepareForTailCall().
+
+    // 6. Return ? Call(func, thisArg, argList).
+    with_list_from_array_like(vm, &arg_array_object, length, |arguments| {
+        call_function_object(vm, function, this_arg, arguments)
+    })?
+}
+
+/// Calls `call` with the elements of the array-like `array_like` whose length is `length`, the list that
+/// CreateListFromArrayLike makes once it read the length, for the builtins that call or construct functions with the
+/// elements of an array-like: Function.prototype.apply, Reflect.apply and Reflect.construct, and JIT code that does
+/// what they do. Returns what `call` returns, or the exception reading an element threw.
+#[inline(always)]
+pub(crate) fn with_list_from_array_like<R>(
+    vm: &Vm,
+    array_like: &Object,
+    length: u64,
+    call: impl FnOnce(&[Value]) -> R,
+) -> ThrowCompletionOr<R> {
+    // NB: A call may change the storage, so this copies the elements first, into storage that clears them from the
+    //     stack once the call is done with them.
+    let mut arguments = ArgumentStorage::empty();
+    // OPTIMIZATION: If the array-like has a simple indexed storage without holes and doesn't interfere with indexed
+    //               property access, we can skip looking up its elements and copy them from the storage.
+    if !array_like.may_interfere_with_indexed_property_access()
+        && array_like.indexed_storage_kind() == IndexedStorageKind::Packed
+        && u64::from(array_like.indexed_packed_elements_span_size()) >= length
+    {
+        // NB: The span may be longer than the list, whose elements are only the first `length` ones.
+        arguments.fill(vm, length as usize, |slots| {
+            array_like.copy_indexed_packed_elements(slots);
+        });
+    } else {
+        arguments.try_fill(vm, length as usize, |index| {
+            array_like.get(vm, &PropertyKey::from_number(index as u64))
+        })?;
+    }
+    Ok(call(&arguments.values()))
+}
+
 /// The native functions of Function.prototype.apply and call, which forward their calls to other functions: call
 /// feedback records where to, and JIT code calls their targets directly.
 pub(crate) static APPLY_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::apply);
 pub(crate) static CALL_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::call);
+pub(crate) static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::to_string);
+
+/// The native function of Function.prototype.bind, whose steps JIT code takes through a runtime helper.
+pub(crate) static BIND_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::bind);
 
 pub(crate) fn is_native_function(
     vm: &Vm,
@@ -133,25 +206,9 @@ impl FunctionPrototype {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_native_function(vm, realm, &names.apply, APPLY_FUNCTION, 2, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.bind,
-            raw_native!(FunctionPrototype::bind),
-            1,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.bind, BIND_FUNCTION, 1, attr, None);
         object.define_native_function(vm, realm, &names.call, CALL_FUNCTION, 1, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.toString,
-            raw_native!(FunctionPrototype::to_string),
-            0,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.toString, TO_STRING_FUNCTION, 0, attr, None);
         object.define_native_function(
             vm,
             realm,
@@ -240,69 +297,11 @@ impl FunctionPrototype {
             return call_function_object(vm, function, this_arg, &[]);
         }
 
-        // NOTE: Do the check performed by CreateListFromArrayLike here, so we could avoid branching in optimized code path.
-        if !arg_array.is_object() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&arg_array]);
-        }
-
-        let arg_array_object = arg_array.as_object();
-
-        // 4. Let argList be ? CreateListFromArrayLike(argArray).
-        let length = length_of_array_like(vm, &arg_array_object)?;
-        throw_if_too_many_arguments(vm, length)?;
-        record_forwarded_call_from_native(
-            vm,
-            function_value.as_cell(),
-            CallFeedbackForwarding::Apply,
-            usize::try_from(length).unwrap_or(usize::MAX),
-        );
-
-        // OPTIMIZATION: If argArray has a simple indexed storage without holes and doesn't interfere with indexed property access,
-        //               we can skip building argList and directly use the storage elements.
-        if !arg_array_object.may_interfere_with_indexed_property_access()
-            && arg_array_object.indexed_storage_kind() == IndexedStorageKind::Packed
-        {
-            // NB: A call may change the storage, so this copies the elements first: few enough onto the stack, which
-            //     the collector scans, and others into a rooted list.
-            if u64::from(arg_array_object.indexed_packed_elements_span_size()) >= length {
-                let length = length as usize;
-                if length <= STACK_ARGUMENT_CAPACITY {
-                    let mut arguments = [Value::UNDEFINED; STACK_ARGUMENT_CAPACITY];
-                    let arguments = &mut arguments[..length];
-                    arg_array_object.copy_indexed_packed_elements(arguments);
-                    return call_function_object(vm, function, this_arg, arguments);
-                }
-                let elements = arg_array_object.indexed_packed_elements(vm);
-                return call_function_object(vm, function, this_arg, &elements.values()[..length]);
-            }
-        }
-
-        // OPTIMIZATION: Few enough arguments are gathered on the stack, which the collector scans, rather than in a rooted
-        //               list.
-        if length <= STACK_ARGUMENT_CAPACITY as u64 {
-            let mut arguments = [Value::UNDEFINED; STACK_ARGUMENT_CAPACITY];
-            let arguments = &mut arguments[..length as usize];
-            for (index, argument) in arguments.iter_mut().enumerate() {
-                *argument = arg_array_object.get(vm, &PropertyKey::from_number(index as u64))?;
-            }
-            return call_function_object(vm, function, this_arg, arguments);
-        }
-
-        let arguments = MarkedVec::with_capacity(vm, length as usize);
-        for index in 0..length {
-            arguments.push(arg_array_object.get(vm, &PropertyKey::from_number(index))?);
-        }
-
-        // FIXME: 5. Perform PrepareForTailCall().
-
-        // 6. Return ? Call(func, thisArg, argList).
-        call_function_object(vm, function, this_arg, &arguments.values())
+        call_with_array_like(vm, function_value, this_arg, arg_array)
     }
 
     // 20.2.3.2 Function.prototype.bind ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.bind
     fn bind(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a native function runs in a realm");
-
         let this_argument = vm.argument(0);
 
         // 1. Let Target be the this value.
@@ -315,10 +314,45 @@ impl FunctionPrototype {
 
         let target = target_value.as_function();
 
+        with_arguments_after_the_first(vm, |arguments| {
+            let function = Self::bind_function::<true>(vm, target, this_argument, arguments)?;
+            Ok(Value::from_object(function.expect("binding that may run code binds")))
+        })
+    }
+
+    /// Steps 3 to 11 of Function.prototype.bind ( thisArg, ...args ), of a callable Target in the current realm. Where a step may
+    /// run other code (a proxy trap or a getter of Target) and `MAY_RUN_CODE` is false, returns `None` instead, having
+    /// done nothing observable. JIT code calls it that way.
+    ///
+    /// NB: `MAY_RUN_CODE` is a constant so that the builtin's copy has none of the branches on it.
+    pub(crate) fn bind_function<const MAY_RUN_CODE: bool>(
+        vm: &Vm,
+        target: Gc<FunctionObject>,
+        this_argument: Value,
+        arguments: &[Value],
+    ) -> ThrowCompletionOr<Option<Gc<BoundFunction>>> {
+        let realm = vm.current_realm().expect("a native function runs in a realm");
+        // NB: Without running code, the steps below can only read "length" and "name" of Target as own data
+        //     properties, which reading runs no code for. Read them before creating F then, so that binding returns
+        //     None before doing any work where it cannot.
+        let own_length_and_name = if MAY_RUN_CODE {
+            None
+        } else {
+            let (Some(length), Some(name)) = (
+                own_data_property_value(vm, &target, &NAMES.length),
+                own_data_property_value(vm, &target, &NAMES.name),
+            ) else {
+                return Ok(None);
+            };
+            Some((length, name))
+        };
+
         // 3. Let F be ? BoundFunctionCreate(Target, thisArg, args).
-        let (function, length_and_name_slots) = with_arguments_after_the_first(vm, |arguments| {
-            BoundFunction::create(vm, realm, target, this_argument, arguments)
-        })?;
+        let Some((function, length_and_name_slots)) =
+            BoundFunction::create(vm, realm, target, this_argument, arguments, MAY_RUN_CODE)?
+        else {
+            return Ok(None);
+        };
 
         // 4. Let L be 0.
         let mut length = 0.0;
@@ -326,7 +360,10 @@ impl FunctionPrototype {
         // 5. Let targetHasLength be ? HasOwnProperty(Target, "length").
         // OPTIMIZATION: When Target has an own "length" data property, which functions usually do, HasOwnProperty is
         //               true and Get returns its value.
-        let own_length = own_data_property_value(vm, &target, &NAMES.length);
+        let own_length = match own_length_and_name {
+            Some((length, _)) => Some(length),
+            None => own_data_property_value(vm, &target, &NAMES.length),
+        };
         let target_has_length = own_length.is_some() || target.has_own_property(vm, &NAMES.length)?;
 
         // 6. If targetHasLength is true, then
@@ -358,7 +395,7 @@ impl FunctionPrototype {
                     assert!(!target_length_as_int.is_infinite());
 
                     // 3. Let argCount be the number of elements in args.
-                    let arg_count = vm.argument_count().saturating_sub(1);
+                    let arg_count = arguments.len();
 
                     // 4. Set L to max(targetLenAsInt - argCount, 0).
                     length = (target_length_as_int - arg_count as f64).max(0.0);
@@ -375,8 +412,13 @@ impl FunctionPrototype {
         }
 
         // 8. Let targetName be ? Get(Target, "name").
-        let target_name = match own_data_property_value(vm, &target, &NAMES.name) {
+        let own_name = match own_length_and_name {
+            Some((_, name)) => Some(name),
+            None => own_data_property_value(vm, &target, &NAMES.name),
+        };
+        let target_name = match own_name {
             Some(name) => name,
+            // NB: Binding that may not run code read the name above.
             None => target.get(vm, &NAMES.name)?,
         };
 
@@ -387,15 +429,15 @@ impl FunctionPrototype {
                 // OPTIMIZATION: F is not a native function, and targetName is a String by now, so SetFunctionName sets its
                 //               "name" to the string-concatenation of "bound", a space and targetName.
                 let target_name = target_name.is_string().then(|| target_name.as_string());
-                let target_name_length = target_name.map_or(0, |name| name.length_in_utf16_code_units());
-                let mut builder = Utf16StringBuilder::with_capacity("bound ".len() + target_name_length);
-                builder.append_ascii("bound ");
-                if let Some(target_name) = target_name {
-                    builder.append(target_name.utf16_string_view());
-                }
+                let target_name = target_name
+                    .as_ref()
+                    .map_or(Utf16View::EMPTY, |name| name.utf16_string_view());
                 function.initialize_direct(
                     BOUND_FUNCTION_NAME_OFFSET,
-                    Value::from_string(PrimitiveString::create(vm, builder.to_utf16_string())),
+                    Value::from_string(PrimitiveString::create_from_views(
+                        vm,
+                        &[Utf16View::Ascii(b"bound "), target_name],
+                    )),
                 );
             }
             LengthAndNameSlots::Absent => {
@@ -413,7 +455,7 @@ impl FunctionPrototype {
         }
 
         // 11. Return F.
-        Ok(Value::from_object(function))
+        Ok(Some(function))
     }
 
     // 20.2.3.3 Function.prototype.call ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.call
@@ -454,39 +496,9 @@ impl FunctionPrototype {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"Function"]);
         }
 
-        let function = function_value.as_function();
-
-        // 2. If Type(func) is Object and func has a [[SourceText]] internal slot and func.[[SourceText]] is a sequence of Unicode code points and HostHasSourceTextAvailable(func) is true, then
-        if let Some(ecma_script_function_object) = as_ecmascript_function_object(function) {
-            // a. Return CodePointsToString(func.[[SourceText]]).
-            return Ok(Value::from_string(PrimitiveString::create(
-                vm,
-                ecma_script_function_object.source_text(),
-            )));
-        }
-
-        // 3. If func is a built-in function object, return an implementation-defined String source code representation of func. The representation must have the syntax of a NativeFunction. Additionally, if func has an [[InitialName]] internal slot and func.[[InitialName]] is a String, the portion of the returned String that would be matched by NativeFunctionAccessor[opt] PropertyName must be the value of func.[[InitialName]].
-        if let Some(native_function) = function.as_native_function() {
-            // NOTE: once we remove name(), the fallback here can simply be an empty string.
-            let name = native_function.initial_name().unwrap_or_else(|| native_function.name());
-            return Ok(Value::from_string(PrimitiveString::create(
-                vm,
-                concatenate(&[
-                    Utf16View::Ascii(b"function "),
-                    Utf16View::of_fly_string(&name),
-                    Utf16View::Ascii(vm.native_function_source_syntax().body()),
-                ]),
-            )));
-        }
-
-        // 4. If Type(func) is Object and IsCallable(func) is true, return an implementation-defined String source code representation of func. The representation must have the syntax of a NativeFunction.
-        // NOTE: ProxyObject, BoundFunction, WrappedFunction
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_string(source_text_of_function(
             vm,
-            concatenate(&[
-                Utf16View::Ascii(b"function "),
-                Utf16View::Ascii(vm.native_function_source_syntax().body()),
-            ]),
+            function_value.as_function(),
         )))
     }
 
@@ -498,13 +510,53 @@ impl FunctionPrototype {
     }
 }
 
-/// How many arguments apply(), bind(), call() and proxies copy onto the stack rather than into a rooted list.
+/// Steps 2 to 4 of Function.prototype.toString, for a function `function`, which run no code and cannot throw. JIT
+/// code calls them through a runtime helper.
+#[inline(always)]
+pub(crate) fn source_text_of_function(vm: &Vm, function: Gc<FunctionObject>) -> Gc<PrimitiveString> {
+    // 2. If Type(func) is Object and func has a [[SourceText]] internal slot and func.[[SourceText]] is a sequence of Unicode code points and HostHasSourceTextAvailable(func) is true, then
+    if let Some(ecma_script_function_object) = as_ecmascript_function_object(function) {
+        // a. Return CodePointsToString(func.[[SourceText]]).
+        return PrimitiveString::create(vm, ecma_script_function_object.source_text());
+    }
+
+    // 3. If func is a built-in function object, return an implementation-defined String source code representation of func. The representation must have the syntax of a NativeFunction. Additionally, if func has an [[InitialName]] internal slot and func.[[InitialName]] is a String, the portion of the returned String that would be matched by NativeFunctionAccessor[opt] PropertyName must be the value of func.[[InitialName]].
+    if let Some(native_function) = function.as_native_function() {
+        // NOTE: once we remove name(), the fallback here can simply be an empty string.
+        let name = native_function.initial_name().unwrap_or_else(|| native_function.name());
+        return PrimitiveString::create(
+            vm,
+            concatenate(&[
+                Utf16View::Ascii(b"function "),
+                Utf16View::of_fly_string(&name),
+                Utf16View::Ascii(vm.native_function_source_syntax().body()),
+            ]),
+        );
+    }
+
+    // 4. If Type(func) is Object and IsCallable(func) is true, return an implementation-defined String source code representation of func. The representation must have the syntax of a NativeFunction.
+    // NOTE: ProxyObject, BoundFunction, WrappedFunction
+    PrimitiveString::create(
+        vm,
+        concatenate(&[
+            Utf16View::Ascii(b"function "),
+            Utf16View::Ascii(vm.native_function_source_syntax().body()),
+        ]),
+    )
+}
+
+/// How many arguments bind(), call() and proxies copy onto the stack rather than into a rooted list.
 pub(crate) const STACK_ARGUMENT_CAPACITY: usize = 16;
 
 /// The value of an own data property of `object` named `property_key`, if [[GetOwnProperty]] of the object is the
-/// ordinary one for that key and finds such a property. Then HasOwnProperty is true and Get returns that value, and
-/// reading it runs no code.
+/// ordinary one for that key and finds such a property, or the object is an ECMAScript function that has not made its
+/// "length" or "name" yet. Then HasOwnProperty is true and Get returns that value, and reading it runs no code.
 fn own_data_property_value(vm: &Vm, object: &Object, property_key: &PropertyKey) -> Option<Value> {
+    if let Some(value) = as_ecmascript_function_object(object.as_gc())
+        .and_then(|function| function.lazy_length_or_name(vm, property_key))
+    {
+        return Some(value);
+    }
     if !object.has_ordinary_get_own_property_for(property_key) {
         return None;
     }

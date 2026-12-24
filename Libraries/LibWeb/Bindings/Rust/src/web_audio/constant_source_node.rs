@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::rendering::render_nodes::create_constant_source_render_node;
+use libweb_webaudio::rendering::render_nodes::create_constant_source_render_node;
 
 use super::audio_node::AnyAudioNode;
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
@@ -18,11 +18,12 @@ use super::audio_scheduled_source_node::AudioScheduledSourceNode;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 
 // https://webaudio.github.io/web-audio-api/#ConstantSourceNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ConstantSourceNode {
     node: AudioScheduledSourceNode,
 
@@ -30,11 +31,7 @@ pub(crate) struct ConstantSourceNode {
     offset: Ref<AudioParam>,
 }
 
-impl Inherits<AudioScheduledSourceNode> for ConstantSourceNode {
-    fn parent(&self) -> &AudioScheduledSourceNode {
-        &self.node
-    }
-}
+inherits!(ConstantSourceNode, AudioScheduledSourceNode, node);
 
 impl Wrappable for ConstantSourceNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {

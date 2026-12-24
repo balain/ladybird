@@ -8,6 +8,7 @@
 #include <AK/Array.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
+#include <AK/GenericShorthands.h>
 #include <AK/Math.h>
 #include <LibGfx/ImageFormats/AVIFLoader.h>
 #include <LibGfx/ImageFormats/ExifOrientedBitmap.h>
@@ -217,6 +218,11 @@ size_t AVIFImageDecoderPlugin::first_animated_frame_index()
     return 0;
 }
 
+bool AVIFImageDecoderPlugin::header_tells_still_image()
+{
+    return !is_animated();
+}
+
 ErrorOr<ImageFrameDescriptor> AVIFImageDecoderPlugin::frame(size_t index, Optional<IntSize>)
 {
     if (index >= frame_count())
@@ -234,6 +240,23 @@ int AVIFImageDecoderPlugin::frame_duration(size_t index)
     if (avifDecoderNthImageTiming(m_context->decoder, index, &timing) != AVIF_RESULT_OK)
         return 0;
     return frame_duration_in_milliseconds(*m_context, timing.duration);
+}
+
+ErrorOr<Optional<Media::CodingIndependentCodePoints>> AVIFImageDecoderPlugin::cicp()
+{
+    if (!m_context->icc_data.is_empty())
+        return OptionalNone {};
+    auto const& image = *m_context->decoder->image;
+    auto transfer = Media::transfer_characteristics_from_code_point(image.transferCharacteristics);
+    if (!first_is_one_of(transfer, Media::TransferCharacteristics::SMPTE2084, Media::TransferCharacteristics::HLG))
+        return OptionalNone {};
+    // avifImageYUVToRGB() has already applied the matrix and expanded the range.
+    return Media::CodingIndependentCodePoints {
+        Media::color_primaries_from_code_point(image.colorPrimaries),
+        transfer,
+        Media::MatrixCoefficients::Identity,
+        Media::VideoFullRangeFlag::Full,
+    };
 }
 
 ErrorOr<Optional<ReadonlyBytes>> AVIFImageDecoderPlugin::icc_data()

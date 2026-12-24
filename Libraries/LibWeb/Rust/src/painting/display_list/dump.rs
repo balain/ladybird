@@ -21,8 +21,11 @@ use super::nested_records::{
 use super::record_fields::visit_command_fields;
 use super::recorder::{RecordNotes, RecordOrigin};
 use super::storage::{ChunkIndexInList, DisplayListStorage};
+use crate::css::style::tree::StyleNodeID;
+use crate::dom::entry_node::EntryHost;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
+use crate::painting::drawn_image::DrawnImage;
 use crate::painting::dump::{push_affine_transform, push_float_rect};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::vector_image_records::display_list_holding_vector_image_records;
@@ -35,8 +38,6 @@ use libgfx_rust::{FloatPoint, FloatRect, IntRect, IntSize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt::Write;
-
-crate::stage::main_thread_ffi_entries!();
 
 /// What the display list dump prints besides what it always does.
 #[derive(Clone, Copy)]
@@ -68,21 +69,14 @@ pub struct FfiDisplayListDumpOptions {
 pub struct FfiPaintingDumpCallbacks {
     context: *mut c_void,
     append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
-    /// Describes the font, a `Gfx::Font`, by its family, pixel size and weight.
-    describe_font: extern "C" fn(context: *mut c_void, font: *const c_void, description_sink: *mut c_void),
     gain_map_size: extern "C" fn(context: *mut c_void, image_frame: *const c_void, size: &mut IntSize),
 }
 
 impl FfiPaintingDumpCallbacks {
-    fn describe_font(&self, _: &MainThread, font: &libgfx_rust::font::FontHandle) -> String {
-        let mut description = Vec::new();
-        // The C++ host fills the description sink synchronously through the exported push function, and the handle
-        // keeps the font alive for the call.
-        (self.describe_font)(self.context, font.as_raw(), (&raw mut description).cast());
-        String::from_utf8_lossy(&description).into_owned()
-    }
-
-    fn gain_map_size(&self, _: &MainThread, frame: &libgfx_rust::image_frame::ImageFrameHandle) -> Option<IntSize> {
+    fn gain_map_size(&self, _: &MainThread, image: &DrawnImage) -> Option<IntSize> {
+        let DrawnImage::Frame(frame) = image else {
+            return None;
+        };
         let mut size = IntSize::default();
         (self.gain_map_size)(self.context, frame.as_raw(), &mut size);
         (!size.is_empty()).then_some(size)
@@ -92,6 +86,17 @@ impl FfiPaintingDumpCallbacks {
         // The C++ sink copies the completed dump synchronously.
         (self.append_text)(self.context, text.as_ptr(), text.len());
     }
+}
+
+/// The family, pixel size and weight of the font.
+fn describe_font(font: &libgfx_rust::font::FontHandle) -> String {
+    let facts = font.facts();
+    format!(
+        "{} {}px {}",
+        String::from_utf16_lossy(&font.typeface().facts().family.to_utf16()),
+        ak::float_format::format_f32(facts.pixel_size),
+        facts.style.weight
+    )
 }
 
 struct VisualContextNodeOwners {
@@ -138,62 +143,43 @@ impl VisualContextNodeOwners {
     }
 }
 
-/// Hands `append_line` each animation the compositor runs for the document of `host`, in the order the tree holds
-/// them: the property it animates (0 for opacity, 1 for background color, 2 for filter, 3 for transform) and the element
-/// of the box owning the node it drives, or zero. Answers, in bit 0, whether the animations share one timing anchor and,
-/// in bit 1, whether every one drives a live node.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append_line` must return before the next call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_dump_compositor_animations(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    viewport: NodeSlotId,
-    context: *mut c_void,
-    append_line: unsafe extern "C" fn(*mut c_void, u8, u32),
-) -> u8 {
+/// The animations the compositor runs for a document.
+pub(crate) struct CompositorAnimations {
+    /// Each animation in the order the tree holds them: the property it animates, and the element of the box owning the
+    /// node it drives, if any.
+    pub(crate) animations: Vec<(&'static str, Option<StyleNodeID>)>,
+    pub(crate) share_timing_anchor: bool,
+    pub(crate) target_valid_nodes: bool,
+}
+
+/// The animations the compositor runs for the document of `arena`, if it has a visual context tree.
+pub(crate) fn compositor_animations(arena: &LayoutNodeArena) -> Option<CompositorAnimations> {
     use crate::painting::host::FfiVisualAnimationTargetKind;
-    let (lines, flags) = crate::painting::ffi::read_arena(host, read, viewport, |arena, viewport| {
-        let Some(tree) = arena.paint_state().visual_context.tree.clone() else {
-            return (Vec::new(), 3);
-        };
-        let owners = VisualContextNodeOwners::collect(arena, viewport);
-        let lines = tree
-            .visual_animations()
-            .iter()
-            .map(|animation| {
-                let kind = match animation.target_kind {
-                    FfiVisualAnimationTargetKind::Opacity => 0,
-                    FfiVisualAnimationTargetKind::BackgroundColor => 1,
-                    FfiVisualAnimationTargetKind::Filter => 2,
-                    FfiVisualAnimationTargetKind::Transform => 3,
-                };
-                let slot_kind = match animation.target_kind {
-                    FfiVisualAnimationTargetKind::Transform => SlotKind::Spatial,
-                    _ => SlotKind::Effect,
-                };
-                let element = animation
-                    .node_indices
-                    .first()
-                    .and_then(|&index| owners.owner(slot_kind, index))
-                    .and_then(|slot| arena.node_style_node(slot))
-                    .map_or(0, |element| element.raw());
-                (kind, element)
-            })
-            .collect::<Vec<_>>();
-        (
-            lines,
-            u8::from(tree.visual_animations_share_timing_anchor())
-                | (u8::from(tree.visual_animations_target_valid_nodes()) << 1),
-        )
-    });
-    for (kind, element) in lines {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { append_line(context, kind, element) };
-    }
-    flags
+    let tree = arena.paint_state().visual_context.tree.clone()?;
+    let owners = VisualContextNodeOwners::collect(arena, arena.bound_viewport_row());
+    let animations = tree
+        .visual_animations()
+        .iter()
+        .map(|animation| {
+            let (property, slot_kind) = match animation.target_kind {
+                FfiVisualAnimationTargetKind::Opacity => ("opacity", SlotKind::Effect),
+                FfiVisualAnimationTargetKind::BackgroundColor => ("background-color", SlotKind::Effect),
+                FfiVisualAnimationTargetKind::Filter => ("filter", SlotKind::Effect),
+                FfiVisualAnimationTargetKind::Transform => ("transform", SlotKind::Spatial),
+            };
+            let element = animation
+                .node_indices
+                .first()
+                .and_then(|&index| owners.owner(slot_kind, index))
+                .and_then(|slot| arena.node_style_node(slot));
+            (property, element)
+        })
+        .collect();
+    Some(CompositorAnimations {
+        animations,
+        share_timing_anchor: tree.visual_animations_share_timing_anchor(),
+        target_valid_nodes: tree.visual_animations_target_valid_nodes(),
+    })
 }
 
 /// What describing the owners of nodes of the visual context tree asks the document. The fields are private: the
@@ -229,7 +215,7 @@ impl FfiVisualContextNodeOwnerCallbacks {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     spatial_node_indices: *const u32,
@@ -238,10 +224,8 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     effect_node_count: usize,
     callbacks: FfiVisualContextNodeOwnerCallbacks,
 ) -> u64 {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, host) = host.enter();
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     // SAFETY: As above.
     let Some(visual_context_tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
         return 0;
@@ -270,7 +254,7 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     });
     for (position, owner) in live_owners.into_iter().enumerate() {
         if let Some(owner) = owner {
-            let description = crate::dom::box_description::describe_box(&mut main_thread, document, host, read, owner);
+            let description = crate::dom::box_description::describe_box(&main_thread, document, host, read, owner);
             callbacks.take_owner(&main_thread, &description, position);
         }
     }
@@ -289,13 +273,14 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_dump(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     device_viewport_rect: IntRect,
     options: FfiDisplayListDumpOptions,
     callbacks: FfiPaintingDumpCallbacks,
 ) {
+    let (mut main_thread, host) = host.enter();
     let options = if options.jsonl {
         FfiDisplayListDumpOptions {
             owners: true,
@@ -308,10 +293,7 @@ pub unsafe extern "C" fn painting_dump(
     } else {
         options
     };
-    // SAFETY: Guaranteed by the entry point's contract.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     // SAFETY: As above.
     let published_visual_context_tree = unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }
         .expect("a document with a committed viewport box has a visual context tree");
@@ -348,15 +330,15 @@ pub unsafe extern "C" fn painting_dump(
         .unwrap_or_default();
     let resources = recording.resources.with_vector_image_resources();
     let gain_map_sizes: HashMap<u64, IntSize> = resources
-        .image_frames
+        .images
         .iter()
-        .filter_map(|(id, frame)| Some((*id, callbacks.gain_map_size(&main_thread, frame)?)))
+        .filter_map(|(id, image)| Some((*id, callbacks.gain_map_size(&main_thread, image)?)))
         .collect();
     let font_descriptions = options.fonts.then(|| {
         resources
             .fonts
             .iter()
-            .map(|(id, font)| (*id, callbacks.describe_font(&main_thread, font)))
+            .map(|(id, font)| (*id, describe_font(font)))
             .collect::<HashMap<_, _>>()
     });
     let mut names = if options.raw_node_indices {
@@ -391,7 +373,7 @@ pub unsafe extern "C" fn painting_dump(
     let nodes = visual_context_tree.reachable_nodes_in_print_order(display_list.runs(), &mut names, |kind, index| {
         let owner = owners.owner(kind, index)?;
         Some(crate::dom::box_description::describe_box(
-            &mut main_thread,
+            &main_thread,
             document,
             host,
             read,
@@ -465,34 +447,6 @@ pub unsafe extern "C" fn painting_dump(
     };
     records.dump_top_level_commands_with_their_layers(&display_list, &planned_layers);
     callbacks.append_text(&main_thread, &output);
-}
-
-/// Hands `append_text` what changed from the JSON Lines dump `previous`, if there is one, to the JSON Lines dump
-/// `current` of the display list of the same document.
-///
-/// # Safety
-///
-/// `previous` must point to `previous_length` readable bytes where `has_previous` is set, and `current` to
-/// `current_length`; `append_text` copies the report synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn painting_dump_changes(
-    previous: *const u8,
-    previous_length: usize,
-    has_previous: bool,
-    current: *const u8,
-    current_length: usize,
-    context: *mut c_void,
-    append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
-) {
-    // SAFETY: Guaranteed by the caller.
-    let previous = has_previous.then(|| unsafe { ak::slice_from_raw_parts(previous, previous_length) });
-    // SAFETY: Guaranteed by the caller.
-    let current = unsafe { ak::slice_from_raw_parts(current, current_length) };
-    let report = super::dump_changes::display_list_dump_changes(
-        previous.map(|previous| String::from_utf8_lossy(previous)).as_deref(),
-        &String::from_utf8_lossy(current),
-    );
-    append_text(context, report.as_ptr(), report.len());
 }
 
 fn push_indent(output: &mut String, indent: usize) {

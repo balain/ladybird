@@ -5,9 +5,9 @@
  */
 
 use super::super::super::*;
+use super::ScopeSheets;
 
 #[derive(Clone)]
-
 struct SheetOccurrence {
     identity: u64,
     sheet: SheetID,
@@ -17,7 +17,8 @@ struct SheetOccurrence {
 #[derive(Clone, Default)]
 pub(in crate::css::style) struct ScopeSheetOccurrences {
     occurrences: Vec<SheetOccurrence>,
-    published: Vec<SheetID>,
+    published: ScopeSheets,
+    highest_identity: u64,
 }
 
 impl StyleEngine {
@@ -29,20 +30,32 @@ impl StyleEngine {
         before: u64,
         conditions_hold: bool,
     ) {
-        let entries = &mut self.host.sheet_occurrences.entry(scope).or_default().occurrences;
-        entries.retain(|entry| entry.identity != identity);
-        let position = entries
-            .iter()
-            .position(|entry| entry.identity == before)
-            .unwrap_or(entries.len());
-        entries.insert(
-            position,
-            SheetOccurrence {
-                identity,
-                sheet,
-                conditions_hold,
-            },
-        );
+        debug_assert_ne!(identity, 0);
+        let state = self.host.sheet_occurrences.entry(scope).or_default();
+        let entry = SheetOccurrence {
+            identity,
+            sheet,
+            conditions_hold,
+        };
+        // A replacement can inherit an identity. Only a new maximum rules out a move or replacement.
+        let is_new = identity > state.highest_identity;
+        state.highest_identity = state.highest_identity.max(identity);
+        if is_new && before == 0 {
+            state.occurrences.push(entry);
+            // The last active occurrence wins. Keep even redundant copies for later
+            // removals and condition changes.
+            if !conditions_hold || state.published.last() == Some(&sheet) {
+                return;
+            }
+        } else {
+            let entries = &mut state.occurrences;
+            entries.retain(|entry| entry.identity != identity);
+            let position = entries
+                .iter()
+                .position(|entry| entry.identity == before)
+                .unwrap_or(entries.len());
+            entries.insert(position, entry);
+        }
         self.publish_sheet_occurrences(scope);
     }
 
@@ -78,7 +91,7 @@ impl StyleEngine {
     fn publish_sheet_occurrences(&mut self, scope: TreeScopeID) {
         let state = self.host.sheet_occurrences.get_mut(&scope).unwrap();
         // A shadow tree often has just one or two active sheets. The last occurrence wins.
-        let mut active = Vec::new();
+        let mut active = ScopeSheets::new();
         let mut seen = (state.occurrences.len() > 8).then(HashSet::default);
         for entry in state.occurrences.iter().rev().filter(|entry| entry.conditions_hold) {
             let first = match &mut seen {
@@ -104,14 +117,14 @@ impl StyleEngine {
             return;
         }
 
-        if self.current_sheets_in_scope(scope) == old {
+        if self.current_sheets_in_scope(scope) == old.as_slice() {
             self.stage_sheets_in_scope(scope, active);
             return;
         }
 
         let old_set: HashSet<_> = old.iter().copied().collect();
         // Preserve legacy attachments, including the document's user and user-agent sheets.
-        let mut sheets: Vec<_> = self
+        let mut sheets: ScopeSheets = self
             .current_sheets_in_scope(scope)
             .iter()
             .copied()
@@ -151,6 +164,62 @@ mod tests {
         assert_eq!(engine.current_sheets_in_scope(scope), &[other, shared]);
         engine.attach_sheet_occurrence(shared, scope, 1, 2, true);
         assert_eq!(engine.current_sheets_in_scope(scope), &[shared, other]);
+    }
+
+    #[test]
+    fn appended_copies_can_later_be_moved_or_disabled() {
+        let mut engine = StyleEngine::new();
+        let scope = TreeScopeID::DOCUMENT;
+        let first = engine.add_sheet(CascadeOrigin::Author);
+        let last = engine.add_sheet(CascadeOrigin::Author);
+        engine.attach_sheet_occurrence(first, scope, 1, 0, true);
+        engine.attach_sheet_occurrence(last, scope, 2, 0, true);
+        engine.attach_sheet_occurrence(first, scope, 3, 0, false);
+        engine.attach_sheet_occurrence(last, scope, 4, 0, true);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first, last]);
+
+        engine.set_sheet_occurrence_conditions(scope, 3, true);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first, last]);
+        engine.set_sheet_occurrence_conditions(scope, 4, false);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[last, first]);
+
+        engine.attach_sheet_occurrence(last, scope, 2, 0, true);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first, last]);
+        engine.detach_sheet_occurrence(scope, 2);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first]);
+        engine.set_sheet_occurrence_conditions(scope, 4, true);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first, last]);
+
+        // Replacing the highest identity must remove its previous sheet.
+        engine.attach_sheet_occurrence(first, scope, 4, 0, true);
+        assert_eq!(engine.current_sheets_in_scope(scope), &[first]);
+    }
+
+    #[test]
+    fn the_last_occurrence_wins_as_a_scope_gains_and_loses_sheets() {
+        let mut engine = StyleEngine::new();
+        let scope = TreeScopeID(1);
+        let sheets: [SheetID; 10] = std::array::from_fn(|_| engine.add_sheet(CascadeOrigin::Author));
+        for (index, &sheet) in sheets.iter().enumerate() {
+            engine.attach_sheet_occurrence(sheet, scope, index as u64 + 1, 0, true);
+        }
+        engine.commit_staged_program();
+        assert_eq!(engine.rules.sheets_in_scope(scope), &sheets);
+
+        engine.attach_sheet_occurrence(sheets[0], scope, 11, 0, true);
+        for id in 3..=10 {
+            engine.set_sheet_occurrence_conditions(scope, id, false);
+        }
+        engine.commit_staged_program();
+        assert_eq!(engine.rules.sheets_in_scope(scope), &[sheets[1], sheets[0]]);
+
+        engine.detach_sheet_occurrence(scope, 11);
+        assert_eq!(engine.current_sheets_in_scope(scope), &sheets[..2]);
+        for id in 3..=10 {
+            engine.set_sheet_occurrence_conditions(scope, id, true);
+        }
+        engine.commit_staged_program();
+        assert_eq!(engine.rules.sheets_in_scope(scope), &sheets);
     }
 
     #[test]

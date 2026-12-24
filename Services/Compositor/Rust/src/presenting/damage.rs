@@ -23,8 +23,8 @@ pub struct PaintedFrame {
     pub layers: PaintedLayers,
     pub viewport_size: IntSize,
     pub raster_size: IntSize,
+    pub page_generation: u64,
     allows_lcd_text: bool,
-    pub tiles_were_dropped_while_hidden: bool,
 }
 
 impl PaintedFrame {
@@ -110,11 +110,15 @@ pub struct FrameDamage {
 }
 
 impl ContextPresenting {
-    /// The live content of the context as it is now, with the canvases that the list draws.
+    /// The live content of the context as it is now, with the canvases and the videos that the list draws.
     pub(super) fn live_content(&self, env: &PresentingEnvironment<'_>, frame: &FrameToPaint<'_>) -> LiveContent {
         let summary = frame.display_list.storage().summary();
-        env.raster
-            .live_content(env.context_id, &summary.canvas_ids, &summary.video_sink_handles)
+        env.raster.live_content(
+            env.web_content_client_id,
+            env.context_id,
+            &summary.canvas_ids,
+            &summary.video_sink_handles,
+        )
     }
 
     /// Remembers a frame that is painted, or that shows nothing new: what it draws, and what it did with its layers.
@@ -122,6 +126,7 @@ impl ContextPresenting {
         &mut self,
         env: &PresentingEnvironment<'_>,
         viewport_rect: IntRect,
+        page_generation: u64,
         display_list: &Rc<DisplayList>,
         frame_inputs: FrameInputs,
         layer_update: LayerUpdate,
@@ -134,8 +139,8 @@ impl ContextPresenting {
             layers,
             viewport_size: super::size_of(viewport_rect),
             raster_size: self.raster_size(),
+            page_generation,
             allows_lcd_text,
-            tiles_were_dropped_while_hidden: false,
         });
     }
 
@@ -167,13 +172,14 @@ impl ContextPresenting {
         live_content: &LiveContent,
         tile_keying_attempt: &mut TileKeyingAttempt<'_>,
     ) -> Option<FrameDamage> {
+        self.layers.tiles.keep_system_from_purging_surfaces();
         let viewport_size = IntSize {
             width: pending_frame.viewport_rect.width,
             height: pending_frame.viewport_rect.height,
         };
         let viewport_rect = rect_of_size(viewport_size);
         let raster_rect = self.raster_rect();
-        let allows_lcd_text = self.allows_lcd_text(frame.frame_inputs);
+        let allows_lcd_text = self.allows_lcd_text(env, frame.frame_inputs);
         let repaints_store_in_full = self.repaints_store_in_full(viewport_size, frame.display_list, allows_lcd_text);
         let (layer_update, stale_rect) = self.layer_update_for(
             env,

@@ -6,22 +6,25 @@
 
 #pragma once
 
+#include <AK/Badge.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/Vector.h>
+#include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
-#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/PageCoverHold.h>
 
 namespace WebView {
 
@@ -82,11 +85,10 @@ public:
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
 
-    // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
-    // The iframe referrer policy that the process hosting the document creates its internal ancestor origin objects
-    // list with. Processes that host a descendant of the document but not the document itself rebuild the list from it.
-    Web::ReferrerPolicy::ReferrerPolicy iframe_referrer_policy() const { return m_iframe_referrer_policy; }
-    void set_iframe_referrer_policy(Web::ReferrerPolicy::ReferrerPolicy policy) { m_iframe_referrer_policy = policy; }
+    // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+    Vector<URL::Origin> const& internal_ancestor_origin_objects_list() const { return m_internal_ancestor_origin_objects_list; }
+    void set_internal_ancestor_origin_objects_list(Vector<URL::Origin> list) { m_internal_ancestor_origin_objects_list = move(list); }
+    Web::DOM::ContainerDocumentOrigins origins_as_container_document() const { return { m_origin, m_internal_ancestor_origin_objects_list }; }
 
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
@@ -136,7 +138,15 @@ public:
     RefPtr<PartitionedRequestServerClient> const& navigation_client() const { return m_navigation_client; }
     void set_navigation_client(RefPtr<PartitionedRequestServerClient>);
 
+    void set_page_cover_hold(RefPtr<PageCoverHold> hold) { m_page_cover_hold = move(hold); }
+
     bool is_top_level() const;
+
+    // The navigable whose active document this is, or which this is awaiting activation in, or null.
+    CanonicalNavigable* navigable() const;
+    void set_navigable(Badge<CanonicalNavigable>, CanonicalNavigable*);
+
+    URL::Origin site_for_cookies() const;
 
     // Whether this top-level document may be hosted by one process with the tabs of its origin. A cross-origin isolated
     // document may not. Other opener policies only keep cross-origin windows away.
@@ -178,6 +188,7 @@ private:
     Vector<URL::URL> m_favicon_redirect_sources;
     URL::Origin m_origin;
     NonnullRefPtr<CanonicalBrowsingContext> m_browsing_context;
+    WeakPtr<CanonicalNavigable> m_navigable;
     NonnullRefPtr<CanonicalWindow> m_relevant_global_object;
     Web::HTML::SandboxingFlagSet m_active_sandboxing_flag_set {};
     IsInitialAboutBlank m_is_initial_about_blank { IsInitialAboutBlank::No };
@@ -185,7 +196,7 @@ private:
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
-    Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
+    Vector<URL::Origin> m_internal_ancestor_origin_objects_list;
     bool m_completely_loaded { false };
     bool m_has_dispatched_dom_content_loaded { false };
     bool m_extensions_were_told_of_completion { false };
@@ -200,6 +211,7 @@ private:
     Optional<HashTable<u64>> m_extensions_with_content_scripts;
     RefPtr<WebContentPage> m_host;
     RefPtr<PartitionedRequestServerClient> m_navigation_client;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 }

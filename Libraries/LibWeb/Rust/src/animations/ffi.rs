@@ -782,7 +782,7 @@ unsafe fn set_effect_keyframes(effect: &EffectHandle, keyframes: *const c_void) 
         return false;
     }
     let keyframes = keyframes.cast::<KeyframeSet>();
-    let current = effect.borrow().keyframes().map_or(std::ptr::null(), Arc::as_ptr);
+    let current = effect.borrow().given_keyframes().map_or(std::ptr::null(), Arc::as_ptr);
     if std::ptr::eq(current, keyframes) {
         return false;
     }
@@ -2700,32 +2700,6 @@ fn cancel_taken_animations(
     }
 }
 
-/// The bytes the lists of the animations of an element hold, with the records of the animations associated with it and
-/// of their effects, and the keyframe sets those run that `first_counted` with `context` answers are counted here first.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_element_animations_record_memory_size(
-    animations: &ElementAnimations,
-    first_counted: unsafe extern "C" fn(context: *mut c_void, set: *const KeyframeSet) -> bool,
-    context: *mut c_void,
-) -> usize {
-    let mut bytes = animations.memory_size();
-    for animation in animations.associated() {
-        bytes += animation.memory_size();
-        let Some(effect) = animation.borrow().effect().cloned() else {
-            continue;
-        };
-        bytes += effect.memory_size();
-        let keyframes = effect.borrow().keyframes().cloned();
-        // SAFETY: The host only notes the address of the set.
-        if let Some(keyframes) = keyframes
-            && unsafe { first_counted(context, Arc::as_ptr(&keyframes)) }
-        {
-            bytes += crate::heap_size::ARC_HEADER_BYTES + size_of::<KeyframeSet>() + keyframes.heap_size();
-        }
-    }
-    bytes
-}
-
 /// Forgets the descriptions of the effects of the element `animations` belongs to that the host published to the style
 /// engine, as the element's identity in the engine changes.
 #[unsafe(no_mangle)]
@@ -2806,7 +2780,7 @@ pub fn element_node_document(element: NonNull<c_void>) -> NonNull<c_void> {
 
 /// Whether the host's `DOM::Document` `document`, which something the caller holds keeps alive, is an active document.
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#active-document
-pub(super) fn document_is_active(document: NonNull<c_void>) -> bool {
+pub(crate) fn document_is_active(document: NonNull<c_void>) -> bool {
     // SAFETY: Guaranteed by the caller, and the host only reads the document.
     unsafe { ladybird_animations_document_is_active(document) }
 }

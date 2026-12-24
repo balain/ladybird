@@ -115,7 +115,7 @@ void request_permission_with_user_prompt(Web::Permissions::PermissionName name, 
         on_decided->function()(current_state);
     });
 
-    window->page().request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), device_is_named == DeviceIsNamed::Yes, settle);
+    window->page().client().page_did_request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), device_is_named == DeviceIsNamed::Yes, settle);
 }
 
 // https://w3c.github.io/permissions/#dfn-permission-state
@@ -154,13 +154,12 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
         return entry.release_value().state;
 
     // 8. Return the PermissionState enum value that represents the permission state of feature, taking into account any permission state constraints for descriptor's name.
-    auto& page = settings_object.page();
-    return permission_state_from(PermissionStore::the().state_for(feature, key, page));
+    return permission_state_from(PermissionStore::the().state_for(feature, key, settings_object));
 }
 
 extern "C" {
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject*, u8 name);
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, GC::Cell* cell, void (*steps)(void*, u8));
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, DeviceIsNamed, GC::Cell* cell, void (*steps)(void*, u8));
 }
 
 static_assert(to_underlying(Web::Permissions::PermissionName::Camera) == 0);
@@ -176,11 +175,12 @@ u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject* setting
     return to_underlying(permission_state(static_cast<Web::Permissions::PermissionName>(name), *settings));
 }
 
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, GC::Cell* cell, void (*steps)(void*, u8))
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, DeviceIsNamed device_is_named, GC::Cell* cell, void (*steps)(void*, u8))
 {
     request_permission_with_user_prompt(static_cast<Web::Permissions::PermissionName>(name), *settings, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, PermissionState state) {
         steps(cell.ptr(), to_underlying(state));
-    }));
+    }),
+        device_is_named);
 }
 
 }

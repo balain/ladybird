@@ -12,17 +12,15 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{
-    add_disposable_resource, call_function_object, dispose_resources, ordinary_create_from_constructor_of,
-};
+use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::{Completion, ThrowCompletionOr};
+use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
+use crate::runtime::disposable_resource_stack::DisposableResourceStack;
 use crate::runtime::disposable_stack::{DisposableStack, DisposableState};
 use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
@@ -102,7 +100,7 @@ impl DisposableStackPrototype {
         );
     }
 
-    // 12.3.3.1 DisposableStack.prototype.adopt( value, onDispose ), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype.adopt
+    // 27.3.3.1 DisposableStack.prototype.adopt ( value, onDispose ), https://tc39.es/ecma262/#sec-disposablestack.prototype.adopt
     fn adopt(vm: &Vm) -> ThrowCompletionOr<Value> {
         let value = vm.argument(0);
         let on_dispose = vm.argument(1);
@@ -131,8 +129,8 @@ impl DisposableStackPrototype {
             call_function_object(vm, on_dispose, Value::UNDEFINED, &[value])
         };
 
-        // 6. Let F be CreateBuiltinFunction(closure, 0, "", « »).
-        let function = NativeFunction::create(
+        // 6. Let func be CreateBuiltinFunction(closure, 0, "", « »).
+        let func = NativeFunction::create(
             vm,
             (value, on_dispose.as_function()),
             closure,
@@ -143,20 +141,23 @@ impl DisposableStackPrototype {
             None,
         );
 
-        // 7. Perform ? AddDisposableResource(disposableStack.[[DisposeCapability]], undefined, sync-dispose, F).
-        add_disposable_resource(
-            vm,
-            disposable_stack.dispose_capability(),
-            Value::UNDEFINED,
-            InitializeBindingHint::SyncDispose,
-            Some(function.as_function_object_gc()),
-        )?;
+        // 7. Perform ! AddDisposableResource(disposableStack.[[DisposableResourceStack]], undefined, sync-dispose, func).
+        disposable_stack
+            .disposable_resource_stack
+            .get()
+            .add_disposable_resource(
+                vm,
+                Value::UNDEFINED,
+                InitializeBindingHint::SyncDispose,
+                Some(func.as_function_object_gc()),
+            )
+            .must();
 
         // 8. Return value.
         Ok(value)
     }
 
-    // 12.3.3.2 DisposableStack.prototype.defer( onDispose ), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype.defer
+    // 27.3.3.3 DisposableStack.prototype.defer ( onDispose ), https://tc39.es/ecma262/#sec-disposablestack.prototype.defer
     fn defer(vm: &Vm) -> ThrowCompletionOr<Value> {
         let on_dispose = vm.argument(0);
 
@@ -178,20 +179,23 @@ impl DisposableStackPrototype {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&on_dispose]);
         }
 
-        // 5. Perform ? AddDisposableResource(disposableStack.[[DisposeCapability]], undefined, sync-dispose, onDispose).
-        add_disposable_resource(
-            vm,
-            disposable_stack.dispose_capability(),
-            Value::UNDEFINED,
-            InitializeBindingHint::SyncDispose,
-            Some(on_dispose.as_function()),
-        )?;
+        // 5. Perform ! AddDisposableResource(disposableStack.[[DisposableResourceStack]], undefined, sync-dispose, onDispose).
+        disposable_stack
+            .disposable_resource_stack
+            .get()
+            .add_disposable_resource(
+                vm,
+                Value::UNDEFINED,
+                InitializeBindingHint::SyncDispose,
+                Some(on_dispose.as_function()),
+            )
+            .must();
 
         // 6. Return undefined.
         Ok(Value::UNDEFINED)
     }
 
-    // 12.3.3.3 DisposableStack.prototype.dispose (), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype.dispose
+    // 27.3.3.4 DisposableStack.prototype.dispose ( ), https://tc39.es/ecma262/#sec-disposablestack.prototype.dispose
     fn dispose(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let disposableStack be the this value.
         // 2. Perform ? RequireInternalSlot(disposableStack, [[DisposableState]]).
@@ -205,13 +209,12 @@ impl DisposableStackPrototype {
         // 4. Set disposableStack.[[DisposableState]] to disposed.
         disposable_stack.set_disposed();
 
-        // 5. Return DisposeResources(disposableStack.[[DisposeCapability]], NormalCompletion(undefined)).
-        dispose_resources(
-            vm,
-            disposable_stack.dispose_capability(),
-            Completion::normal(Value::UNDEFINED),
-        )
-        .into_throw_completion_or()
+        // 5. Return ? DisposeResources(disposableStack.[[DisposableResourceStack]], NormalCompletion(undefined)).
+        disposable_stack
+            .disposable_resource_stack
+            .get()
+            .dispose_resources(vm, Completion::normal(Value::UNDEFINED))
+            .into_throw_completion_or()
     }
 
     // 12.3.3.4 get DisposableStack.prototype.disposed, https://tc39.es/proposal-explicit-resource-management/#sec-get-disposablestack.prototype.disposed
@@ -227,7 +230,7 @@ impl DisposableStackPrototype {
         ))
     }
 
-    // 12.3.3.5 DisposableStack.prototype.move(), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype.move
+    // 27.3.3.6 DisposableStack.prototype.move ( ), https://tc39.es/ecma262/#sec-disposablestack.prototype.move
     fn move_(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = current_realm(vm);
 
@@ -244,22 +247,24 @@ impl DisposableStackPrototype {
             );
         }
 
-        // 4. Let newDisposableStack be ? OrdinaryCreateFromConstructor(%DisposableStack%, "%DisposableStack.prototype%", « [[DisposableState]], [[DisposeCapability]] »).
+        // 4. Let newDisposableStack be OrdinaryObjectCreate(%DisposableStack.prototype%, « [[DisposableState]], [[DisposableResourceStack]] »).
         // 5. Set newDisposableStack.[[DisposableState]] to pending.
-        let new_disposable_stack = ordinary_create_from_constructor_of(
-            vm,
-            realm,
-            realm.intrinsics().disposable_stack_constructor(vm).upcast(),
-            Intrinsics::disposable_stack_prototype,
-            |defer_gc, prototype| DisposableStack::new(defer_gc, vm, realm, prototype),
-        )?;
+        // 6. Set newDisposableStack.[[DisposableResourceStack]] to disposableStack.[[DisposableResourceStack]].
+        let prototype = realm.intrinsics().disposable_stack_prototype(vm);
+        let new_disposable_stack = realm.create_object(vm, |defer_gc| {
+            DisposableStack::new(
+                defer_gc,
+                vm,
+                realm,
+                prototype,
+                disposable_stack.disposable_resource_stack.get(),
+            )
+        });
 
-        // 6. Set newDisposableStack.[[DisposeCapability]] to disposableStack.[[DisposeCapability]].
-        // 7. Set disposableStack.[[DisposeCapability]] to NewDisposeCapability().
-        // NB: The new stack's capability is a new one, so swapping the two capabilities performs both steps.
+        // 7. Set disposableStack.[[DisposableResourceStack]] to a new empty List.
         disposable_stack
-            .dispose_capability()
-            .swap(new_disposable_stack.dispose_capability());
+            .disposable_resource_stack
+            .set(DisposableResourceStack::create(vm));
 
         // 8. Set disposableStack.[[DisposableState]] to disposed.
         disposable_stack.set_disposed();
@@ -268,7 +273,7 @@ impl DisposableStackPrototype {
         Ok(Value::from_object(new_disposable_stack))
     }
 
-    // 12.3.3.6 DisposableStack.prototype.use( value ), https://tc39.es/proposal-explicit-resource-management/#sec-disposablestack.prototype.use
+    // 27.3.3.7 DisposableStack.prototype.use ( value ), https://tc39.es/ecma262/#sec-disposablestack.prototype.use
     fn use_(vm: &Vm) -> ThrowCompletionOr<Value> {
         let value = vm.argument(0);
 
@@ -285,14 +290,11 @@ impl DisposableStackPrototype {
             );
         }
 
-        // 4. Perform ? AddDisposableResource(disposableStack.[[DisposeCapability]], value, sync-dispose).
-        add_disposable_resource(
-            vm,
-            disposable_stack.dispose_capability(),
-            value,
-            InitializeBindingHint::SyncDispose,
-            None,
-        )?;
+        // 4. Perform ? AddDisposableResource(disposableStack.[[DisposableResourceStack]], value, sync-dispose).
+        disposable_stack
+            .disposable_resource_stack
+            .get()
+            .add_disposable_resource(vm, value, InitializeBindingHint::SyncDispose, None)?;
 
         // 5. Return value.
         Ok(value)

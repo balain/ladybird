@@ -7,15 +7,16 @@
 //! WindowClient, https://w3c.github.io/ServiceWorker/#windowclient
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Vm};
 use liburl_rust::url::{ExcludeFragment, Url};
 
-use crate::bindings::conversions::UsvString;
+use crate::bindings::conversions::{FrozenArray, UsvString, WorldArrays};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks, wrap,
+    Ref, Wrappable, allocate, inherits, with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::with_call_context;
@@ -24,13 +25,13 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::DocumentVisibilityState;
 use crate::service_worker::client::{Client, ServiceWorkerClientSnapshot};
 use crate::service_worker::service_worker_container::{
-    ServiceWorkerRequestKind, add_pending_request, parse_with_base, service_worker_client, take_pending_request,
+    PendingRequestRef, ServiceWorkerRequestKind, add_pending_request, parse_with_base, service_worker_client,
 };
 
 unsafe extern "C" {
     fn web_service_worker_navigate_client(
         settings_object: *mut c_void,
-        request_id: u64,
+        callback: NonNull<c_void>,
         client_id: ak::Span<'_, u8>,
         url: ak::Span<'_, u8>,
     );
@@ -49,6 +50,7 @@ fn matches_about_blank(url: &Url) -> bool {
 
 // https://w3c.github.io/ServiceWorker/#windowclient
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WindowClient {
     client: Client,
 
@@ -63,6 +65,7 @@ pub(crate) struct WindowClient {
     // A WindowClient object has an associated ancestor origins array.
     #[gc(untraced)]
     ancestor_origins: Vec<UsvString>,
+    ancestor_origins_arrays: WorldArrays,
 }
 
 impl Wrappable for WindowClient {
@@ -71,11 +74,7 @@ impl Wrappable for WindowClient {
     }
 }
 
-impl Inherits<Client> for WindowClient {
-    fn parent(&self) -> &Client {
-        &self.client
-    }
-}
+inherits!(WindowClient, Client, client);
 
 impl WindowClient {
     // https://w3c.github.io/ServiceWorker/#create-windowclient-algorithm
@@ -96,6 +95,7 @@ impl WindowClient {
                 .iter()
                 .map(|origin| UsvString::from_utf8(origin))
                 .collect(),
+            ancestor_origins_arrays: WorldArrays::default(),
         })
     }
 
@@ -112,9 +112,11 @@ impl WindowClient {
     }
 
     // https://w3c.github.io/ServiceWorker/#client-ancestororigins
-    pub(crate) fn ancestor_origins(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<UsvString>> {
-        // The ancestorOrigins getter steps are to return this's associated ancestor origins array.
-        Ok(self.ancestor_origins.clone())
+    pub(crate) fn ancestor_origins(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.ancestor_origins_arrays.get_or_create(cx, || {
+            // The ancestorOrigins getter steps are to return this's associated ancestor origins array.
+            FrozenArray::from_values(cx, self.ancestor_origins.clone())
+        })
     }
 
     // https://w3c.github.io/ServiceWorker/#client-navigate
@@ -158,7 +160,7 @@ impl WindowClient {
         // 5. Let serviceWorkerEventLoop be the current global object's event loop.
         // 6. Let promise be a new promise.
         let promise = StoredPromise::create(vm, realm);
-        let request_id = add_pending_request(vm, promise, ServiceWorkerRequestKind::ClientNavigate);
+        let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::ClientNavigate);
 
         // 7. Queue a task to run the following steps on this's associated service worker client's responsible event
         //    loop using the user interaction task source:
@@ -168,7 +170,7 @@ impl WindowClient {
         unsafe {
             web_service_worker_navigate_client(
                 settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
-                request_id,
+                callback.as_non_null().cast(),
                 ak::Span::new(client_id.as_bytes()),
                 ak::Span::new(url.serialize(ExcludeFragment::No).as_bytes()),
             );
@@ -204,10 +206,7 @@ impl EmbedderValue for ClientNavigationResult {
     const CLASS: &'static EmbedderClass<Self> = &CLIENT_NAVIGATION_RESULT_CLASS;
 }
 
-pub(crate) fn service_worker_client_navigated(vm: &Vm, request_id: u64, outcome: ClientNavigationOutcome) {
-    let Some((request, _root)) = take_pending_request(vm, request_id, ServiceWorkerRequestKind::ClientNavigate) else {
-        return;
-    };
+pub(crate) fn service_worker_client_navigated(vm: &Vm, request: PendingRequestRef, outcome: ClientNavigationOutcome) {
     let result = CLIENT_NAVIGATION_RESULT_CLASS.allocate(vm, |_| ClientNavigationResult {
         promise: request.promise,
         outcome,

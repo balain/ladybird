@@ -31,19 +31,19 @@ pub use allocator::{
     Allocator, AllocatorConfig, LocalFreeCells, SweepStats, rust_gc_allocator_allocate,
     rust_gc_allocator_allocate_destination, rust_gc_allocator_block_at, rust_gc_allocator_block_count,
     rust_gc_allocator_create, rust_gc_allocator_destroy, rust_gc_allocator_give_back_local_free_cells,
-    rust_gc_allocator_keep_cells_pinned, rust_gc_allocator_local_block, rust_gc_allocator_release_moved_cell,
-    rust_gc_allocator_start_sweep, rust_gc_allocator_sweep_next_block, rust_gc_allocator_sweep_pending_block,
+    rust_gc_allocator_keep_cells_pinned, rust_gc_allocator_local_block, rust_gc_allocator_prepare_for_marking,
+    rust_gc_allocator_release_moved_cells, rust_gc_allocator_start_sweep, rust_gc_allocator_sweep_next_block,
+    rust_gc_allocator_sweep_pending_block, rust_gc_allocator_try_resize_large_storage,
 };
-pub use block::{BlockDescriptor, rust_gc_block_descriptor_table};
+pub use block::{BlockDescriptor, rust_gc_block_descriptor_table, rust_gc_card_table};
 pub use block_pool::{
     BlockPool, rust_gc_block_pool_allocate_block, rust_gc_block_pool_block_count, rust_gc_block_pool_create,
     rust_gc_block_pool_deallocate_block, rust_gc_block_pool_destroy, rust_gc_block_pool_return_freed_blocks_to_system,
-    rust_gc_block_pool_returned_block_count, rust_gc_heap_region_committed_end, rust_gc_heap_region_init,
-    rust_gc_set_cold_block_age_in_milliseconds, rust_gc_wake_decommit_worker,
+    rust_gc_heap_region_committed_end, rust_gc_heap_region_init,
 };
 pub use compaction::{CompactionCandidate, CompactionSelection, rust_gc_compaction_select};
 pub use evacuation::{
-    CellMove, EvacuationLayout, EvacuationSet, PinReason, PinnedCells, RecordedSlotKind, rust_gc_evacuation_add_block,
+    EvacuationLayout, EvacuationSet, PinReason, PinnedCells, RecordedSlotKind, rust_gc_evacuation_add_block,
     rust_gc_evacuation_cells_to_move, rust_gc_evacuation_create, rust_gc_evacuation_destroy,
     rust_gc_evacuation_fix_up_slots, rust_gc_evacuation_forward_cells, rust_gc_evacuation_forwarding_address,
     rust_gc_evacuation_move_cells, rust_gc_evacuation_pin_reason, rust_gc_evacuation_record_slot,

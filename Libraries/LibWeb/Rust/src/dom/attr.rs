@@ -14,10 +14,11 @@
 //! before the header of its attribute list, which only the lists of elements that have a map have. So an element whose
 //! attribute is removed or replaced finds the Attr node to detach from it in Rust, where it has one.
 //!
-//! An Attr node keeps its name, its value and its element in an [`AttrCore`], which DOM::Attr embeds. The value it keeps
+//! An Attr node keeps its name, its value and its element in an [`AttrCore`]. The value it keeps
 //! is the attribute's while it has no element: an Attr node with an element reads its value from the element's
 //! attribute list, which is where the value changes.
 
+use crate::dom::entry_node::EntryNode;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 
@@ -45,7 +46,7 @@ use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The state of an Attr node beyond that of every node, which C++ embeds in DOM::Attr as its only storage of it.
+/// The state of an Attr node beyond that of every node.
 /// https://dom.spec.whatwg.org/#concept-attribute
 #[derive(Trace)]
 #[repr(C)]
@@ -286,23 +287,6 @@ fn replace_attribute_node(
     );
     attributes::release_qualified_name(main_thread, new_name);
     attributes::release_qualified_name(main_thread, old_name);
-}
-
-/// The value of the Attr node `attr`, whose reference passes to the caller, for DOM::Attr.
-/// https://dom.spec.whatwg.org/#concept-attribute-value
-///
-/// # Safety
-///
-/// `attr` must be a live Attr node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_attr_value(attr: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, attr) = unsafe { main_thread_and_node(attr) };
-    attr_value(
-        &mut main_thread,
-        attr.attr_core().expect("an Attr node has an Attr core"),
-    )
-    .into_raw()
 }
 
 /// The core of the Attr node `attr`.
@@ -552,20 +536,6 @@ pub(super) fn named_node_map_item(main_thread: &mut MainThread<'_>, element: Nod
     Some(ensure_attribute_node_at(main_thread, element, index))
 }
 
-/// The Attr node for the attribute at `index` of the element's attribute list, if it has one there, for DOM::Element.
-///
-/// # Safety
-///
-/// `element` must be a live element with a NamedNodeMap, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_named_node_map_item(element: &NodeCell, index: usize) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    let attr = named_node_map_item(&mut main_thread, element, index)?;
-    // SAFETY: The NamedNodeMap of the element holds the node.
-    Some(unsafe { &*core::ptr::from_ref(attr.cell()) })
-}
-
 /// Whether to remove the attribute that getting an attribute finds, as removing an attribute by name or by namespace
 /// and local name does, or to only get it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,14 +601,9 @@ pub(super) fn named_node_map_supported_property_names(
 
 /// Gives the attribute list of `element` a field for the element's NamedNodeMap, and answers it, laid out as a
 /// GC::Member<DOM::NamedNodeMap>, for C++ to store the map it makes in.
-///
-/// # Safety
-///
-/// `element` must be a live element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_ensure_attribute_map_slot(element: &NodeCell) -> NonNull<u32> {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_dom_element_ensure_attribute_map_slot(element: EntryNode<'_>) -> NonNull<u32> {
+    let (_, element) = element.enter();
     let slot = element
         .element_core()
         .expect("only an element has a NamedNodeMap")

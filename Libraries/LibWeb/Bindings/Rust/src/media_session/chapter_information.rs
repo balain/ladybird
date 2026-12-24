@@ -7,12 +7,13 @@
 //! ChapterInformation, https://w3c.github.io/mediasession/#chapterinformation
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Value, Vm};
+use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::media_session::media_metadata::{MediaImage, WorldArrays, convert_artwork, frozen_array_of_images};
+use crate::media_session::media_metadata::{MediaImage, convert_artwork, frozen_array_of_images};
 
 // https://w3c.github.io/mediasession/#dictdef-chapterinformationinit
 pub(crate) struct ChapterInformationInit {
@@ -77,11 +78,9 @@ impl ChapterInformation {
     }
 
     // https://w3c.github.io/mediasession/#dom-chapterinformation-artwork
-    pub(crate) fn artwork<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
+    pub(crate) fn artwork(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
         // On getting, it MUST return the ChapterInformation's artwork images.
-        let array = self
-            .artwork_arrays
-            .get_or_create(cx, |cx| frozen_array_of_images(cx, &self.artwork_images, false));
-        Ok(Value::from_object(array).to_world_value(cx))
+        self.artwork_arrays
+            .get_or_create(cx, || Ok(frozen_array_of_images(cx, &self.artwork_images, false)))
     }
 }

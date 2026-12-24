@@ -13,7 +13,10 @@
 #include <CameraServer/CaptureSession.h>
 #include <LibCamera/CameraClientEndpoint.h>
 #include <LibCamera/CameraServerEndpoint.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionFromClient.h>
+
+class PictureFeedServerEndpoint;
 
 namespace CameraServer {
 
@@ -49,9 +52,10 @@ private:
     virtual void die() override;
 
     virtual void watch_devices() override;
-    virtual void create_capture_stream(u64 stream_id, ByteString device_id, u64 page_label, Camera::StreamRequest request) override;
+    using CreationReply = IPC::Reply<Optional<Camera::CaptureFailure>, u32, u32, u32>;
+    virtual void create_capture_stream(u64 stream_id, ByteString device_id, u64 page_label, Camera::StreamRequest request, CreationReply) override;
+    virtual void attach_capture_stream_reader(u64 stream_id, IPC::ChannelEnd<PictureFeedServerEndpoint>) override;
     virtual void destroy_capture_stream(u64 stream_id) override;
-    virtual void release_frame(u64 stream_id, u32 buffer_index) override;
 
     // No session while the Browser is being asked.
     struct Stream {
@@ -59,9 +63,8 @@ private:
         u64 generation { 0 };
         u64 page_label { 0 };
         bool may_capture { false };
-        // Whether the client has been told the camera is open.
-        bool is_open { false };
-        RefPtr<CaptureSession> session;
+        Optional<CreationReply> creation_reply;
+        OwnPtr<CaptureSession> session;
         OwnPtr<CameraStream> camera;
     };
 

@@ -1,0 +1,27 @@
+#include <LibIPC/File.h>
+#include <LibScreenCapture/ScreenCaptureTypes.h>
+
+variant ScreenCapture::SelectionResult { Source ScreenCapture::SourceDescription, Failure ScreenCapture::SelectionFailure }
+
+endpoint ScreenCaptureServerControl
+{
+    // The server serves one renderer, which this connects.
+    connect_new_client(IPC::ChannelEnd<ScreenCaptureServerEndpoint> client) => async ()
+
+    // Hub chooses each session id, which it never uses again.
+    start_selection(u64 session_id, ScreenCapture::SelectionOptions options) => async (ScreenCapture::SelectionResult result)
+    // Starts a session as start_selection does, of a source that the user chose elsewhere rather than one that the server
+    // has the user select, and is answered the same way. The file is what else the platform's backend needs to capture
+    // the source and cannot be handed in the payload, if anything, such as the connection to PipeWire that the desktop
+    // opened for the source on Linux.
+    use_chosen_source(u64 session_id, ScreenCapture::ChosenSource source, Optional<IPC::File> platform_file) => async (ScreenCapture::SelectionResult result)
+    // A session whose source was selected ends. A pending selection is answered with CancelledByHub once the picker
+    // closes, which the Hub waits for, so it does not cancel the request. Ending a session that has ended does nothing.
+    end_session(u64 session_id) =|
+
+    // For tests. Only a server started with --headless, whose sources are synthetic, accepts these.
+    set_next_synthetic_selection(ScreenCapture::SyntheticSelection selection) =|
+    end_synthetic_source(u64 session_id, ScreenCapture::SourceEnd end) =|
+    set_synthetic_source_muted(u64 session_id, bool muted) =|
+    resize_synthetic_source(u64 session_id, u32 width, u32 height) =|
+}

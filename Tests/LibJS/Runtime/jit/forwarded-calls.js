@@ -34,6 +34,103 @@ describe("calls forwarded to inlined functions", () => {
         expect(add.call(3, 1, 1)).toBeNaN();
     });
 
+    test("apply forwards packed values and falls back before observable reads", () => {
+        function forward(target, args) {
+            return target.apply(10, args);
+        }
+        function add(first, last) {
+            "use strict";
+            return [this, arguments.length, first, last];
+        }
+        const values = [1, 2];
+        for (let i = 0; i < iterations; ++i) {
+            values[1] = i;
+            expect(forward(add, values)).toEqual([10, 2, 1, i]);
+        }
+        expect(forward(add, [])).toEqual([10, 0, undefined, undefined]);
+        function collect(...args) {
+            return args;
+        }
+        for (const length of [16, 17]) {
+            const args = Array.from({ length }, (_, i) => i);
+            expect(forward(collect, args)).toEqual(args);
+        }
+        expect(forward(Math.max, [4, 9])).toBe(9);
+        let reads = 0;
+        const holey = [, 1];
+        Object.setPrototypeOf(holey, {
+            get 0() {
+                ++reads;
+                holey[1] = 4;
+                return 3;
+            },
+        });
+        expect(forward(add, holey)).toEqual([10, 2, 3, 4]);
+        expect(reads).toBe(1);
+        const proxy = new Proxy(values, {
+            get(target, key) {
+                if (key === "length") throw new Error("length");
+                return target[key];
+            },
+        });
+        expect(() => forward(add, proxy)).toThrowWithMessage(Error, "length");
+        add.apply = (receiver, args) => receiver + args[0];
+        expect(forward(add, values)).toBe(11);
+    });
+
+    test("forwarding an empty arguments object guards the count", () => {
+        function count() {
+            return arguments.length;
+        }
+        function forward() {
+            return count.apply(null, arguments);
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward()).toBe(0);
+        expect(forward(1, 2)).toBe(2);
+        expect(forward()).toBe(0);
+    });
+
+    test("Function.prototype.apply with a fresh array literal", () => {
+        const receiver = { base: 7 };
+        const target = {
+            sum(a, b) {
+                return this.base + a + b + arguments.length;
+            },
+        };
+        function forward(i) {
+            return target.sum.apply(receiver, [i++, i]);
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward(i)).toBe(2 * i + 10);
+        target.sum = (a, b) => a * b;
+        expect(forward(5)).toBe(30);
+        target.sum.apply = (object, array) => [object.base, array];
+        expect(forward(5)).toEqual([7, [5, 6]]);
+    });
+
+    test("apply reads the array after a store or an accessor definition", () => {
+        function subtract(a, b) {
+            return a - b;
+        }
+        function forward(i, update) {
+            const values = [i, 1];
+            update(values);
+            return subtract.apply(null, values);
+        }
+        function store(values) {
+            values[1] = 3;
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward(i, store)).toBe(i - 3);
+        expect(() =>
+            forward(5, values => {
+                Object.defineProperty(values, 0, {
+                    get() {
+                        throw new Error("argument");
+                    },
+                });
+            })
+        ).toThrowWithMessage(Error, "argument");
+    });
+
     test("Function.prototype.apply with the caller's arguments", () => {
         const target = {
             base: 1,

@@ -23,7 +23,6 @@
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
-#include <LibWebCommon/Page/NavigationTarget.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -58,6 +57,8 @@ public:
         browser_options.headless_mode = WebView::HeadlessMode::Test;
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         web_content_options.is_test_mode = WebView::IsTestMode::No;
+        // Test results must not depend on the machine's GPU, which only test mode sees to by itself.
+        web_content_options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
     }
 };
 
@@ -182,8 +183,8 @@ Web::HTML::NavigationPopulationRequest population_request_for(WebView::HeadlessW
 NonnullRefPtr<Requests::RequestClient> connect_client(WebView::HeadlessWebView& view, Optional<Utf16String> top_level_site = {})
 {
     auto& stub = static_cast<WebContentClientStub&>(view.page().client());
-    auto handle = stub.did_lose_request_server_connection(move(top_level_site)).take_handle();
-    return make_ref_counted<Requests::RequestClient>(MUST(handle->create_transport()));
+    auto response = stub.did_lose_request_server_connection(move(top_level_site));
+    return MUST(response.end()->connect<Requests::RequestClient>(response.client_id()));
 }
 
 NonnullRefPtr<WebView::PartitionedRequestServerClient> connect_navigation_client(Optional<Utf16String> top_level_site = {})

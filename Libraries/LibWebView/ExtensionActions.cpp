@@ -8,10 +8,13 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/StringBuilder.h>
 #include <LibCore/EventLoop.h>
+#include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ViewImplementation.h>
@@ -150,23 +153,93 @@ ErrorOr<Optional<String>, String> handle_sidebar_request(Extension& extension, O
     return Optional<String> { move(answer.value) };
 }
 
-void handle_request(WebContentPage& page, Extension& extension, Web::HTML::CrossProcessId document_id, u64 request_id, StringView namespace_name, StringView function_name, StringView arguments_json)
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action/openPopup
+// NB: The popup opens as for a click of the user on the toolbar button, but the call is no click: it does not grant
+//     activeTab, and it does not fire onClicked for a button with no popup.
+static ErrorOr<void, String> open_popup(Extension& extension, Optional<u64> current_window, bool user_activation, StringView namespace_name, StringView arguments_json)
 {
+    if (extension.action_namespace() != namespace_name)
+        return MUST(String::formatted("The extension has no {} API", namespace_name));
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/pageAction/openPopup
+    if (namespace_name == "pageAction"sv && !user_activation)
+        return "pageAction.openPopup may only be called from a user input handler"_string;
+    auto arguments = JsonValue::from_string(arguments_json);
+    if (arguments.is_error() || !arguments.value().is_array() || arguments.value().as_array().size() != 1)
+        return "Invalid arguments"_string;
+    auto const& options = arguments.value().as_array().at(0);
+    if (!options.is_null() && !options.is_object())
+        return "Invalid arguments"_string;
+    static constexpr auto window_is_inactive = "Cannot show popup for an inactive window, only for the currently focused window."sv;
+    // NB: Tests run next to each other, each with windows of its own, of which at most one has the focus, so the window
+    //     of a test's page counts as the focused one.
+    auto focused_window = Application::web_content_options().is_test_mode == IsTestMode::Yes ? current_window : ExtensionTabs::focused_window();
+    auto window = focused_window;
+    auto names_a_window = false;
+    if (options.is_object() && options.as_object().has("windowId"sv)) {
+        auto id = options.as_object().get_i64("windowId"sv);
+        if (!id.has_value())
+            return "Invalid arguments"_string;
+        // NB: -2 is windows.WINDOW_ID_CURRENT.
+        if (*id == -2)
+            window = current_window;
+        else if (*id < 0)
+            return MUST(String::formatted("Invalid window ID: {}", *id));
+        else
+            window = static_cast<u64>(*id);
+        names_a_window = *id != -2;
+    }
+    if (!window.has_value())
+        return String::from_utf8_without_validation(window_is_inactive.bytes());
+    auto tab = ExtensionTabs::active_tab_of(*window);
+    if (!tab.has_value() || !ExtensionTabs::is_tab_of(extension, *tab)) {
+        // NB: A window that the extension does not see, as a private one, is no window to it, whether it has the focus
+        //     or not.
+        if (names_a_window)
+            return MUST(String::formatted("Invalid window ID: {}", *window));
+        return String::from_utf8_without_validation(window_is_inactive.bytes());
+    }
+    if (window != focused_window)
+        return String::from_utf8_without_validation(window_is_inactive.bytes());
+
+    auto state = extension.action_state(tab->view_id());
+    if (!state.has_value() || !state->enabled)
+        return "Popup is disabled"_string;
+    if (state->opens_sidebar || !state->popup_url_path.has_value())
+        return "No popup URL is set"_string;
+    auto& app = Application::the();
+    if (auto* popup = app.extension_popup_of_tab(tab->view_id())) {
+        // NB: A popup that is open stays as it is.
+        if (popup->extension_id() == extension.id())
+            return {};
+        return "openPopup() cannot be called while another panel is open"_string;
+    }
+    return app.open_extension_popup(*tab, extension.id());
+}
+
+void handle_request(Extension& extension, Optional<u64> current_window, bool user_activation, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json)
+{
+    if (function_name == "openPopup"sv) {
+        if (auto result = open_popup(extension, current_window, user_activation, namespace_name, arguments_json); result.is_error())
+            reply(result.release_error(), {});
+        else
+            reply({}, {});
+        return;
+    }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action/getUserSettings
     // NB: The registry keeps whether the user put the button in the toolbar. A page action has no such setting.
     if (function_name == "getUserSettings"sv && namespace_name != "pageAction"sv && extension.action_namespace() == namespace_name) {
         JsonObject settings;
         settings.set("isOnToolbar"sv, Application::extension_registry().is_pinned_to_toolbar(extension.id()));
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, settings.serialized());
+        reply({}, settings.serialized());
         return;
     }
     auto tab_ids = ExtensionTabs::tab_ids_of(extension);
     auto states_before = shown_states(extension);
     auto answer = extension.handle_action_request(namespace_name, function_name, arguments_json, tab_ids);
     if (answer.is_error)
-        page.async_deliver_extension_api_response(document_id, {}, request_id, move(answer.value), {});
+        reply(move(answer.value), {});
     else
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value));
+        reply({}, move(answer.value));
     // NB: The UI hears of a change only if a window shows it, so that an extension that sets the values of tabs in the
     //     background, or the same values again, does not make the toolbars draw their buttons again.
     if (answer.changed && !shows_the_same(states_before, shown_states(extension)))
@@ -222,6 +295,92 @@ static RefPtr<Extension> loaded_extension(StringView extension_id)
     return {};
 }
 
+static Web::UIEvents::KeyCode command_key(Web::KeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = event.unmodified_key != Key_Invalid ? event.unmodified_key : event.key;
+    if ((key >= Key_A && key <= Key_Z) || (key >= Key_0 && key <= Key_9))
+        return key;
+    if (event.physical_key >= Key_0 && event.physical_key <= Key_9)
+        return event.physical_key;
+    if (event.unmodified_key != Key_Invalid || !(event.modifiers & Mod_Shift) || key == Key_Comma || key == Key_Period)
+        return key;
+    if (event.physical_key == Key_Comma || event.physical_key == Key_Period)
+        return event.physical_key;
+    return key;
+}
+
+String command_shortcut(Web::KeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = command_key(event);
+    if (!(event.modifiers & (Mod_Ctrl | Mod_Super | Mod_Alt)) && !(key >= Key_F1 && key <= Key_F12) && !(key >= Key_F13 && key <= Key_F19))
+        return {};
+#if !defined(AK_OS_MACOS)
+    if (event.modifiers & Mod_Super)
+        return {};
+#endif
+    StringBuilder shortcut;
+    if (event.modifiers & Mod_Alt)
+        shortcut.append("Alt+"sv);
+    if (event.modifiers & Mod_PlatformCtrl)
+        shortcut.append("Ctrl+"sv);
+#if defined(AK_OS_MACOS)
+    if (event.modifiers & Mod_Ctrl)
+        shortcut.append("MacCtrl+"sv);
+#endif
+    if (event.modifiers & Mod_Shift)
+        shortcut.append("Shift+"sv);
+    switch (key) {
+#define __ENUMERATE_KEY_CODE(name, ui_name, code) \
+    case Key_##name:                              \
+        shortcut.append(#name ""sv);              \
+        break;
+        ENUMERATE_KEY_CODES
+#undef __ENUMERATE_KEY_CODE
+    }
+    return shortcut.to_string_without_validation();
+}
+
+bool dispatch_command(ViewImplementation& source, StringView shortcut, CommandDispatch dispatch)
+{
+    auto target = Application::extension_registry().command_target(shortcut);
+    if (!target.has_value())
+        return false;
+    auto extension = loaded_extension(target->extension_id);
+    auto window = ExtensionTabs::window_id_of(source);
+    if (!extension || !window.has_value())
+        return false;
+    auto tab = ExtensionTabs::active_tab_of(*window);
+    if (!tab.has_value() || !ExtensionTabs::is_tab_of(*extension, *tab))
+        return false;
+    if (&source != &*tab && !source.is_extension_popup() && !source.extension_sidebar_window().has_value())
+        return false;
+
+    if (dispatch == CommandDispatch::CheckOnly)
+        return true;
+
+    auto const& name = target->name;
+    if (name == "_execute_sidebar_action"sv)
+        return extension->has_sidebar_action() && !toggle_sidebar(*tab, extension->id()).is_error();
+    if (name.is_one_of("_execute_action"sv, "_execute_browser_action"sv, "_execute_page_action"sv)) {
+        auto action = name == "_execute_action"sv ? "action"sv : name == "_execute_browser_action"sv ? "browserAction"sv
+                                                                                                     : "pageAction"sv;
+        return extension->action_namespace() == action && !click(*tab, extension->id()).is_error();
+    }
+
+    extension->grant_active_tab(*tab);
+    auto tab_json = ExtensionTabs::tab_json(*extension, *tab);
+    if (!tab_json.has_value())
+        return false;
+    auto arguments = MUST(String::formatted("[{},{}]", JsonValue(name).serialized(), *tab_json));
+    auto click = make_ref_counted<WebContentPage::ExtensionClick>(Extension::allocate_event_token());
+    WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
+        page.note_extension_click(document_id, click);
+        page.async_deliver_extension_event(document_id, {}, click->token, "commands.onCommand"_string, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+    return true;
+}
+
 ErrorOr<void, String> toggle_sidebar(ViewImplementation& tab, StringView extension_id)
 {
     auto extension = loaded_extension(extension_id);
@@ -254,7 +413,6 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     if (!state->enabled)
         return {};
     extension->grant_active_tab(tab);
-    // FIXME: Let a call of permissions.request() that the click handles ask the user.
     // NB: The click granted activeTab, so the tab of the event may tell more.
     auto tab_json = ExtensionTabs::tab_json(*extension, tab);
     if (!tab_json.has_value())
@@ -267,10 +425,11 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     //     may listen already, as its scripts run before it commits.
     auto event_name = MUST(String::formatted("{}.onClicked", *extension->action_namespace()));
     auto arguments = MUST(String::formatted("[{},{{\"modifiers\":[],\"button\":0}}]", *tab_json));
-    ClickAwaitingListeners click { .token = Extension::allocate_event_token(), .event_name = event_name, .awaited_documents = {} };
+    auto activation = make_ref_counted<WebContentPage::ExtensionClick>(Extension::allocate_event_token());
+    ClickAwaitingListeners click { .token = activation->token, .event_name = event_name, .awaited_documents = {} };
     WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
         click.awaited_documents.set(document_id, &page);
-        page.note_extension_click(document_id, click.token);
+        page.note_extension_click(document_id, activation);
         page.async_deliver_extension_event(document_id, {}, click.token, event_name, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     if (click.awaited_documents.is_empty()) {
         clicks_awaiting_listeners().remove(extension->id());

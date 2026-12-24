@@ -58,6 +58,7 @@ enum {
 enum {
     GC_COLLECTION_TYPE_COLLECT_GARBAGE = 0,
     GC_COLLECTION_TYPE_COLLECT_EVERYTHING = 1,
+    GC_COLLECTION_TYPE_COLLECT_YOUNG_GARBAGE = 2,
 };
 
 // Mirrors GC::CellTypeInfo. visit_edges is required; every other function may be null.
@@ -85,14 +86,10 @@ typedef struct GCLayout {
     uint32_t max_cell_alignment;
     uint32_t cell_type_info_size;
     uint32_t weak_impl_pointer_offset;
-    // For code that allocates cells from local free lists itself, see gc_heap_allocator_local_free_list().
-    uint32_t free_cell_next_offset;
-    uint32_t free_cell_link_mask;
-    // Where the cursor, the end and the cell size of the cells an allocator bumps through are, relative to the head
-    // of its local free list (see gc_heap_allocator_local_free_list()).
+    // Where to find an allocator's local free cells, see gc_heap_allocator_local_free_list().
     uint32_t local_cursor_offset;
     uint32_t local_end_offset;
-    uint32_t local_cell_size_offset;
+    uint32_t local_stride_offset;
     uint32_t heap_allocated_bytes_since_last_gc_offset;
     uint32_t heap_gc_bytes_threshold_offset;
     uint32_t heap_total_allocated_bytes_offset;
@@ -108,6 +105,7 @@ typedef struct GCLayout {
     uint32_t identity_hash_state_offset;
     uint8_t identity_hash_hashed;
     uint8_t identity_hash_moved;
+    uint8_t card_shift;
 } GCLayout;
 
 // The caller passes the size of its GCLayout, which must match LibGC's, so that a mirror that drifted is caught before
@@ -117,6 +115,8 @@ GC_API void gc_get_layout(GCLayout*, size_t layout_size);
 // The base of the region all cells are allocated from, which NaN-boxed cell pointers are relative to. Reserves the
 // region on first use.
 GC_API uintptr_t gc_heap_region_base(void);
+// Stores into cells set the byte at the offset of the store in the heap region shifted right by card_shift.
+extern GC_API uint8_t* const gc_card_table;
 GC_API uintptr_t gc_primitive_storage_cage_base(void);
 // The size of the cage less one. The size is a power of two, and depends on the address space the cage is reserved in.
 GC_API uintptr_t gc_primitive_storage_cage_offset_mask(void);
@@ -134,13 +134,13 @@ GC_API void gc_heap_collect_garbage_without_scanning_the_stack(GCHeap*);
 GC_API bool gc_heap_moves_everything(void);
 // See Heap::set_moves_everything_for_testing().
 GC_API void gc_heap_set_moves_everything_for_testing(GCHeap*, bool);
-// Whether the heap gathers its roots and marks the live cells for a collection now, rather than for a graph dump.
-GC_API bool gc_heap_is_marking_for_collection(GCHeap const*);
+// Whether a full collection is marking all live cells, as code flushing needs.
+GC_API bool gc_heap_is_marking_for_full_collection(GCHeap const*);
 // Whether the collection that runs is there to give memory back to the system, for a process that is short of it.
 GC_API bool gc_heap_is_returning_memory_to_system(GCHeap const*);
 GC_API void gc_heap_defer_gc(GCHeap*);
 GC_API void gc_heap_undefer_gc(GCHeap*);
-GC_API void gc_heap_deferral_state(GCHeap*, size_t** deferrals, bool** collect_when_deferrals_end);
+GC_API void gc_heap_deferral_state(GCHeap*, size_t** deferrals, uint8_t** deferred_work);
 GC_API bool gc_heap_should_collect_on_every_allocation(GCHeap const*);
 GC_API void gc_heap_set_should_collect_on_every_allocation(GCHeap*, bool);
 GC_API void gc_heap_set_incremental_sweep_enabled(GCHeap*, bool);
@@ -155,6 +155,8 @@ GC_API void gc_heap_enqueue_post_move_task(GCHeap*, GCCallback, void* context);
 // drop the cells that did not survive. There is no way to unregister a sweep callback, and it also runs when the heap
 // is destroyed.
 GC_API void gc_heap_register_sweep_callback(GCHeap*, GCCallback, void* context);
+// Runs before every collection that a timer starts, when it is still safe to allocate. There is no way to unregister it.
+GC_API void gc_heap_register_before_timer_collection_callback(GCHeap*, GCCallback, void* context);
 GC_API void gc_heap_did_allocate_external_memory(GCHeap*, size_t);
 GC_API void gc_heap_did_free_external_memory(GCHeap*, size_t);
 
@@ -179,45 +181,56 @@ GC_API void gc_allocator_set_traced_on_owner_thread_only(GCAllocator*);
 // may only be movable if everything that keeps its address without visiting it as a slot either pins it or forgets it
 // (see gc_cell_will_move()). It must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_movable(GCAllocator*);
+// Lets minor collections skip old cells of this allocator unless a store dirtied a card they overlap. Every store
+// that can add a cell edge must dirty the card of the store, or of the owner for a store outside the heap. For
+// storage cells whose only edges are a fully initialized array of NaN-boxed values through the end of the cell,
+// pass the byte offset of the first value, so only values on dirty cards are visited. Such arrays must remain
+// readable by any marker until marking finishes. Otherwise pass zero.
+// A change to the result of external_memory_size must also dirty a card of the cell. Only cells without that
+// callback may use a nonzero values_offset. Call before allocating.
+GC_API void gc_allocator_set_has_write_barriers(GCAllocator*, uint32_t values_offset);
 // Makes the allocator hand out large cells, each of its own size, through gc_heap_allocate_large_storage_cell() only.
 // The cell size of its type info is then the smallest size of its cells. Each large cell takes blocks of its own, which
 // go back to the pool of the allocator's type once it dies, and never moves. It must be called before the allocator
 // allocates a cell, and never together with gc_allocator_set_movable().
 GC_API void gc_allocator_set_large(GCAllocator*);
-// How many bytes a large cell of at least `size` bytes has room for, as it takes whole blocks.
+// The size to allocate and initialize for a large storage cell. Only round up to the end of the last block
+// when the size is too large to record in its descriptor.
 GC_API size_t gc_large_cell_capacity(size_t size);
 
 // Returns uninitialized storage for one cell.
 GC_API GCCell* gc_heap_allocate_cell(GCHeap*, GCAllocator*);
+// After a batch of local cell allocations, catch up on sweeping and arm collection timers.
+// The caller has already counted the bytes and must have finished initializing all cells.
+GC_API void gc_heap_finish_local_allocations(GCHeap*);
 // Like gc_heap_allocate_cell(), for cells that other cells keep their storage in instead of malloc memory: it never
 // collects garbage, so storage can grow while its owner is between states nothing may observe, and callers can hold on
 // to anything across the growth. It still counts towards the next collection, which the next allocation that may
 // collect starts.
 GC_API GCCell* gc_heap_allocate_storage_cell(GCHeap*, GCAllocator*);
-// Like gc_heap_allocate_storage_cell(), for a large cell of `size` bytes from an allocator of large cells.
+// Like gc_heap_allocate_storage_cell(), for a large cell of the size returned by gc_large_cell_capacity().
 GC_API GCCell* gc_heap_allocate_large_storage_cell(GCHeap*, GCAllocator*, size_t size);
-// Each allocator takes the free cells of one block at a time into the heap, as a local free list of the cells that were
-// freed and a range of cells that were never allocated, so that allocating is usually popping that list or bumping
-// the cursor of that range, and code that allocates cells itself (like the Rust heap) does either inline:
-// - The list is a list of dead cells of one block, linked through the word at free_cell_next_offset. Cells are in the
-//   heap region, where anything may have been corrupted, so only the bits of a link under free_cell_link_mask count:
-//   the next cell is at those bits within the block of the cell holding the link, that is, the cell's address with
-//   the bits under free_cell_link_mask replaced by the link's. The list is empty when the bits of its head under
-//   free_cell_link_mask are all zero (a null head, or the start of a block, where the last link leads).
-// - Once the list is empty, cells come from the range: the cursor, the end and the cell size are pointer-sized words
-//   at local_cursor_offset, local_end_offset and local_cell_size_offset from the head of the list. While the cursor is
-//   below the end, the cell at the cursor is free, and taking it advances the cursor by the cell size. These words are
-//   outside the heap region.
+// Tries to resize a large storage cell without moving it or collecting garbage. Both sizes must come from
+// gc_large_cell_capacity(), except that a new size of zero releases the cell. Shrinking always succeeds.
+// The cell must not need destruction, finalization or external memory accounting. The owner must initialize
+// any new space before a collection and never use the released portion again, even through interior pointers.
+GC_API bool gc_heap_try_resize_large_storage_cell(GCHeap*, GCCell*, size_t new_size);
+// Each allocator reserves a batch of cells from one block so code like LibJS's JIT can allocate inline.
+// - The cursor, end and stride are pointer-sized words at local_cursor_offset, local_end_offset and
+//   local_stride_offset relative to the returned address. While the cursor is below the end, taking a cell
+//   advances the cursor by the stride. Normally the original cursor is the cell address and the stride is the
+//   cell size. When the stride is one pointer instead, the original cursor points to the cell address.
+//   All of this bookkeeping is outside the heap region.
 // - Before taking a cell of N bytes (the cell size of the allocator), such code checks that the heap's
 //   allocated_bytes_since_last_gc + N stays within its gc_bytes_threshold, and allocates through the heap otherwise
 //   (which may collect garbage). After taking it, it adds N to allocated_bytes_since_last_gc and total_allocated_bytes;
 //   storage cells (see gc_heap_allocate_storage_cell()) skip the check but add N to both as well. These
 //   are size_t fields of the heap, at the offsets gc_get_layout() reports.
 // - It then writes every byte of the cell, as after gc_heap_allocate_cell().
-// Returns where the head of the allocator's list in the heap is, which stays valid as long as the heap. The list and
-// the range are always empty while the heap collects on every allocation. Returns null if cells must always be
-// allocated through the heap, as in builds that poison free cells for AddressSanitizer.
-GC_API GCCell** gc_heap_allocator_local_free_list(GCHeap*, GCAllocator*);
+// The returned address stays valid as long as the heap. The range is always empty while the heap collects
+// on every allocation. Returns null if cells must always be allocated through the heap, as in builds
+// that poison free cells for AddressSanitizer.
+GC_API void* gc_heap_allocator_local_free_list(GCHeap*, GCAllocator*);
 // The heap the cell was allocated in, as code that only has a cell allocates others beside it.
 GC_API GCHeap* gc_cell_heap(GCCell const*);
 // The context that the heap of the cell was created with, as code that only has a cell finds the rest of its runtime.

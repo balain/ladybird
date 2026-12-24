@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlembedelement
-[Exposed=Window, RustBindings]
+[Exposed=Window]
 interface HTMLEmbedElement : HTMLElement {
 
     [HTMLConstructor] constructor();
@@ -8,7 +8,7 @@ interface HTMLEmbedElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString type;
     [CEReactions, Reflect] attribute DOMString width;
     [CEReactions, Reflect] attribute DOMString height;
-    [ImplementedIn=Rust] Document? getSVGDocument();
+    Document? getSVGDocument();
 
     // Obsolete
     [CEReactions, Reflect] attribute DOMString align;

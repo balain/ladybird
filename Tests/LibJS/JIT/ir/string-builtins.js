@@ -1,0 +1,77 @@
+// Calls of String builtins with inline paths for common arguments, and a cold slow path for the rest.
+
+// String.fromCodePoint of an ASCII code point is the VM's string of that character. Others, and the negative ones it
+// throws for, compare above it as unsigned numbers, and take the slow path.
+
+function fromCodePoint(code) {
+    return String.fromCodePoint(code);
+}
+jit.prepare(fromCodePoint);
+for (let i = 0; i < 10; ++i) fromCodePoint(65 + i);
+jit.compile(fromCodePoint);
+
+// CHECK-FUNCTION: fromCodePoint
+// CHECK-PASS: graph building
+// CHECK: [[CODE:v[0-9]+]]:int32 = UnboxInt32
+// CHECK-NEXT: BranchInt32Below ([[CODE]], #i32:128)
+// CHECK: SingleCharacterString
+// CHECK: CallSlowPath Call @
+
+console.log(fromCodePoint(66), fromCodePoint(0x1f600));
+
+// String.prototype.substr of int32 positions and lengths calls the runtime's helper without a native frame. An absent
+// length clamps to the rest of the string, like the undefined length the builtin reads.
+
+function substrings(s, start, length) {
+    return s.substr(start, length) + s.substr(start);
+}
+jit.prepare(substrings);
+for (let i = 0; i < 10; ++i) substrings("hello world", i - 3, i);
+jit.compile(substrings);
+
+// CHECK-FUNCTION: substrings
+// CHECK-PASS: graph building
+// CHECK: CallIntrinsic StringPrototypeSubstr ({{v[0-9]+}}, {{v[0-9]+}}, {{v[0-9]+}})
+// CHECK: CallIntrinsic StringPrototypeSubstr ({{v[0-9]+}}, {{v[0-9]+}}, #i32:2147483647)
+
+console.log(substrings("hello world", -5, 3));
+
+// String.prototype.at of an int32 index reads the code unit like charAt, at the index plus the length where the index
+// is negative, which the bounds check then checks.
+
+function last(s, i) {
+    return s.at(-1) + s.at(i);
+}
+jit.prepare(last);
+for (let i = 0; i < 10; ++i) last("hello", i - 5);
+jit.compile(last);
+
+// CHECK-FUNCTION: last
+// CHECK-PASS: graph building
+// CHECK: [[LENGTH:v[0-9]+]]:int32 = RefineInt32GreaterThanEquals
+// CHECK-NEXT: [[SIGN:v[0-9]+]]:int32 = Int32RightShift ([[I:v[0-9]+]], #i32:31)
+// CHECK-NEXT: [[OFFSET:v[0-9]+]]:int32 = Int32BitwiseAnd ([[SIGN]], [[LENGTH]])
+// CHECK-NEXT: [[INDEX:v[0-9]+]]:int32 = Int32WrappingAdd ([[I]], [[OFFSET]])
+// CHECK-NEXT: BranchIndexInBounds ([[INDEX]], [[LENGTH]])
+// CHECK: LoadStringCodeUnit
+// CHECK: SingleCharacterString
+// CHECK: Int32RightShift
+
+console.log(last("hello", -2), last("\u00e9", 0));
+
+// new String(string) makes the String object through the runtime's helper.
+
+function box(s) {
+    return new String(s);
+}
+jit.prepare(box);
+for (let i = 0; i < 10; ++i) box("x" + i);
+jit.compile(box);
+
+// CHECK-FUNCTION: box
+// CHECK-PASS: graph building
+// CHECK: [[STRING:v[0-9]+]] = RefineString
+// CHECK-NEXT: CallIntrinsic NewStringObject ({{.*}}, [[STRING]])
+// CHECK: CallSlowPath CallConstruct
+
+console.log(box("abc").length);

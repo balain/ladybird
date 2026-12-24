@@ -74,8 +74,6 @@ pub struct Program {
     pub repeat_checks: Vec<RepeatCheck>,
     /// The data of `StringPropertyMatch` instructions.
     pub string_properties: Vec<StringProperty>,
-    /// The registers that `ProgressCheck` instructions clear, as lists packed as [len, reg0, reg1, ..., len, ...].
-    pub register_lists: Vec<u32>,
     /// The data of `GreedyLoop` and `LazyLoop` instructions.
     pub loops: Vec<SimpleLoop>,
     /// The data of `LiteralAlternatives` instructions.
@@ -131,8 +129,8 @@ pub enum Instruction {
     /// Save current input position to register `reg`.
     Save(u32),
 
-    /// Clear register `reg` to -1 (no match).
-    ClearRegister(u32),
+    /// Clear `count` registers from register `first` on to -1 (no match).
+    ClearRegisters { first: u32, count: u32 },
 
     /// Assert start of input (or line if multiline).
     AssertStart { multiline: bool },
@@ -162,8 +160,8 @@ pub enum Instruction {
     /// Sets the register to 0.
     RepeatStart { counter_reg: u32 },
 
-    /// Check repetition: if counter < max, increment and jump to `body`.
-    /// Otherwise fall through. Used with Split for greedy/lazy.
+    /// End a repetition: count it, then jump to `body` for another one if there are fewer than min, fall through if
+    /// there are max, and try both otherwise. Fails if the repetition was empty and there were min without it.
     /// The bounds of the check are `Program::repeat_checks[check]`.
     RepeatCheck { check: u32, body: u32 },
 
@@ -198,9 +196,8 @@ pub enum Instruction {
 
     /// Progress check: save position at `reg`, fail if no progress since last visit.
     /// Used to prevent infinite loops in zero-width quantifier bodies.
-    /// The registers of the list at `Program::register_lists[clear_captures]` are cleared to -1 before
-    /// backtracking on zero-width, per ECMA-262 RepeatMatcher step 2.b.
-    ProgressCheck { reg: u32, clear_captures: u32 },
+    /// Backtracking takes back the captures of an empty repetition, per ECMA-262 RepeatMatcher step 2.b.
+    ProgressCheck(u32),
 
     /// Greedy loop for simple character matchers.
     /// Greedily consumes as many matching characters as possible, then pushes a
@@ -223,6 +220,8 @@ const _: () = assert!(size_of::<Instruction>() == 12);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatCheck {
     pub counter_reg: u32,
+    /// Holds where the repetition started, if it can be empty.
+    pub progress_reg: Option<u32>,
     pub min: u32,
     pub max: Option<u32>,
     pub greedy: bool,
@@ -380,7 +379,10 @@ impl CharRanges {
     #[inline(always)]
     pub(crate) fn find<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
         if self.last().is_none_or(|range| range.end < 128) {
-            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "ssse3"),
+                all(target_arch = "aarch64", target_feature = "neon")
+            ))]
             if units.len() >= 16 {
                 return self.find_ascii(units, negated);
             }
@@ -394,39 +396,73 @@ impl CharRanges {
             .position(|&unit| self.contains(u32::from(unit.into())) != negated)
     }
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "ssse3"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
     #[inline(always)]
     fn find_ascii<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
-        use core::arch::x86_64::*;
-
         debug_assert!(self.last().is_none_or(|range| range.end < 128));
         let last = units.len().checked_sub(16)?;
+        let mut offset = 0;
+        loop {
+            // SAFETY: The final block can overlap its predecessor. The offset never exceeds
+            //         len - 16, so there are 16 units to read with the alignment of [T; 16].
+            let block = unsafe { units.as_ptr().add(offset).cast::<[T; 16]>().read() };
+            // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
+            let bytes = block.map(|unit| unit.into().min(0xff) as u8);
+            if let Some(first) = self.first_matching_lane(&bytes, negated) {
+                return Some(offset + first);
+            }
+            if offset == last {
+                return None;
+            }
+            offset = (offset + 16).min(last);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    fn first_matching_lane(&self, bytes: &[u8; 16], negated: bool) -> Option<usize> {
+        use core::arch::x86_64::*;
+
         // SAFETY: SSSE3 is enabled. The bitmap and `bytes` each hold 16 bytes.
-        // `offset` never exceeds `last`, so there are at least 16 code units to read,
-        // with the same alignment as [T; 16]. The last block can overlap its predecessor.
         unsafe {
             let table = _mm_loadu_si128(self.ascii.as_ptr().cast());
             let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
-            let mut offset = 0;
-            loop {
-                // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
-                let block = units.as_ptr().add(offset).cast::<[T; 16]>().read();
-                let bytes = block.map(|unit| unit.into().min(0xff) as u8);
-                let input = _mm_loadu_si128(bytes.as_ptr().cast());
-                // PSHUFB yields zero for a non-ASCII byte, which is outside this class.
-                let masks = _mm_shuffle_epi8(table, input);
-                let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
-                let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
-                let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
-                let matches = if negated { absent } else { !absent };
-                if matches != 0 {
-                    return Some(offset + matches.trailing_zeros() as usize);
-                }
-                if offset == last {
-                    return None;
-                }
-                offset = (offset + 16).min(last);
-            }
+            let input = _mm_loadu_si128(bytes.as_ptr().cast());
+            // PSHUFB yields zero for a non-ASCII byte, which is outside this class.
+            let masks = _mm_shuffle_epi8(table, input);
+            let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
+            let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
+            let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
+            let matches = if negated { absent } else { !absent };
+            (matches != 0).then(|| matches.trailing_zeros() as usize)
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    fn first_matching_lane(&self, bytes: &[u8; 16], negated: bool) -> Option<usize> {
+        use core::arch::aarch64::*;
+
+        // SAFETY: NEON is enabled. Each load reads a 16-byte array.
+        unsafe {
+            let table = vld1q_u8(self.ascii.as_ptr());
+            let input = vld1q_u8(bytes.as_ptr());
+            let masks = vqtbl1q_u8(table, vandq_u8(input, vdupq_n_u8(15)));
+            // A non-ASCII unit shifts the bit out of the byte, even after saturation.
+            let high = vreinterpretq_s8_u8(vshrq_n_u8::<4>(input));
+            let members = vtstq_u8(masks, vshlq_u8(vdupq_n_u8(1), high));
+            // Replace non-matching lane indices with 255 and take the first match.
+            let indices = vld1q_u8([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].as_ptr());
+            let positions = if negated {
+                vorrq_u8(indices, members)
+            } else {
+                vornq_u8(indices, members)
+            };
+            let first = vminvq_u8(positions);
+            (first != u8::MAX).then_some(usize::from(first))
         }
     }
 
@@ -478,7 +514,6 @@ impl Program {
             backref_names: Vec::new(),
             repeat_checks: Vec::new(),
             string_properties: Vec::new(),
-            register_lists: Vec::new(),
             loops: Vec::new(),
             literal_alternatives: Vec::new(),
         }
@@ -532,14 +567,6 @@ impl Program {
     #[inline(always)]
     pub fn string_property(&self, index: u32) -> &StringProperty {
         &self.string_properties[index as usize]
-    }
-
-    /// The registers of the list that starts at `index` in `register_lists`.
-    #[inline(always)]
-    pub fn register_list(&self, index: u32) -> &[u32] {
-        let start = index as usize;
-        let len = self.register_lists[start] as usize;
-        &self.register_lists[start + 1..start + 1 + len]
     }
 
     #[inline(always)]

@@ -6,12 +6,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebUI.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/JavaScriptDialog.h>
+#include <UI/Qt/PageCover.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/StringUtils.h>
@@ -22,7 +26,6 @@
 #include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QDir>
 #include <QFileDialog>
 #include <QLocale>
 #include <QMessageBox>
@@ -66,15 +69,23 @@ static QIcon calendar_month_chevron_icon(QWidget const& widget, ChevronDirection
     return QIcon(pixmap);
 }
 
-PageDialogs::PageDialogs(WebContentView& view)
+PageDialogs::PageDialogs(WebContentView& view, QString popup_extension_name)
     : QObject(&view)
     , m_view(view)
+    , m_popup_extension_name(AK::move(popup_extension_name))
 {
+    m_page_cover = new PageCover(&m_view);
+    m_page_cover->on_cover_color_change = [this](Optional<QColor> color) {
+        m_view.set_page_cover_color(color);
+    };
     m_javascript_dialog = new JavaScriptDialog(&m_view);
-    m_javascript_dialog->on_page_dim_change = [this](qreal dim) { m_view.set_page_dim(dim); };
+    m_javascript_dialog->on_page_dim_change = [this](qreal dim) {
+        m_view.set_page_dim(dim);
+    };
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     // The dialog dims the page by painting over it, which only shows over a page that Qt paints.
     m_view.add_floating_surface(*m_javascript_dialog, WebContentView::FloatingSurfaceStay::UntilDismissed);
+    m_view.add_floating_surface(*m_page_cover, WebContentView::FloatingSurfaceStay::UntilDismissed);
 #endif
 
     connect_javascript_dialogs();
@@ -82,11 +93,53 @@ PageDialogs::PageDialogs(WebContentView& view)
     connect_pickers();
 }
 
-void PageDialogs::will_open_javascript_dialog()
+void PageDialogs::show_the_waiting_authentication_request()
+{
+    if (!m_waiting_authentication_request.has_value() || m_javascript_dialog->is_open())
+        return;
+    m_shown_authentication_request.emplace(m_waiting_authentication_request.release_value());
+    auto const& request = *m_shown_authentication_request;
+    update_page_cover();
+
+    if (on_open)
+        on_open();
+    auto is_the_site_of_the_tab = request.navigates_top_level_traversable || request.url.origin().is_same_site(m_view.url().origin());
+    auto message = is_the_site_of_the_tab
+        ? QString("This site is asking you to sign in.")
+        : QString("Another site than the one in this tab is asking you to sign in.");
+    if (Web::SecureContexts::is_url_potentially_trustworthy(request.url) != Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy)
+        message += " Your connection to it is not private.";
+    m_javascript_dialog->set_title_icon({});
+    m_javascript_dialog->show_authentication(qstring_from_ak_string(request.url.origin().serialize()), message);
+}
+
+void PageDialogs::cancel_authentication_request(u64 request_id)
+{
+    if (m_waiting_authentication_request.has_value() && m_waiting_authentication_request->id == request_id)
+        m_waiting_authentication_request.clear();
+    if (!m_shown_authentication_request.has_value() || m_shown_authentication_request->id != request_id)
+        return;
+    m_shown_authentication_request.clear();
+    m_javascript_dialog->reset();
+}
+
+void PageDialogs::update_page_cover()
+{
+    // The cover comes with the dialog of the first request, which waits for a dialog of the page to close.
+    if (!m_navigation_covers_page)
+        m_page_cover->set_covers_page(false);
+    else if (m_shown_authentication_request.has_value())
+        m_page_cover->set_covers_page(true);
+    m_javascript_dialog->set_dims_page(!m_page_cover->covers_page());
+}
+
+void PageDialogs::will_open_javascript_dialog(bool show_page_icon)
 {
     if (on_open)
         on_open();
-    m_javascript_dialog->set_title_icon(page_icon ? page_icon() : QIcon {});
+    // The page of a dialog that is still open is gone. An answer to it must not go to the next one.
+    m_javascript_dialog->reset();
+    m_javascript_dialog->set_title_icon(show_page_icon && page_icon ? page_icon() : QIcon {});
 }
 
 void PageDialogs::connect_javascript_dialogs()
@@ -99,12 +152,16 @@ void PageDialogs::connect_javascript_dialogs()
         did_commit_navigation();
     };
 
-    // A dialog from a page says which site it comes from.
-    auto javascript_dialog_title = [this] {
-        auto origin = m_view.url().origin();
-        if (!origin.is_opaque())
-            return qformatted("{} says", qstring_from_ak_string(origin.host().serialize()));
-        return qformatted("{}:// says", qstring_from_ak_string(m_view.url().scheme()));
+    auto prepare_dialog = [this](URL::Origin const& origin) {
+        auto same_origin = origin.is_same_origin(m_view.url().origin());
+        will_open_javascript_dialog(same_origin);
+        if (origin.is_opaque())
+            return QStringLiteral("This document says");
+        if (!same_origin)
+            return qformatted("Frame from {} says", qstring_from_ak_string(origin.serialize()));
+        if (!m_popup_extension_name.isEmpty())
+            return qformatted("{} says", m_popup_extension_name);
+        return qformatted("{} says", qstring_from_ak_string(origin.host().serialize()));
     };
 
     // The browser's own about: pages ask with dialogs before what they do, so their dialogs are never blocked. A page
@@ -116,55 +173,34 @@ void PageDialogs::connect_javascript_dialogs()
         return m_javascript_dialogs_shown_by_document++ > 0 ? JavaScriptDialog::OfferToBlockFurtherDialogs::Yes : JavaScriptDialog::OfferToBlockFurtherDialogs::No;
     };
 
-    m_view.on_request_alert = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message) {
-        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
-            m_view.alert_closed();
+    // A page that asks while the user is asked to sign in, or while it is covered, is told that its dialog closed.
+    auto is_asking_to_sign_in = [this] {
+        return m_javascript_dialog->type() == JavaScriptDialog::Type::Authentication;
+    };
+    auto cannot_ask = [this, is_asking_to_sign_in] {
+        return is_asking_to_sign_in() || m_page_cover->covers_page() || !prepare_to_open();
+    };
+
+    m_view.on_request_alert = [this, prepare_dialog, offer_to_block_further_dialogs, cannot_ask](auto const& origin, auto const& message, auto reply) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document || cannot_ask()) {
+            reply();
             return;
         }
+        auto title = prepare_dialog(origin);
+        m_dialog_completion = [reply = AK::move(reply)](bool, auto const&) { reply(); };
+        m_javascript_dialog->show_alert(title, qstring_from_utf16_string(message), offer_to_block_further_dialogs());
+    };
+
+    m_view.on_withdraw_dialog = [this] { withdraw_javascript_dialog(); };
+    m_view.on_withdraw_date_picker = [this] { withdraw_date_picker(); };
+    m_view.on_withdraw_file_picker = [this] { withdraw_file_picker(); };
+
+    m_view.on_request_before_unload = [this, is_asking_to_sign_in](auto const& source, auto on_complete) {
+        // The user decides whether to leave the page before signing in to another one.
+        if (is_asking_to_sign_in())
+            m_javascript_dialog->dismiss();
         will_open_javascript_dialog();
-        m_javascript_dialog->show_alert(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
-    };
-
-    m_view.on_request_before_unload = [this](auto const& source, auto on_complete) {
-        will_open_javascript_dialog();
-        m_before_unload_completion = AK::move(on_complete);
-        if (on_before_unload_prompt)
-            on_before_unload_prompt();
-        m_javascript_dialog->show_before_unload(qstring_from_ak_string(source));
-    };
-
-    m_view.on_request_confirm = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message) {
-        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
-            m_view.confirm_closed(false);
-            return;
-        }
-        will_open_javascript_dialog();
-        m_javascript_dialog->show_confirm(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
-    };
-
-    m_view.on_request_prompt = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message, auto const& default_) {
-        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
-            m_view.prompt_closed({});
-            return;
-        }
-        will_open_javascript_dialog();
-        m_javascript_dialog->show_prompt(javascript_dialog_title(), qstring_from_utf16_string(message), qstring_from_utf16_string(default_), offer_to_block_further_dialogs());
-    };
-
-    m_view.on_request_set_prompt_text = [this](auto const& message) {
-        m_javascript_dialog->set_prompt_text(qstring_from_utf16_string(message));
-    };
-
-    m_javascript_dialog->on_complete = [this](auto type, bool accepted, auto const& prompt_text) {
-        if (m_javascript_dialog->blocks_further_dialogs())
-            m_javascript_dialogs_blocked_for_document = true;
-        switch (type) {
-        case JavaScriptDialog::Type::Alert:
-            m_view.alert_closed();
-            break;
-        case JavaScriptDialog::Type::BeforeUnload: {
-            auto on_complete = AK::move(m_before_unload_completion);
-            VERIFY(on_complete);
+        m_dialog_completion = [this, on_complete = AK::move(on_complete)](bool accepted, auto const&) {
             on_complete(accepted);
             if (!accepted) {
                 if (!m_preserve_close_retry_state_on_dialog_dismissal)
@@ -173,18 +209,65 @@ void PageDialogs::connect_javascript_dialogs()
                 if (on_before_unload_refused)
                     on_before_unload_refused();
             }
-            break;
+        };
+        if (on_before_unload_prompt)
+            on_before_unload_prompt();
+        m_javascript_dialog->show_before_unload(qstring_from_ak_string(source));
+    };
+
+    m_view.on_request_confirm = [this, prepare_dialog, offer_to_block_further_dialogs, cannot_ask](auto const& origin, auto const& message, auto reply) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document || cannot_ask()) {
+            reply(false);
+            return;
         }
-        case JavaScriptDialog::Type::Confirm:
-            m_view.confirm_closed(accepted);
-            break;
-        case JavaScriptDialog::Type::Prompt:
+        auto title = prepare_dialog(origin);
+        m_dialog_completion = [reply = AK::move(reply)](bool accepted, auto const&) { reply(accepted); };
+        m_javascript_dialog->show_confirm(title, qstring_from_utf16_string(message), offer_to_block_further_dialogs());
+    };
+
+    m_view.on_request_prompt = [this, prepare_dialog, offer_to_block_further_dialogs, cannot_ask](auto const& origin, auto const& message, auto const& default_, auto reply) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document || cannot_ask()) {
+            reply({});
+            return;
+        }
+        auto title = prepare_dialog(origin);
+        m_dialog_completion = [reply = AK::move(reply)](bool accepted, auto const& text) {
+            reply(accepted ? Optional<Utf16String> { utf16_string_from_qstring(text) } : Optional<Utf16String> {});
+        };
+        m_javascript_dialog->show_prompt(title, qstring_from_utf16_string(message), qstring_from_utf16_string(default_), offer_to_block_further_dialogs());
+    };
+
+    m_view.on_request_set_prompt_text = [this](auto const& message) {
+        m_javascript_dialog->set_prompt_text(qstring_from_utf16_string(message));
+    };
+
+    m_view.on_request_authentication = [this](auto const& url, bool navigates_top_level_traversable, auto reply) {
+        auto request_id = m_next_authentication_request_id++;
+        reply.on_cancelled([this, request_id] { cancel_authentication_request(request_id); });
+        // The request waits for the dialog of a page to close.
+        m_waiting_authentication_request = AuthenticationRequest { request_id, url, navigates_top_level_traversable, AK::move(reply) };
+        show_the_waiting_authentication_request();
+    };
+
+    m_view.on_page_cover_change = [this](bool is_covered) {
+        m_navigation_covers_page = is_covered;
+        update_page_cover();
+    };
+
+    m_javascript_dialog->on_complete = [this](auto type, bool accepted, auto const& prompt_text, auto const& password) {
+        ScopeGuard show_the_waiting_request = [this] { show_the_waiting_authentication_request(); };
+        if (m_javascript_dialog->blocks_further_dialogs())
+            m_javascript_dialogs_blocked_for_document = true;
+        if (type == JavaScriptDialog::Type::Authentication) {
+            auto request = m_shown_authentication_request.release_value();
             if (accepted)
-                m_view.prompt_closed(utf16_string_from_qstring(prompt_text));
+                request.reply(utf16_string_from_qstring(prompt_text), utf16_string_from_qstring(password));
             else
-                m_view.prompt_closed({});
-            break;
+                request.reply({}, {});
+            return;
         }
+        auto complete = AK::move(m_dialog_completion);
+        complete(accepted, prompt_text);
     };
 
     m_view.on_before_browser_initiated_navigation = [this] {
@@ -193,7 +276,11 @@ void PageDialogs::connect_javascript_dialogs()
     };
 
     m_view.on_request_accept_dialog = [this]() {
-        m_javascript_dialog->accept();
+        // Accepting the dialog that asks the user to sign in would send the credentials in it, which are none.
+        if (m_javascript_dialog->type() == JavaScriptDialog::Type::Authentication)
+            m_javascript_dialog->dismiss();
+        else
+            m_javascript_dialog->accept();
     };
 
     m_view.on_request_dismiss_dialog = [this]() {
@@ -203,12 +290,13 @@ void PageDialogs::connect_javascript_dialogs()
 
 void PageDialogs::connect_questions()
 {
-    m_view.on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
+    m_view.on_request_paste_confirmation = [this](IPC::Reply<bool> reply) {
         if (!m_paste_popover)
             m_paste_popover = new PastePopover(&m_view);
         m_paste_popover->close();
+        reply.on_cancelled([this] { m_paste_popover->close(); });
         m_paste_popover->update_chrome_style(m_view.window()->palette());
-        m_paste_popover->ask(AK::move(on_answer));
+        m_paste_popover->ask(AK::move(reply));
         m_paste_popover->adjustSize();
 
         auto anchor = m_view.mapFromGlobal(QCursor::pos());
@@ -219,13 +307,8 @@ void PageDialogs::connect_questions()
         m_paste_popover->raise();
     };
 
-    m_view.on_cancel_paste_confirmation = [this] {
-        if (m_paste_popover)
-            m_paste_popover->close();
-    };
-
     m_view.on_request_external_url_confirmation = [this](auto const& url, auto const& initiator_origin, String const& handler_name, auto on_complete) {
-        if (m_javascript_dialog->is_open() || m_color_picker_dialog || m_external_url_confirmation_dialog) {
+        if (m_javascript_dialog->is_open() || m_color_picker_dialog || m_external_url_confirmation_dialog || !prepare_to_open()) {
             on_complete(false);
             return;
         }
@@ -234,6 +317,8 @@ void PageDialogs::connect_questions()
             on_open();
 
         auto initiator = initiator_origin.is_opaque() ? "This page"_string : initiator_origin.serialize();
+        if (!m_popup_extension_name.isEmpty() && initiator_origin.is_same_origin(m_view.url().origin()))
+            initiator = ak_string_from_qstring(m_popup_extension_name);
         auto application_name = handler_name.is_empty() ? "another application"sv : handler_name.bytes_as_string_view();
         auto title = handler_name.is_empty() ? "Open external application?"_string : MUST(String::formatted("Open {}?", application_name));
         auto message = MUST(String::formatted("{} wants to open a {} link with {}.", initiator, url.scheme(), application_name));
@@ -259,13 +344,24 @@ void PageDialogs::connect_questions()
             on_complete(accepted);
         });
 
-        dialog->open();
+        open_modal_dialog(*dialog);
     };
+}
+
+void PageDialogs::open_modal_dialog(QDialog& dialog)
+{
+    if (on_open_modal_dialog)
+        on_open_modal_dialog(dialog);
+    dialog.open();
 }
 
 void PageDialogs::connect_pickers()
 {
     m_view.on_request_color_picker = [this](Color current_color) {
+        if (!prepare_to_open()) {
+            m_view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
+            return;
+        }
         m_color_picker_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &m_view);
 
         auto& dialog = *m_color_picker_dialog;
@@ -287,12 +383,12 @@ void PageDialogs::connect_pickers()
             m_color_picker_dialog = nullptr;
         });
 
-        m_color_picker_dialog->open();
+        open_modal_dialog(dialog);
     };
 
-    m_view.on_request_date_picker = [this](Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum) {
-        if (m_date_picker_dialog) {
-            m_view.date_picker_closed({});
+    m_view.on_request_date_picker = [this](Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, auto reply) {
+        if (m_date_picker_dialog || !prepare_to_open()) {
+            reply({});
             return;
         }
 
@@ -377,7 +473,7 @@ void PageDialogs::connect_pickers()
         QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
         layout->addWidget(buttons);
 
-        QObject::connect(dialog, &QDialog::finished, this, [this, dialog, calendar, time_edit, type, time_format](int result) {
+        QObject::connect(dialog, &QDialog::finished, this, [this, dialog, calendar, time_edit, type, time_format, reply = AK::move(reply)](int result) {
             Optional<Utf16String> picked_value;
             if (result == QDialog::Accepted) {
                 QString picked;
@@ -402,13 +498,17 @@ void PageDialogs::connect_pickers()
             }
             m_date_picker_dialog = nullptr;
             dialog->deleteLater();
-            m_view.date_picker_closed(AK::move(picked_value));
+            reply(picked_value);
         });
 
-        dialog->open();
+        open_modal_dialog(*dialog);
     };
 
-    m_view.on_request_file_picker = [this](auto const& accepted_file_types, auto allow_multiple_files) {
+    m_view.on_request_file_picker = [this](auto const& accepted_file_types, auto allow_multiple_files, auto reply) {
+        if (!prepare_to_open()) {
+            reply({});
+            return;
+        }
         QStringList accepted_file_filters;
         QMimeDatabase mime_database;
 
@@ -455,17 +555,24 @@ void PageDialogs::connect_pickers()
         auto filters = accepted_file_filters.join(";;");
 
         auto allow_multiple = allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes;
-        auto* dialog = new QFileDialog(&m_view, allow_multiple ? "Select files" : "Select file", QDir::homePath(), filters);
+        auto is_private = m_view.is_private();
+        auto directory = qstring_from_ak_string(Application::settings().last_open_directory(is_private));
+        auto* dialog = new QFileDialog(&m_view, allow_multiple ? "Select files" : "Select file", directory, filters);
         m_file_picker_dialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setFileMode(allow_multiple ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
 
-        QObject::connect(dialog, &QDialog::finished, this, [this, dialog = QPointer<QFileDialog> { dialog }](int result) {
+        QObject::connect(dialog, &QDialog::finished, this, [this, is_private, dialog = QPointer<QFileDialog> { dialog }, reply = AK::move(reply)](int result) {
             Vector<Web::HTML::SelectedFile> selected_files;
 
             if (dialog && result == QDialog::Accepted) {
-                for (auto const& path : dialog->selectedFiles()) {
-                    auto file_path = ak_byte_string_from_qstring(path);
+                auto const urls = dialog->selectedUrls();
+                if (!urls.isEmpty())
+                    Application::remember_open_file(urls.first().toLocalFile(), is_private);
+                for (auto const& url : urls) {
+                    if (!url.isLocalFile())
+                        continue;
+                    auto file_path = ak_byte_string_from_qstring(url.toLocalFile());
 
                     if (auto file = WebView::create_selected_file(file_path); file.is_error())
                         warnln("Unable to open file {}: {}", file_path, file.error());
@@ -476,10 +583,10 @@ void PageDialogs::connect_pickers()
 
             if (m_file_picker_dialog == dialog)
                 m_file_picker_dialog = nullptr;
-            m_view.file_picker_closed(std::move(selected_files));
+            reply(selected_files);
         });
 
-        dialog->open();
+        open_modal_dialog(*dialog);
     };
 }
 
@@ -490,13 +597,42 @@ void PageDialogs::did_commit_navigation()
     m_javascript_dialogs_blocked_for_document = false;
 }
 
+void PageDialogs::withdraw_javascript_dialog()
+{
+    m_dialog_completion = nullptr;
+    // The dialog that asks the user to sign in is not the page's to end.
+    if (m_javascript_dialog->type() != JavaScriptDialog::Type::Authentication)
+        m_javascript_dialog->reset();
+    show_the_waiting_authentication_request();
+}
+
+void PageDialogs::withdraw_date_picker()
+{
+    if (!m_date_picker_dialog)
+        return;
+    auto* dialog = m_date_picker_dialog.data();
+    m_date_picker_dialog = nullptr;
+    QObject::disconnect(dialog, nullptr, this, nullptr);
+    dialog->close();
+    dialog->deleteLater();
+}
+
+void PageDialogs::withdraw_file_picker()
+{
+    if (!m_file_picker_dialog)
+        return;
+    auto* dialog = m_file_picker_dialog.data();
+    m_file_picker_dialog = nullptr;
+    QObject::disconnect(dialog, nullptr, this, nullptr);
+    dialog->close();
+}
+
 void PageDialogs::did_crash()
 {
+    m_already_requested_close = false;
     m_suppress_javascript_dialogs_until_navigation = false;
-    m_javascript_dialog->reset();
+    withdraw_javascript_dialog();
 
-    // Close pickers owned by the crashed renderer with their completion signals disconnected; they
-    // must not reply to its replacement.
     if (m_color_picker_dialog) {
         auto* dialog = m_color_picker_dialog.data();
         m_color_picker_dialog = nullptr;
@@ -504,26 +640,15 @@ void PageDialogs::did_crash()
         dialog->close();
         dialog->deleteLater();
     }
-    if (m_date_picker_dialog) {
-        auto* dialog = m_date_picker_dialog.data();
-        m_date_picker_dialog = nullptr;
-        QObject::disconnect(dialog, nullptr, this, nullptr);
-        dialog->close();
-        dialog->deleteLater();
-    }
-    if (m_file_picker_dialog) {
-        auto* dialog = m_file_picker_dialog.data();
-        m_file_picker_dialog = nullptr;
-        QObject::disconnect(dialog, nullptr, this, nullptr);
-        dialog->close();
-    }
+    withdraw_date_picker();
+    withdraw_file_picker();
     if (m_external_url_confirmation_dialog)
         m_external_url_confirmation_dialog->close();
     if (m_paste_popover)
         m_paste_popover->close();
 }
 
-bool PageDialogs::request_close()
+bool PageDialogs::request_close(Function<void(bool)> on_preflight)
 {
     m_suppress_javascript_dialogs_until_navigation = true;
     m_preserve_close_retry_state_on_dialog_dismissal = m_already_requested_close;
@@ -539,7 +664,10 @@ bool PageDialogs::request_close()
     // to leave, closing WebSocket connections, etc.)
     if (!m_already_requested_close) {
         m_already_requested_close = true;
-        m_view.request_close();
+        if (on_preflight)
+            m_view.request_close_preflight(AK::move(on_preflight));
+        else
+            m_view.request_close();
         return false;
     }
 

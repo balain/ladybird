@@ -8,8 +8,8 @@
 #include <LibURL/Site.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
-#include <LibWebView/CanonicalNavigable.h>
-#include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/CanonicalEnvironmentSettingsObject.h>
+#include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -24,64 +24,23 @@ unsigned RequestServerSiteBindings::SiteTraits::hash(Site const& site)
     return pair_int_hash(hash, (site.may_be_without_cross_site_ancestor ? 1u : 0u) | (site.may_be_same_site ? 2u : 0u));
 }
 
-// NB: A document is placed in a process before it is active. A document of a child navigable that is not in the
-//     navigable tree yet, which is the initial about:blank of a new child navigable, gives no grants here. Its process
-//     hosts its container document, whose origin it has and whose grants cover it.
-static CanonicalNavigable const* navigable_of(CanonicalDocument const& document)
-{
-    return CanonicalTraversable::navigable_with_active_browsing_context(document.browsing_context());
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
+// NB: A document of a child navigable that is not in the navigable tree yet, which is the initial about:blank of a new
+//     child navigable, gives no grants here. Its process hosts its container document, whose origin it has and whose
+//     grants cover it.
 static bool may_be_without_cross_site_ancestor(CanonicalDocument const& document)
 {
-    if (document.is_top_level())
-        return true;
-    auto const* navigable = navigable_of(document);
-    auto const* parent = navigable ? navigable->parent() : nullptr;
-    if (!parent)
-        return false;
-    return !parent->active_document_has_cross_site_ancestor() && parent->active_document().origin().is_same_site(document.origin());
+    return document.is_top_level() || !document.relevant_global_object().relevant_settings_object().has_cross_site_ancestor();
 }
 
-// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.2.1
 // Whether the document's "site for cookies" is its top-level origin rather than an opaque origin.
 static bool may_be_same_site(CanonicalDocument const& document)
 {
-    // NB: The URL of a document only changes to one of the same origin.
-    auto origin_for_cookies = [](CanonicalDocument const& document) {
-        if (has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin))
-            return document.creation_url().origin();
-        return document.origin();
-    };
+    return document.is_top_level() || !document.site_for_cookies().is_opaque();
+}
 
-    if (document.is_top_level())
-        return true;
-    auto const* navigable = navigable_of(document);
-    if (!navigable)
-        return false;
-
-    // 1. Let top-document be the active document in document's navigable's top-level traversable.
-    // 2. Let top-origin be the origin of top-document's URI if top-document's sandboxed origin browsing context flag
-    //    is set, and top-document's origin otherwise.
-    auto const& top_document = navigable->top_level_traversable().active_document();
-    auto top_origin = origin_for_cookies(top_document);
-
-    // 3. Let documents be a list consisting of the active documents of document's inclusive ancestor navigables.
-    // NB: The document is not its navigable's active document yet, so it takes that one's place.
-    // 4. For each item in documents:
-    //    1. Let origin be the origin of item's URI if item's sandboxed origin browsing context flag is set, and item's
-    //       origin otherwise.
-    //    2. If origin is not same-site with top-origin, return an origin set to an opaque origin.
-    if (!origin_for_cookies(document).is_same_site(top_origin))
-        return false;
-    for (auto const* ancestor = navigable->parent(); ancestor; ancestor = ancestor->parent()) {
-        if (!origin_for_cookies(ancestor->active_document()).is_same_site(top_origin))
-            return false;
-    }
-
-    // 5. Return top-origin.
-    return true;
+RequestServer::SiteGrant RequestServerSiteBindings::Site::grant() const
+{
+    return { .top_level_site = top_level_site, .frame_site = frame_site, .may_be_without_cross_site_ancestor = may_be_without_cross_site_ancestor, .may_be_same_site = may_be_same_site };
 }
 
 RequestServerSiteBindings::RequestServerSiteBindings(ConnectionHandler connection_handler)
@@ -225,13 +184,14 @@ ErrorOr<RequestServerClientConnection> RequestServerSiteBindings::connect_client
     auto session = m_session.strong_ref();
     VERIFY(session);
 
-    auto connection = TRY(RequestServerManager::the().connect_new_client(instance, *session, RequestServer::SiteBinding::Bound));
+    Vector<RequestServer::SiteGrant> grants;
+    for (auto const& site : m_sites) {
+        if (site.top_level_site == top_level_site)
+            grants.append(site.grant());
+    }
+    auto connection = TRY(RequestServerManager::the().connect_new_client(instance, *session, RequestServer::SiteBinding::Bound, top_level_site, grants));
     if (top_level_site.has_value()) {
         m_site_client_ids.set(*top_level_site, connection.client_id);
-        for (auto const& site : m_sites) {
-            if (site.top_level_site == *top_level_site)
-                send(site);
-        }
     } else {
         m_client_id = connection.client_id;
     }
@@ -277,7 +237,7 @@ void RequestServerSiteBindings::send(Site const& site) const
     if (!instance)
         return;
 
-    (void)send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), *client_id, site.top_level_site, site.frame_site, site.may_be_without_cross_site_ancestor, site.may_be_same_site);
+    (void)send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), *client_id, site.grant());
 }
 
 }

@@ -95,7 +95,7 @@ void web_devtools_node_grip_fields(DOM::Node& node, void* context, WebDriver::JS
     preview.set("nodeType"sv, node.node_type());
     preview.set("isConnected"sv, node.is_connected());
 
-    auto node_name = preview_text(node.node_name().view());
+    auto node_name = preview_text(node.node_name());
     if (auto const* element = as_if<DOM::Element>(node)) {
         // The nodeName of an HTML element is its tag name in uppercase, but a console writes the tag the way the
         // markup does.
@@ -109,7 +109,7 @@ void web_devtools_node_grip_fields(DOM::Node& node, void* context, WebDriver::JS
         preview.set("attributes"sv, move(attributes));
         preview.set("attributesLength"sv, element->attribute_list_size());
     } else if (auto const* character_data = as_if<DOM::CharacterData>(node)) {
-        preview.set("textContent"sv, preview_text(character_data->data()));
+        preview.set("textContent"sv, preview_text(DOM::data_of(*character_data)));
     } else if (auto const* document = as_if<DOM::Document>(node)) {
         preview.set("location"sv, document->url().serialize());
     }

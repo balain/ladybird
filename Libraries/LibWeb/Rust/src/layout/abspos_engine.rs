@@ -200,6 +200,16 @@ impl<'a> OutOfFlowBox<'a> {
     }
 }
 
+/// An element or pseudo-element that may be an anchor, with the box it would anchor with.
+#[derive(Clone, Copy)]
+struct AnchorCandidate {
+    /// The element, or the generator of the pseudo-element.
+    style_node: StyleNodeID,
+    /// What pseudo-element of `style_node` the candidate is, or 0 for the element itself.
+    generated_for: u8,
+    row: Node,
+}
+
 pub(crate) struct AbsposEngine<'pass> {
     state: &'pass RunState,
     pass: LayoutPass<'pass>,
@@ -510,15 +520,102 @@ impl AbsposEngine<'_> {
             //     when the nearest element that scopes its name around it also scopes the name around the querier.
             let querier_scope =
                 querier_scope_start.and_then(|start| self.nearest_anchor_scope(start, anchor_name, scope_host));
-            let found = arena.last_element_with_anchor_name(scope_host, anchor_name, |&element| {
-                self.anchor_is_acceptable(arena.bound_row(element), positioned_box, containing_block)
-                    && self.nearest_anchor_scope(element, anchor_name, scope_host) == querier_scope
-            });
-            if let Some(element) = found {
-                return Some(arena.bound_row(element));
+            let found = arena
+                .last_element_with_anchor_name(scope_host, anchor_name, |&element| {
+                    self.anchor_is_acceptable(arena.bound_row(element), positioned_box, containing_block)
+                        && self.nearest_anchor_scope(element, anchor_name, scope_host) == querier_scope
+                })
+                .map(|element| AnchorCandidate {
+                    style_node: element,
+                    generated_for: 0,
+                    row: arena.bound_row(element),
+                });
+            // NB: A pseudo-element is in the tree scope of its generator, and inside its generator's anchor-scope. One
+            //     whose own anchor-scope covers the name keeps it from everything, since nothing queries from inside a
+            //     pseudo-element.
+            let found_pseudo_element = arena
+                .pseudo_element_rows_with_anchor_name(anchor_name)
+                .filter(|&(generator, row)| {
+                    arena.tree_scope_host(generator) == scope_host
+                        && !arena.node_style_if_live(row).is_some_and(|style| {
+                            let anchor = style.anchor();
+                            anchor.anchor_scope_all || anchor.anchor_scope_names.raws().contains(&anchor_name)
+                        })
+                        && self.anchor_is_acceptable(row, positioned_box, containing_block)
+                        && self.nearest_anchor_scope(generator, anchor_name, scope_host) == querier_scope
+                })
+                .map(|(generator, row)| AnchorCandidate {
+                    style_node: generator,
+                    generated_for: arena.data(row).generated_for.get(),
+                    row,
+                })
+                .reduce(|last, candidate| {
+                    if self.anchor_candidate_precedes(last, candidate) {
+                        candidate
+                    } else {
+                        last
+                    }
+                });
+            let found = match (found, found_pseudo_element) {
+                (Some(element), Some(pseudo_element)) if self.anchor_candidate_precedes(element, pseudo_element) => {
+                    Some(pseudo_element)
+                }
+                (Some(element), _) => Some(element),
+                (None, pseudo_element) => pseudo_element,
+            };
+            if let Some(found) = found {
+                return Some(found.row);
             }
             scope_host = arena.tree_scope_host(scope_host?);
         }
+    }
+
+    /// Whether the anchor candidate `a` comes before `b` in tree order, where a pseudo-element comes in its place among
+    /// its generator's contents: ::marker and ::before before the generator's children, ::after after them.
+    /// NB: The layout order of boxes is not tree order, as the top layer comes in the order it was added to.
+    fn anchor_candidate_precedes(&self, a: AnchorCandidate, b: AnchorCandidate) -> bool {
+        use super::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER};
+        // NB: Where a candidate comes among the contents of its node, with children between 3 and 4.
+        let place = |candidate: AnchorCandidate| match candidate.generated_for {
+            0 => 0,
+            GENERATED_FOR_MARKER => 1,
+            GENERATED_FOR_BEFORE => 2,
+            GENERATED_FOR_AFTER => 4,
+            _ => 3,
+        };
+        let (a_place, b_place) = (place(a), place(b));
+        self.pass.arena().with_style_store(|engine| {
+            if a.style_node == b.style_node {
+                return a_place < b_place;
+            }
+            let chain = |node: StyleNodeID| {
+                std::iter::successors(Some(node), |&node| engine.dom_parent(node))
+                    .collect::<smallvec::SmallVec<[StyleNodeID; 32]>>()
+            };
+            let (a_chain, b_chain) = (chain(a.style_node), chain(b.style_node));
+            // Walk both from the root end to where they part.
+            let shared = a_chain
+                .iter()
+                .rev()
+                .zip(b_chain.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if shared == 0 {
+                return false;
+            }
+            // NB: A candidate on an ancestor comes before the descendant's, unless it comes after the children.
+            if shared == a_chain.len() {
+                return a_place < 4;
+            }
+            if shared == b_chain.len() {
+                return b_place == 4;
+            }
+            let (left, right) = (a_chain[a_chain.len() - shared - 1], b_chain[b_chain.len() - shared - 1]);
+            std::iter::successors(engine.next_sibling_in_dom_order(left), |&sibling| {
+                engine.next_sibling_in_dom_order(sibling)
+            })
+            .any(|sibling| sibling == right)
+        })
     }
 
     /// The nearest inclusive ancestor of `element` whose anchor-scope covers `anchor_name`, among the elements of the
@@ -852,7 +949,7 @@ impl AbsposEngine<'_> {
                 Some(resolve_anchor_non_math_function),
             )
         };
-        result.resolved.then(|| CssPixels::truncated_value_for(result.value))
+        result.map(CssPixels::truncated_value_for)
     }
 
     fn resolve_anchor_insets(
@@ -912,22 +1009,11 @@ impl AbsposEngine<'_> {
         entry_containing_block_geometry: &ContainingBlockGeometry,
         entry_coordinate_space_box: Node,
     ) -> (Option<formatting_context::ResolvedAnchorInsets>, AnchorResolutionState) {
-        let style = self.style(node);
-        if ![
-            style.inset_top(),
-            style.inset_right(),
-            style.inset_bottom(),
-            style.inset_left(),
-        ]
-        .into_iter()
-        .any(style_values::InsetValue::contains_anchor_function)
-        {
+        let facts = self.facts(node);
+        if containing_block.is_invalid() || !facts.insets_use_anchor_functions() {
             return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
         }
-
-        if containing_block.is_invalid() {
-            return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
-        }
+        let style = facts.style();
         let containing_block_geometry = *entry_containing_block_geometry;
         let default_anchor_box = self.default_anchor(node).unwrap_or(NodeSlotId::INVALID);
         let mut resolution_state = AnchorResolutionState {
@@ -2860,15 +2946,11 @@ impl<'pass> AbsposEngine<'pass> {
         let (available_space, constraints) = out_of_flow_root_space(inputs);
         let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
         let resolved = inputs.resolved_anchor_insets.as_ref();
+        let facts = self.facts(node);
         debug_assert!(
-            resolved.is_some()
-                || !(self.style_of(sized).inset_top().contains_anchor_function()
-                    || self.style_of(sized).inset_right().contains_anchor_function()
-                    || self.style_of(sized).inset_bottom().contains_anchor_function()
-                    || self.style_of(sized).inset_left().contains_anchor_function()),
+            resolved.is_some() || !facts.insets_use_anchor_functions(),
             "an out-of-flow root with anchor() insets must arrive with their resolutions"
         );
-        let facts = self.facts(node);
         let style = facts
             .style()
             .with_anchor_resolved_values(sized.anchor_resolved_values)
@@ -4052,21 +4134,12 @@ impl<'pass> AbsposEngine<'pass> {
         percentage_basis: geometry::LogicalSize,
         percentage_block_insets_have_definite_basis: bool,
     ) -> InFlowBoxInsets {
-        // Most boxes are neither relatively positioned nor carry anchor()
-        // insets, and both facts come straight from the node's style payload.
-        let initial_style = self.style(node);
-        let has_anchor_insets = initial_style.inset_top().contains_anchor_function()
-            || initial_style.inset_right().contains_anchor_function()
-            || initial_style.inset_bottom().contains_anchor_function()
-            || initial_style.inset_left().contains_anchor_function();
-        if !has_anchor_insets && initial_style.position() != positioning::RELATIVE {
-            return InFlowBoxInsets::default();
-        }
+        let facts = self.facts(node);
         let mut insets = InFlowBoxInsets::default();
         // Anchor resolution also refreshes the box's default scroll shift, so
         // an anchor-bearing box resolves its insets even when it turns out not
         // to be relatively positioned.
-        let resolved = if has_anchor_insets {
+        let resolved = if facts.insets_use_anchor_functions() {
             let in_flow_containing_block = self.pass.in_flow_containing_block(node);
             let containing_block_geometry =
                 ContainingBlockGeometry::from_box_metrics(containing_block, FfiCssPixelPoint::default());
@@ -4082,10 +4155,11 @@ impl<'pass> AbsposEngine<'pass> {
         } else {
             None
         };
-        let style = initial_style.with_resolved_insets(resolved.as_ref());
+        let style = facts.style();
         if style.position() != positioning::RELATIVE {
             return insets;
         }
+        let style = style.with_resolved_insets(resolved.as_ref());
         formatting_context::propagate_percentage_block_size_dependency_to_containing_block(
             self.state, &self.pass, node, false,
         );

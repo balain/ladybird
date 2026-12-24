@@ -11,20 +11,23 @@
 //! change.
 
 use super::StyleEngine;
-use super::atoms::{AtomKey, AtomLease};
+use super::atoms::AtomLease;
 use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
     FfiRecordDemand, FfiRecordDemandAnswer, borrow,
 };
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
+use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
 use super::instrumentation::Counter;
+use super::pipeline::compute::DocumentFonts;
 use super::pipeline::projection::ProjectionPublication;
 use super::publication::RecordDemand;
 use super::random_bases::ParkedBaseValues;
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
 use super::{HashMap, StyleAtomID};
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
+use crate::platform::font_plugin::FontPlugin;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -54,7 +57,7 @@ pub(crate) enum EngineWrite {
         sampled_over: Option<u64>,
     },
     /// The host minted these identities, which the engine's tree makes live ahead of anything recorded about them.
-    MintStyleNodes(Box<[u32]>),
+    MintStyleNodes(MintedElements),
     /// The unique node ids the document names the elements of an arriving subtree by.
     ElementUniqueNodeIds(Box<[(StyleNodeID, i64)]>),
     /// Newly minted text identities of an arriving subtree, with what each holds.
@@ -169,10 +172,43 @@ pub(crate) struct UnpublishedInputs {
 }
 
 impl EngineWrite {
+    #[cfg(test)]
+    pub(crate) fn mint_element_for_test() -> Self {
+        let mut identities = super::identities::StyleNodeIdAllocator::default();
+        Self::MintStyleNodes(identities.mint_elements(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_arrival_for_test(node: StyleNodeID) -> Self {
+        Self::TextArrivals(Box::new([TextArrival {
+            node,
+            data: ak::Utf16String::default(),
+            is_in_user_agent_shadow_tree: false,
+            is_password_input: false,
+        }]))
+    }
+
     /// Whether the write may move a fact the host knows of the render state. What a text, an attribute name or an
     /// attribute value spells never does: it stages no style input and touches no layout box.
     pub(crate) fn may_move_facts(&self) -> bool {
         !matches!(self, Self::TextData { .. } | Self::EndStyleUpdate { .. })
+    }
+
+    /// Whether the write is a publication, says where nodes stand in the tree whose links one publishes, or has the
+    /// engine read rows that one made before it holds.
+    pub(crate) fn goes_with_publications(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(_)
+                | Self::DomOrderLinks(_)
+                | Self::RetireTexts(_)
+                | Self::ShadowRoot { .. }
+                | Self::TreeScopeRoot { .. }
+                | Self::SlotAssignedNodes
+                | Self::TopLayerMove { .. }
+                | Self::BoxKindChange { .. }
+                | Self::MoveHover(_)
+        )
     }
 
     pub(crate) fn apply(self, engine: &mut StyleEngine) {
@@ -189,7 +225,11 @@ impl EngineWrite {
             } => {
                 match &mut engine.host.font_resolver {
                     Some(resolver) => resolver.publish(font_faces),
-                    None => engine.host.font_resolver = Some(FontResolverHost::new(font_faces)),
+                    None => {
+                        engine.host.font_resolver = Some(FontResolverHost::new(font_faces));
+                        engine.retained.document_fonts =
+                            DocumentFonts::without_document_element(FontPlugin::the().initial_font_metrics());
+                    }
                 }
                 let font_resolution = engine.retained.font_resolution.get_or_insert_default();
                 font_resolution.forget_earlier_generations();
@@ -220,14 +260,10 @@ impl EngineWrite {
                 identity,
                 sampled_over,
             } => engine.set_pseudo_element_custom_property_data(node, pseudo, data, identity, sampled_over),
-            Self::MintStyleNodes(nodes) => engine.mint_style_nodes(&nodes),
+            Self::MintStyleNodes(nodes) => engine.mint_style_elements(&nodes),
             Self::ElementUniqueNodeIds(ids) => engine.retained.tree.set_unique_node_ids(&ids),
             Self::DomOrderLinks(links) => engine.link_style_nodes_in_dom_order(&links),
-            Self::TextArrivals(texts) => {
-                for text in texts {
-                    engine.retained.tree.mint_arriving_text(text);
-                }
-            }
+            Self::TextArrivals(texts) => engine.retained.tree.mint_arriving_texts(texts),
             Self::Publish(publication) => {
                 let HostPublication {
                     projection,
@@ -287,15 +323,7 @@ impl EngineWrite {
                         .map_or(Default::default(), |data| data.custom_properties()),
                 );
             }
-            Self::AdoptAtom(lease) => {
-                debug_assert!(lease.is_of(engine.retained.atoms.process_atoms()));
-                let atom = match lease.key() {
-                    AtomKey::Raw(raw) => engine.intern_atom(raw).0,
-                    AtomKey::Qualified(namespace, name) => engine.intern_qualified_atom(namespace, name).0,
-                };
-                // The engine took a reference of its own, so the global atom stays the one the lease held.
-                assert_eq!(atom, lease.atom().0, "a document adopts the atom its host interned");
-            }
+            Self::AdoptAtom(lease) => engine.atoms.adopt(lease),
             Self::ParkRandomBaseValues { node, slot } => {
                 *slot.lock().expect("a parked row is never poisoned") =
                     engine.random_base_values.take_element_values(node);
@@ -324,36 +352,6 @@ impl EngineWrite {
 
 /// Queues `write` for the render state of `host`'s document.
 pub(super) fn queue(host: &DocumentHost, write: EngineWrite) {
-    host.queue_change(ArenaChange::Engine(write));
-}
-
-/// Publishes the document's `@font-face` table and the memo of the cascades resolved from it, which every later font
-/// resolution of the engine reads. Takes one reference to each. The shadow tree scopes that declare
-/// `@font-feature-values` are the ones whose values the table carries beside the document's.
-///
-/// # Safety
-/// `host` must be a live document host, `snapshot` and `memo` a live `Web::CSS::FontFaceSnapshot` and
-/// `FontCascadeMemo`, and `feature_values_shadow_scopes` must point at `feature_values_shadow_scope_count` scopes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_publish_font_faces(
-    host: &DocumentHost,
-    snapshot: *const c_void,
-    memo: *const c_void,
-    feature_values_shadow_scopes: *const u32,
-    feature_values_shadow_scope_count: usize,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let font_faces = unsafe { PublishedFontFaces::adopt(snapshot, memo) };
-    // SAFETY: Guaranteed by the caller.
-    let feature_values_shadow_scopes =
-        unsafe { borrow(feature_values_shadow_scopes, feature_values_shadow_scope_count) }
-            .iter()
-            .map(|&scope| TreeScopeID(scope))
-            .collect();
-    let write = EngineWrite::PublishFontFaces {
-        font_faces,
-        feature_values_shadow_scopes,
-    };
     host.queue_change(ArenaChange::Engine(write));
 }
 
@@ -425,22 +423,19 @@ pub unsafe extern "C" fn style_engine_set_pseudo_element_custom_property_data(
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Mints an identity into each slot of `nodes`, text identities where `text`, otherwise element ones, and makes them
-/// live in the engine.
+/// Mint the identity of the document itself.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mint_style_nodes(host: &DocumentHost, text: bool, nodes: ak::SpanMut<'_, u32>) {
-    mint_style_nodes(host, text, nodes.into_slice());
+pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
+    mint_style_nodes(host, 1).only().raw()
 }
 
-pub(crate) fn mint_style_nodes(host: &DocumentHost, text: bool, nodes: &mut [u32]) -> usize {
-    let reused = host.engine_memo().identities.borrow_mut().mint(text, nodes);
-    host.engine_memo()
-        .projection
-        .borrow_mut()
-        .writes()
-        .mint(nodes.iter().copied().filter_map(StyleNodeID::from_raw));
-    host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes((&*nodes).into())));
-    reused
+/// The host publishes the nodes' facts under the same identities it sends the engine.
+/// A shadow root can take its identity alone before any of its descendants arrive.
+pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
+    let nodes = host.engine_memo().identities.borrow_mut().mint_elements(count);
+    host.engine_memo().projection.borrow_mut().writes().mint(nodes.iter());
+    host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes(nodes.clone())));
+    nodes
 }
 
 /// Whether the host's projection row of `node` holds the attribute `name`.
@@ -704,11 +699,6 @@ fn ask_record_demand(
 
 /// What the host knows of its document's style engine, which answers the host's reads without asking the render owner.
 pub(crate) struct EngineMemo {
-    /// The record of each style record identity the host asked about: a published record never changes while it is
-    /// live, and no other record ever takes its identity, as each identity carries the generation of its slot.
-    /// The records the host holds for the records it asked for or a transaction carried, by record, which the engine
-    /// holds while it holds the record.
-    pub(crate) views: Memo<*const crate::css::style::pipeline::Record>,
     /// The custom-property environments the engine holds for elements.
     pub(crate) held: std::cell::RefCell<HeldEnvironments>,
     /// The element style inputs the engine defers.
@@ -750,8 +740,7 @@ impl EngineMemo {
     pub(crate) fn report_memory(&self, report: &mut super::memory_report::MemoryReport) {
         use crate::heap_size::{map_bytes, vec_bytes};
         let unpublished = self.unpublished.borrow();
-        let bytes = size_of::<Memo<*const c_void>>()
-            + self.held.borrow().heap_size()
+        let bytes = self.held.borrow().heap_size()
             + self.deferred.borrow().heap_size()
             + self.baselines.borrow().heap_size()
             + self.atoms.borrow().heap_size()
@@ -813,19 +802,6 @@ impl EngineMemo {
         self.identities.borrow_mut().release(released);
     }
 
-    pub(crate) fn forget_released_animation_overlay_records(&self, released: &super::ReleasedAnimationOverlayRecords) {
-        if released.overflowed() {
-            let is_animation_overlay = |key: u64| {
-                super::computed::FinalStyleRecordID::from_raw(key).is_some_and(|record| record.is_animation_overlay())
-            };
-            self.views.forget_where(is_animation_overlay);
-            return;
-        }
-        for record in released.records() {
-            self.views.forget(record);
-        }
-    }
-
     /// Follows `change`, a write the host queued for the engine, as the host makes it.
     pub(crate) fn follow(&self, change: &super::boundary::StyleChange) {
         self.baselines.borrow_mut().follow(change);
@@ -840,7 +816,6 @@ impl EngineMemo {
 impl Default for EngineMemo {
     fn default() -> Self {
         Self {
-            views: Memo::new(std::ptr::null()),
             held: Default::default(),
             deferred: Default::default(),
             baselines: Default::default(),
@@ -1056,21 +1031,6 @@ impl DeferredInputs {
     }
 }
 
-/// The record the host holds for `style_record` the host has without asking: one it asked for before, or one the style
-/// transaction it drains carried. A published record never changes while it is live.
-pub(crate) fn known_host_record(
-    host: &DocumentHost,
-    style_record: u64,
-) -> Option<*const crate::css::style::pipeline::Record> {
-    let memo = &host.engine_memo().views;
-    if let Some(style) = memo.get(style_record) {
-        return Some(style);
-    }
-    let style = host.transaction_record(style_record)?;
-    memo.set(style_record, style);
-    Some(style)
-}
-
 /// The before-change style the current style stabilization epoch decides the transitions of `node`'s element, or of
 /// one of its pseudo-elements, against: a record the host takes a reference to before it lets go of the baselines, or
 /// null where the target held no style. Sets `recorded` to whether a pass has recorded the baseline. The host knows it
@@ -1134,6 +1094,23 @@ pub extern "C" fn style_engine_begin_composition_settling(host: &DocumentHost, r
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_end_composition_settling(host: &DocumentHost, read: &BegunRead) {
     with_engine(read, host, |engine| engine.end_composition_settling());
+}
+
+/// Note that the host kept `record` as the style of `node`, which the installation it takes told it to clear.
+///
+/// # Safety
+/// `record` must be null or a record the host holds a reference to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_keep_descendant_style(
+    host: &DocumentHost,
+    read: &BegunRead,
+    node: u32,
+    record: *const super::pipeline::Record,
+) {
+    let node = StyleNodeID::from_raw(node).expect("a kept style is an element's");
+    // SAFETY: Guaranteed by the caller.
+    let record = unsafe { super::bridge::retain_host_record(record.cast()) };
+    with_engine(read, host, |engine| engine.keep_descendant_style(node, record));
 }
 
 #[unsafe(no_mangle)]
@@ -1250,127 +1227,20 @@ pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
     }
 }
 
-type MemoSlot<T> = std::cell::Cell<(u64, T)>;
-
-/// A direct-mapped memo of one answer per key, which keeps the answers of the keys the host asked about last. It doubles
-/// with the answers it is told, up to its full size, so that a document of a few elements holds a small one.
-pub(crate) struct Memo<T: Copy> {
-    slots: std::cell::RefCell<Box<[MemoSlot<T>]>>,
-    answers_told: std::cell::Cell<usize>,
-    empty: T,
-}
-
-impl<T: Copy> Memo<T> {
-    const FIRST_SLOTS: usize = 8;
-    const MAX_SLOTS: usize = 256;
-    /// No record has this identity: a base record's leaves the top bit clear, and an overlay's generation is below it.
-    const NO_KEY: u64 = u64::MAX;
-
-    fn new(empty: T) -> Self {
-        Self {
-            slots: std::cell::RefCell::new(Self::empty_slots(Self::FIRST_SLOTS, empty)),
-            answers_told: std::cell::Cell::new(0),
-            empty,
-        }
-    }
-
-    fn empty_slots(count: usize, empty: T) -> Box<[MemoSlot<T>]> {
-        (0..count)
-            .map(|_| std::cell::Cell::new((Self::NO_KEY, empty)))
-            .collect()
-    }
-
-    fn slot(slots: &[MemoSlot<T>], key: u64) -> &MemoSlot<T> {
-        &slots[(key ^ (key >> 32)) as usize & (slots.len() - 1)]
-    }
-
-    pub(crate) fn get(&self, key: u64) -> Option<T> {
-        let (held, answer) = Self::slot(&self.slots.borrow(), key).get();
-        (held == key).then_some(answer)
-    }
-
-    pub(crate) fn set(&self, key: u64, answer: T) {
-        let told = self.answers_told.get() + 1;
-        self.answers_told.set(told);
-        let mut slots = self.slots.borrow_mut();
-        if told > slots.len() && slots.len() < Self::MAX_SLOTS {
-            let grown = Self::empty_slots(slots.len() * 2, self.empty);
-            for slot in slots.iter() {
-                let (held, kept) = slot.get();
-                if held != Self::NO_KEY {
-                    Self::slot(&grown, held).set((held, kept));
-                }
-            }
-            *slots = grown;
-        }
-        Self::slot(&slots, key).set((key, answer));
-    }
-
-    fn forget(&self, key: u64) {
-        let slots = self.slots.borrow();
-        let slot = Self::slot(&slots, key);
-        let (held, answer) = slot.get();
-        if held == key {
-            slot.set((Self::NO_KEY, answer));
-        }
-    }
-
-    fn forget_where(&self, forgets: impl Fn(u64) -> bool) {
-        for slot in self.slots.borrow().iter() {
-            let (held, answer) = slot.get();
-            if held != Self::NO_KEY && forgets(held) {
-                slot.set((Self::NO_KEY, answer));
-            }
-        }
-    }
-}
-
-/// The engine's id of the native rule `identity` names, plus one, or 0 for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_native_rule_id(
+/// What the document's style engine holds on the heap, by owner, with the elements the document holds and those of them
+/// holding a style record, past what `sizer` has counted already.
+pub(crate) fn memory_report(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u32 {
-    with_engine(read, host, |engine| {
-        engine.native_rule_id(identity).map_or(0, |id| id.0 + 1)
-    })
-}
-
-/// The name of the style memory owner at `index`, with its length written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_owner_name(index: usize, out_name_length: &mut usize) -> *const u8 {
-    let Some(owner) = super::memory_report::MemoryOwner::ALL.get(index) else {
-        return std::ptr::null();
-    };
-    let name = owner.name();
-    *out_name_length = name.len();
-    name.as_ptr()
-}
-
-/// What the document's style engine holds on the heap, by owner, as a job on the render owner: the bytes of each owner
-/// in the order `style_engine_memory_owner_name` names them, with the elements the document holds and those of them
-/// holding a style record.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_report(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    out_bytes: ak::SpanMut<'_, u64>,
-    out_elements: &mut u64,
-    out_styled_elements: &mut u64,
-) -> usize {
-    use super::memory_report::MemoryOwner;
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(arena));
+    read: &BegunRead,
+    sizer: crate::heap_size::HeapSizer,
+) -> super::memory_report::MemoryReport {
+    let report = super::memory_report::MemoryReport::past(sizer);
+    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(report, arena));
     // NB: The host's rows share every chunk they were not written in since the barrier with the
     //     published projection the engine counted.
     host.engine_memo().projection.borrow().report_memory(&mut report);
     host.engine_memo().report_memory(&mut report);
-    for (slot, owner) in out_bytes.into_slice().iter_mut().zip(MemoryOwner::ALL) {
-        *slot = report.bytes(*owner) as u64;
-    }
-    *out_elements = report.elements as u64;
-    *out_styled_elements = report.styled_elements as u64;
-    MemoryOwner::COUNT
+    report
 }
 
 /// Lets go of what the style passes of `host`'s document work in and keep for the next one, for a document that has not
@@ -1382,57 +1252,15 @@ pub extern "C" fn style_engine_trim_scratch(host: &DocumentHost, read: &crate::r
     host.ask(read, |state| state.arena_handle_mut().trim_scratch());
 }
 
-/// A record of the allocations reports have counted, for [`style_engine_memory_beyond`].
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_create() -> *mut crate::heap_size::HeapSizer {
-    Box::into_raw(Box::default())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_destroy(
-    sizer: crate::css::ffi_support::OwnedBox<crate::heap_size::HeapSizer>,
-) {
-    drop(sizer);
-}
-
-/// What the document's style engine holds on the heap that the reports `sizer` has been through have not counted.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_beyond(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    sizer: &mut crate::heap_size::HeapSizer,
-) -> u64 {
-    use super::memory_report::{MemoryOwner, MemoryReport};
-    let report = MemoryReport::past(std::mem::take(sizer));
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report_into(report, arena));
-    host.engine_memo().projection.borrow().report_memory(&mut report);
-    host.engine_memo().report_memory(&mut report);
-    *sizer = std::mem::take(&mut report.sizer);
-    MemoryOwner::ALL.iter().map(|&owner| report.bytes(owner) as u64).sum()
-}
-
-/// The name of the engine's counter at `index`, with its length and value written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_counter(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    index: usize,
-    out_value: &mut u64,
-    out_name_length: &mut usize,
-) -> *const u8 {
-    let counter = with_engine(read, host, |engine| {
+/// The name and the value of each of the engine's counters.
+pub(crate) fn counters(host: &DocumentHost, read: &BegunRead) -> Vec<(&'static str, u64)> {
+    with_engine(read, host, |engine| {
         let retired = engine.computed_group_sets.retired_animation_overlay_records();
         engine
             .counters
             .set(Counter::RetiredAnimationOverlayRecords, retired as u64);
-        engine.counters().iter().nth(index)
-    });
-    let Some((name, value)) = counter else {
-        return std::ptr::null();
-    };
-    *out_value = value;
-    *out_name_length = name.len();
-    name.as_ptr()
+        engine.counters().iter().collect()
+    })
 }
 
 /// Decides what the transition step of the target `input` names, which holds the transitions `existing`, does to its

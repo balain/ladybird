@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -16,9 +20,15 @@ mod rust_panic;
 pub mod bsp_tree;
 pub mod color;
 pub mod corner_radii;
+pub mod face;
+pub mod face_font;
 pub mod filter;
 pub mod font;
-pub mod font_catalog;
+mod font_capitals;
+pub mod font_database;
+mod font_metrics;
+#[cfg(feature = "fontconfig")]
+mod fontconfig;
 pub mod geometry;
 mod glyph_ink;
 mod harfbuzz;
@@ -30,11 +40,31 @@ pub mod paint_enums;
 pub mod path;
 pub mod png_encoder;
 pub mod sfnt;
+// NB: LibGfx's copy of the crate has this on every platform. Another copy has it where nothing in it depends on the
+//     features of the crate.
+#[cfg(any(
+    feature = "fontconfig",
+    feature = "direct-write",
+    feature = "core-text",
+    target_os = "android",
+    test
+))]
+mod system_fonts;
 pub mod text_layout;
 mod text_shaping;
+pub mod typeface;
 pub mod woff;
 pub mod woff2;
 pub mod yuv;
+
+#[cfg(any(
+    feature = "fontconfig",
+    feature = "direct-write",
+    feature = "core-text",
+    target_os = "android",
+    test
+))]
+use system_fonts::ipc_types;
 
 pub use color::*;
 pub use corner_radii::*;

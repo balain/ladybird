@@ -47,7 +47,7 @@ async fn looks_a_name_up_to_connect(
         .wait_for(|message| match message {
             request_server_control_client::Message::ResolveHostWithSystemResolver(_) => Some(true),
             request_server_control_client::Message::RetrieveHttpCookie(retrieve)
-                if retrieve.request_id == request_id =>
+                if retrieve.client_id == client.id && retrieve.url == super::harness::wire_url(url) =>
             {
                 Some(false)
             }
@@ -102,7 +102,7 @@ fn proxy_given_by_name_is_pinned_to_the_addresses_found() {
 
             let mut looked_up_names = Vec::new();
             let finished = service
-                .handle_messages_until(client.wait_for_request_finished(request_id), |service, message| {
+                .handle_messages_until(client.wait_for_request_finished(request_id), |_, message, reply_to| {
                     let request_server_control_client::Message::ResolveHostWithSystemResolver(resolve) = message else {
                         return;
                     };
@@ -111,11 +111,12 @@ fn proxy_given_by_name_is_pinned_to_the_addresses_found() {
                     } else {
                         vec![ByteString(b"127.0.0.1".to_vec())]
                     };
-                    service.post(request_server_control::messages::ResolvedHostWithSystemResolver {
-                        resolution_id: resolve.resolution_id,
-                        addresses: Some(addresses),
-                        canonical_name: None,
-                    });
+                    libipc_rust::Reply::new(reply_to).send(
+                        request_server_control_client::messages::ResolveHostWithSystemResolverResponse {
+                            addresses: Some(addresses),
+                            canonical_name: None,
+                        },
+                    );
                     looked_up_names.push(String::from_utf8_lossy(&resolve.host.0).into_owned());
                 })
                 .await;

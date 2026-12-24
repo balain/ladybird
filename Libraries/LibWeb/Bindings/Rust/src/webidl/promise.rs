@@ -23,6 +23,7 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{hook_exception_in_realm, wrap_wrappable};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::InterfaceCell;
+use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::pending_exception::take_pending_exception;
 use crate::bindings::promise::{
     ReactionSteps, WebIdlPromise, create_promise, create_rejected_promise, create_resolved_promise,
@@ -32,7 +33,7 @@ use crate::bindings::promise::{
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::wrapper::wrap_rust_interface_object;
-use crate::webidl::dom_exception::AnyDOMException;
+use crate::webidl::dom_exception::{AnyDOMException, web_dom_exception_create};
 
 unsafe extern "C" {
     /// Performs the WebIDL::ReactionSteps. Writes the promise that they return, or puts what the steps threw into the
@@ -252,6 +253,26 @@ pub extern "C" fn web_webidl_reject_promise_with_dom_exception(
     let realm = settings.map_or_else(|| promise_realm(promise), realm_of_settings);
     let wrapper = with_call_context(vm, realm, |cx| AnyDOMException::of_cell(exception).wrap(cx));
     reject_promise(vm, promise, Value::from_object(wrapper));
+}
+
+/// Rejects each of the promises with one DOMException, for libweb_rust: https://webidl.spec.whatwg.org/#reject
+///
+/// # Safety
+///
+/// `promises` must be the start of `count` live promises.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_webidl_reject_promises(
+    promises: *const *mut c_void,
+    count: usize,
+    name: LentUtf16String<'_>,
+    message: LentUtf16String<'_>,
+) {
+    let exception = web_dom_exception_create(name.to_utf16_string(), message.to_utf16_string());
+    // SAFETY: Guaranteed by the caller.
+    for &promise in unsafe { ak::slice_from_raw_parts(promises, count) } {
+        // SAFETY: The exception is live, as the stack holds it.
+        web_webidl_reject_promise_with_dom_exception(None, promise, unsafe { InterfaceCell::from_raw(exception) });
+    }
 }
 
 /// The WebIDL::SimpleExceptionType of C++.
@@ -586,21 +607,16 @@ impl EmbedderValue for PromiseReactionCallbacks {
     const CLASS: &'static EmbedderClass<Self> = &PROMISE_REACTION_CALLBACKS_CLASS;
 }
 
-/// react_to_promise(), for C++, with steps that invoke the first callback with the value the promise is fulfilled
-/// with, or the second callback with the reason it is rejected with, and "report":
 /// https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webidl_react_to_promise_with_callbacks(
-    promise: *mut c_void,
-    on_fulfilled: &LentCppCell<cpp_class::CallbackType>,
-    on_rejected: &LentCppCell<cpp_class::CallbackType>,
+pub(crate) fn react_to_promise_with_callbacks(
+    vm: &Vm,
+    promise: WebIdlPromise,
+    on_fulfilled: CallbackFunction,
+    on_rejected: CallbackFunction,
 ) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: C++ lends a live promise.
-    let promise = unsafe { promise_from_abi(promise) };
     let callbacks = PROMISE_REACTION_CALLBACKS_CLASS.allocate(vm, |_| PromiseReactionCallbacks {
-        on_fulfilled: CallbackFunction::from_lent(on_fulfilled),
-        on_rejected: CallbackFunction::from_lent(on_rejected),
+        on_fulfilled,
+        on_rejected,
     });
     react_to_promise(
         vm,

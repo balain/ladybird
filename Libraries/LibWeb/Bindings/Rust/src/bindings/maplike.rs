@@ -23,9 +23,7 @@ use crate::bindings::world::StoredValue;
 
 /// What the implementation of an interface with a maplike declaration, whose keys are strings, implements.
 pub(crate) trait Maplike: Interface {
-    fn has(vm: &Vm) -> ThrowCompletionOr<Value> {
-        map_has::<Self>(vm)
-    }
+    fn map_size(&self) -> usize;
 
     /// https://webidl.spec.whatwg.org/#dfn-map-entries
     ///
@@ -38,6 +36,10 @@ pub(crate) trait Maplike: Interface {
     fn map_value(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> Option<Value> {
         let key = key.clone().to_js(cx).expect("a string converts to a JS value");
         self.map_entries(cx).map_get(key)
+    }
+
+    fn map_contains(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> bool {
+        self.map_value(cx, key).is_some()
     }
 }
 
@@ -97,12 +99,12 @@ pub(crate) fn with_context_of_map<R>(
 // https://webidl.spec.whatwg.org/#js-map-size
 pub(crate) fn map_size<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     // 1. Let O be the this value, implementation-checked against A with identifier "size" and type "getter".
-    let (_, implementation, cx) = this_implementation::<T>(vm, "size", SecurityCheckType::Getter)?;
+    let (_, implementation, _) = this_implementation::<T>(vm, "size", SecurityCheckType::Getter)?;
 
     // 2. Let map be the map entries of the IDL value that represents a reference to O.
-    let map = cx.with_brand(|cx| implementation.map_entries(cx));
+    let map = &implementation;
 
-    // 3. Return map's size, converted to a JavaScript value.
+    // 3. Return map’s size, converted to a JavaScript value.
     Ok(Value::from_f64(map.map_size() as f64))
 }
 
@@ -174,28 +176,23 @@ pub(crate) fn map_for_each<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The map entries of the this value, and the key argument converted to the key type and back to a JS value.
-fn entries_and_key<T: Maplike>(vm: &Vm, identifier: &str) -> ThrowCompletionOr<(Gc<Map>, Value)> {
-    let (_, implementation, cx) = this_implementation::<T>(vm, identifier, SecurityCheckType::Method)?;
-    let map = cx.with_brand(|cx| implementation.map_entries(cx));
-    let key = to_dom_string(vm, vm.argument(0))?;
-    Ok((map, cx.with_brand(|cx| key.to_js(cx))?))
-}
-
 // https://webidl.spec.whatwg.org/#js-map-get
 pub(crate) fn map_get<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     // 1. Let O be the this value, implementation-checked against A with identifier "get" and type "method".
     let (_, implementation, cx) = this_implementation::<T>(vm, "get", SecurityCheckType::Method)?;
 
+    // 2. Let map be the map entries of the IDL value that represents a reference to O.
+    let map = &implementation;
+
     // 3. Let keyType be the key type specified in the maplike declaration.
-    // 4. Let keyArg be the first argument passed to this function, or undefined if not supplied.
-    // 5. Let key be keyArg converted to an IDL value of type keyType.
+    // 4. Let key be keyArg converted to an IDL value of type keyType.
     let key = to_dom_string(vm, vm.argument(0))?;
 
-    // 7. If map[key] exists, then return map[key], converted to a JavaScript value.
-    // 8. Return undefined.
+    // 5. If key is -0, set key to +0.
+    // NB: DOMString conversion cannot produce a numeric -0 key.
+    // 6. If map[key] exists, then return map[key], converted to a JavaScript value.
     Ok(cx
-        .with_brand(|cx| implementation.map_value(cx, &key))
+        .with_brand(|cx| map.map_value(cx, &key))
         .map_or(Value::UNDEFINED, |value| {
             cx.with_brand(|cx| StoredValue::from(value).load(cx).raw())
         }))
@@ -204,14 +201,19 @@ pub(crate) fn map_get<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
 // https://webidl.spec.whatwg.org/#js-map-has
 pub(crate) fn map_has<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     // 1. Let O be the this value, implementation-checked against A with identifier "has" and type "method".
-    // 2. Let map be the map entries of the IDL value that represents a reference to O.
-    // 3. Let keyType be the key type specified in the maplike declaration.
-    // 4. Let keyArg be the first argument passed to this function, or undefined if not supplied.
-    // 5. Let key be keyArg converted to an IDL value of type keyType.
-    let (map, key) = entries_and_key::<T>(vm, "has")?;
+    let (_, implementation, cx) = this_implementation::<T>(vm, "has", SecurityCheckType::Method)?;
 
-    // 7. If map[key] exists, then return true, otherwise return false.
-    Ok(Value::from_bool(map.map_has(key)))
+    // 2. Let map be the map entries of the IDL value that represents a reference to O.
+    let map = &implementation;
+
+    // 3. Let keyType be the key type specified in the maplike declaration.
+    // 4. Let key be keyArg converted to an IDL value of type keyType.
+    let key = to_dom_string(vm, vm.argument(0))?;
+
+    // 5. If key is -0, set key to +0.
+    // NB: DOMString conversion cannot produce a numeric -0 key.
+    // 6. If map[key] exists, then return true; otherwise return false.
+    Ok(Value::from_bool(cx.with_brand(|cx| map.map_contains(cx, &key))))
 }
 
 // https://webidl.spec.whatwg.org/#js-map-set

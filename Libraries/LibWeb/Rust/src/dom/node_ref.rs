@@ -40,6 +40,7 @@ use super::attr::NamedNodeMapCore;
 use super::element_core::ElementCore;
 use super::element_objects::HTMLElementObjectWithPayload;
 use super::element_objects::RustPayload;
+use super::element_objects::SVGElementObject;
 use super::event_target::EventTargetRef;
 use super::mutation_observers::RareDataField;
 use super::node::Node;
@@ -58,9 +59,10 @@ use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_core::ProcessingInstructionCore;
 use super::node_core::TreeVersions;
+use super::node_objects::AttrObject;
+use super::node_objects::DocumentObject;
 use super::node_objects::DocumentTypeObject;
 use super::node_objects::ProcessingInstructionObject;
-use super::prefix::AttrPrefix;
 use super::prefix::DocumentFragmentPrefix;
 use super::prefix::DocumentPrefix;
 use super::prefix::ElementPrefix;
@@ -68,12 +70,16 @@ use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::prefix_of;
+use super::rare_extras::ensure_text_extras;
+use super::rare_extras::text_extras;
+use super::slots::SHADOW_ROOT_IS_USER_AGENT_INTERNAL;
 use super::slots::ShadowRootCore;
 use super::slots::SlotCore;
 use super::slots::is_slot;
 use crate::animations::element_animations::ElementAnimations;
 use crate::css::style::tree::StyleNodeID;
 use crate::stage::MainThread;
+use crate::svg::svg_element::SvgElementState;
 
 /// A node held by code that changes the DOM, valid across tree changes, allocation and script for as long as it is
 /// held on the stack. See the module documentation for the rules it keeps.
@@ -108,12 +114,9 @@ impl<'a> From<Node<'a>> for NodeRef {
 
 impl NodeRef {
     /// The node `cell` is, as an FFI entry point that holds a main thread token is handed it.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be a live node.
+    /// The reference to the cell shows that it is live, and the stack that holds the result keeps it alive from there.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &NodeCell, _main_thread: &MainThread<'_>) -> Self {
+    pub(crate) fn from_cell(cell: &NodeCell, _main_thread: &MainThread<'_>) -> Self {
         Self {
             cell: NonNull::from(cell),
         }
@@ -223,7 +226,7 @@ impl NodeRef {
 
     /// The node's rare data field, which C++ writes as it allocates the rare data.
     #[inline(always)]
-    pub(super) fn rare_data(&self) -> &RareDataField {
+    pub(crate) fn rare_data(&self) -> &RareDataField {
         // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
         //         reference is held.
         &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.rare_data
@@ -293,8 +296,22 @@ impl NodeRef {
 
     /// https://dom.spec.whatwg.org/#concept-tree-child
     #[inline(always)]
-    pub fn children(self) -> impl Iterator<Item = NodeRef> {
+    pub fn children(self) -> impl Iterator<Item = NodeRef> + Clone {
         core::iter::successors(self.first_child(), |child| child.next_sibling())
+    }
+
+    /// The first preceding sibling that is an element.
+    #[inline(always)]
+    pub(crate) fn previous_element_sibling(self) -> Option<NodeRef> {
+        core::iter::successors(self.previous_sibling(), |sibling| sibling.previous_sibling())
+            .find(|sibling| sibling.is_element())
+    }
+
+    /// The first following sibling that is an element.
+    #[inline(always)]
+    pub(crate) fn next_element_sibling(self) -> Option<NodeRef> {
+        core::iter::successors(self.next_sibling(), |sibling| sibling.next_sibling())
+            .find(|sibling| sibling.is_element())
     }
 
     /// The ancestors of this node, from its parent up.
@@ -401,8 +418,8 @@ impl NodeRef {
         if self.class_id() != NodeClassId::Attr {
             return None;
         }
-        // SAFETY: Every Attr node starts with an AttrPrefix, which Attr.cpp asserts.
-        Some(&unsafe { prefix_of::<AttrPrefix, _>(self.pinned_cell()) }.core)
+        // SAFETY: Rust makes every Attr node as an AttrObject.
+        Some(&unsafe { prefix_of::<AttrObject, _>(self.pinned_cell()) }.core)
     }
 
     /// The processing instruction's core, read for as long as the reference is borrowed, during which nothing may call
@@ -464,12 +481,18 @@ impl NodeRef {
                 Some(&unsafe { prefix_of::<DocumentPrefix, _>(self.pinned_cell()) }.tree_versions)
             }
             NodeType::DOCUMENT_FRAGMENT_NODE => {
-                // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp
-                //         asserts.
+                // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix.
                 Some(&unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.pinned_cell()) }.tree_versions)
             }
             _ => None,
         }
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-node-document
+    #[inline(always)]
+    pub(crate) fn document_object(&self) -> &DocumentObject {
+        // SAFETY: A live node keeps its node document alive, and all document classes start with a DocumentObject.
+        unsafe { prefix_of::<DocumentObject, _>(self.document().pinned_cell()) }
     }
 
     /// The core of the node's node document, read for as long as the reference is borrowed, during which nothing may
@@ -504,33 +527,34 @@ impl NodeRef {
         Self::follow(self.element_core()?.shadow_root())
     }
 
-    /// The assigned slot of a slottable, an element or a Text node, which DOM::Element keeps in its core and DOM::Text in
-    /// the core in its rare data, or none for any other node.
+    /// The assigned slot of a slottable, an element or a Text node, or none for any other node.
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
     pub fn assigned_slot(self) -> Option<NodeRef> {
         if !self.cpp_flags().has(CPP_NODE_HAS_ASSIGNED_SLOT) {
             return None;
         }
-        match self.node_type() {
-            NodeType::ELEMENT_NODE => Self::follow(self.element_core()?.assigned_slot()),
-            NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE => {
-                // SAFETY: The node is a Text node.
-                Self::follow(unsafe { self.rare_data().text_core() }?.assigned_slot())
-            }
-            _ => None,
+        Self::follow(match self.element_core() {
+            Some(core) => core.assigned_slot(),
+            None => text_extras(self)?.core.assigned_slot(),
+        })
+    }
+
+    /// Sets the assigned slot of this node, an element or a Text node.
+    /// https://dom.spec.whatwg.org/#slotable-assigned-slot
+    pub(super) fn set_assigned_slot(self, main_thread: &mut MainThread<'_>, slot: Option<NodeRef>) {
+        self.cpp_flags().set(CPP_NODE_HAS_ASSIGNED_SLOT, slot.is_some());
+        let slot = slot.map(NodeRef::pointer);
+        match self.element_core() {
+            Some(core) => core.set_assigned_slot(slot),
+            None => ensure_text_extras(main_thread, self).core.set_assigned_slot(slot),
         }
     }
 
-    /// The maximum length of the text of the form control whose value this node holds, which DOM::Text keeps in the
-    /// core in its rare data, if it is a Text node and has one.
+    /// The maximum length of the text of the form control whose value this node holds, if it is a Text node and has one.
     #[inline(always)]
     pub(crate) fn text_max_length(self) -> Option<u32> {
-        if !matches!(self.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE) {
-            return None;
-        }
-        // SAFETY: The node is a Text node.
-        unsafe { self.rare_data().text_core() }?.max_length()
+        text_extras(self)?.core.max_length()
     }
 
     /// Marks this node, a Text node, as one that holds the value of a password input, or not.
@@ -544,16 +568,11 @@ impl NodeRef {
             self.node_type(),
             NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE
         ));
-        // NB: A Text node without rare data has no maximum length.
-        // SAFETY: The node is a Text node.
-        if max_length.is_none() && unsafe { self.rare_data().text_core() }.is_none() {
+        // NB: A Text node without extras has no maximum length.
+        if max_length.is_none() && text_extras(self).is_none() {
             return;
         }
-        super::hooks::ensure_rare_data(main_thread, self);
-        // SAFETY: The node is a Text node, which now has its rare data.
-        unsafe { self.rare_data().text_core() }
-            .expect("a Text node with rare data has a core")
-            .set_max_length(max_length);
+        ensure_text_extras(main_thread, self).core.set_max_length(max_length);
     }
 
     /// The node after this one in tree order that is a descendant of `root`, an inclusive ancestor of it, or none.
@@ -591,8 +610,19 @@ impl NodeRef {
         if !self.class_id().is_a(NodeClassId::HTMLElement) {
             return None;
         }
-        // SAFETY: Every HTML element starts with an HTMLElementPrefix, which HTMLElement.cpp asserts.
+        // SAFETY: Every HTML element starts with an HTMLElementPrefix, which ElementObjects.cpp asserts.
         Some(unsafe { prefix_of::<HTMLElementPrefix, _>(self.pinned_cell()) })
+    }
+
+    /// The state of an SVG element, read for as long as the reference is borrowed, or none for a node that is no SVG
+    /// element.
+    #[inline(always)]
+    pub(crate) fn svg_element_state(&self) -> Option<&SvgElementState> {
+        if !self.class_id().is_a(NodeClassId::SVGElement) {
+            return None;
+        }
+        // SAFETY: The node is an SVG element.
+        Some(unsafe { SVGElementObject::state_at(self.pinned_cell().cast()) })
     }
 
     /// The core of a slot, read for as long as the reference is borrowed, during which nothing may call into C++, or
@@ -624,7 +654,7 @@ impl NodeRef {
         if self.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
             return None;
         }
-        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp asserts.
+        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix.
         Some(&unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.pinned_cell()) }.core)
     }
 
@@ -635,26 +665,15 @@ impl NodeRef {
         if !self.is_shadow_root() {
             return None;
         }
-        // SAFETY: Every shadow root starts with a ShadowRootPrefix, which ShadowRoot.cpp asserts.
+        // SAFETY: Every shadow root starts with a ShadowRootPrefix.
         Some(&unsafe { prefix_of::<ShadowRootPrefix, _>(self.pinned_cell()) }.core)
     }
 
-    /// Whether the node is a shadow root that is user-agent internal, which DOM::ShadowRoot keeps right after the
-    /// ShadowRootPrefix it starts with.
+    /// Whether the node is a shadow root that is user-agent internal.
     #[inline(always)]
     pub(crate) fn is_user_agent_internal_shadow_root(&self) -> bool {
-        if !self.is_shadow_root() {
-            return false;
-        }
-        // SAFETY: Every shadow root starts with a ShadowRootPrefix, right after which DOM::ShadowRoot keeps the bool
-        //         m_user_agent_internal, which ShadowRoot.cpp asserts.
-        unsafe {
-            self.pinned_cell()
-                .cast::<u8>()
-                .add(size_of::<ShadowRootPrefix>())
-                .cast::<bool>()
-                .read()
-        }
+        self.shadow_root_core()
+            .is_some_and(|core| core.flags() & SHADOW_ROOT_IS_USER_AGENT_INTERNAL != 0)
     }
 
     /// The CPP_NODE_* flags of the node.
@@ -708,7 +727,7 @@ impl NodeRef {
         if self.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
             return None;
         }
-        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp asserts.
+        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix.
         Self::follow(
             unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.pinned_cell()) }
                 .core

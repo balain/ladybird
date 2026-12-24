@@ -98,6 +98,7 @@ QColor opaque_panel_edge();
 bool shows_opaque_pixels_only(QWidget const&);
 
 QString menu_zoom_row_style_sheet();
+QString menu_list_style_sheet();
 QMenu* create_width_limited_menu(QString const& title, QWidget& parent);
 // Where the application style draws a menu item's text: its label from the left, and its shortcut at the right.
 QRect menu_item_text_rect(QStyleOptionMenuItem const&);
@@ -109,7 +110,7 @@ QString find_in_page_style_sheet(QPalette const&);
 // The color of the find bar's previous and next buttons, while there is no match to go to.
 QColor find_in_page_unavailable_control_color();
 QString javascript_dialog_style_sheet(QPalette const&);
-QString bookmark_dialog_style_sheet(QPalette const&);
+QString card_dialog_style_sheet(QPalette const&);
 QString extension_dialog_style_sheet(QPalette const&);
 QString report_review_style_sheet(QPalette const&);
 QColor report_review_placeholder_text(QPalette const&);
@@ -123,7 +124,9 @@ QString site_settings_popover_style_sheet(QPalette const&);
 QString feedback_popover_style_sheet(QPalette const&);
 QString permission_prompt_style_sheet(QPalette const&);
 QString passkey_prompt_style_sheet(QPalette const&);
+QString display_source_picker_style_sheet(QPalette const&);
 QString all_tabs_popover_style_sheet(QPalette const&);
+QString bookmark_fields_style_sheet(QPalette const&);
 QString bookmark_popover_style_sheet(QPalette const&);
 QString zoom_popover_style_sheet(QPalette const&);
 // A button filled with the primary blue, for the main action of a page the browser shows.

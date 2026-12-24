@@ -10,6 +10,8 @@
 //! C++ builds that shadow tree, styles it, and queues and fires the toggle events, which the steps here reach through
 //! hooks.
 
+use crate::dom::entry_node::EntryNode;
+use crate::dom::shadow_root::create_user_agent_shadow_root;
 use core::cell::Cell;
 
 use libgc_api::Trace;
@@ -28,7 +30,6 @@ use crate::dom::hooks;
 use crate::dom::hooks::DetailsStep;
 use crate::dom::hooks::ShadowHostPseudoElement;
 use crate::dom::hooks::ToggleTaskTracker;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
@@ -44,10 +45,8 @@ use crate::html::presentational_hints::has_attribute;
 use crate::html::select_rendering::append;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the open attribute of details elements.
-const OPEN: usize = ak::fly_string_raw!("open");
+const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 /// The state of a details element.
 #[derive(Trace)]
@@ -109,9 +108,7 @@ fn non_empty_name(main_thread: &MainThread<'_>, details: NodeRef) -> Option<ak::
 
 /// Removes the open attribute on `details`.
 fn remove_open_attribute(main_thread: &mut MainThread<'_>, details: NodeRef) {
-    // SAFETY: The interned local name lives for as long as the program does.
-    let open = unsafe { BorrowedString::from_raw(OPEN) };
-    remove_an_attribute_by_name(main_thread, details, open);
+    remove_an_attribute_by_name(main_thread, details, OPEN);
 }
 
 /// The first element, in tree order, of the details name group that contains `details`, but for `details` itself,
@@ -298,7 +295,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     //               steps again. An element in the contents of a template, or in a fragment it never left, has none.
     if inserted_node.shadow_root().is_none() && inserted_node.is_connected() {
         let document = inserted_node.document();
-        let shadow_root = hooks::create_user_agent_shadow_root(main_thread, inserted_node, true);
+        let shadow_root = create_user_agent_shadow_root(main_thread, inserted_node, true);
 
         // - The first child element is a slot that is expected to take the details element's first summary
         //   element child, if any. This element has a single child summary element called the default summary
@@ -333,6 +330,7 @@ pub(crate) fn children_changed_steps(
     main_thread: &mut MainThread<'_>,
     details: NodeRef,
     _: ChildrenChangeKind,
+    _: Option<NodeRef>,
     _: Option<NodeRef>,
 ) {
     update_shadow_tree_slots(main_thread, details);
@@ -406,9 +404,8 @@ fn needs_default_summary(details: NodeRef) -> bool {
 ///
 /// The element must be a live details element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, details) = unsafe { main_thread_and_node(details) };
+pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: EntryNode<'_>) {
+    let (mut main_thread, details) = details.enter();
     if !needs_default_summary(details) {
         return;
     }
@@ -475,7 +472,7 @@ fn update_shadow_tree_style(main_thread: &mut MainThread<'_>, details: NodeRef) 
     set_attribute_value(
         main_thread,
         descendants_slot,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_ascii(style.as_bytes()),
     );
     hooks::details_step(main_thread, details, DetailsStep::ShadowTreeStyleChanged);

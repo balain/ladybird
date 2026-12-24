@@ -32,6 +32,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/NavigationParams.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/PageCoverHold.h>
 #include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/WebContentPage.h>
@@ -187,13 +188,16 @@ private:
     OngoingNavigation m_expected_ongoing_navigation;
     RefPtr<CanonicalSessionHistoryEntry> m_entry;
     RefPtr<WebContentPage> m_population_page;
-    RefPtr<WebContentPage> m_source_page;
+    // Whether the Hub found the source document's activation that the source snapshot claims.
+    bool m_source_snapshot_has_transient_activation { false };
+    Optional<Web::PageId> m_source_page_id;
     Optional<URL::Origin> m_source_origin;
     Optional<URL::Origin> m_creator_origin;
     String m_creator_content_script_precursor;
     RefPtr<CanonicalDocumentState> m_document_state;
     RefPtr<CanonicalDocument> m_populated_document;
     RefPtr<WebContentPage> m_page_to_populate;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 // Reports a violation of a navigation response's policy in the process hosting the navigable's active document.

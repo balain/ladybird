@@ -14,10 +14,13 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
+    SYMBOL_SPECIES_GETTER, call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
-use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
+use crate::runtime::array_iterator::{
+    ArrayIterator, iterated_array_like_element, iterated_array_like_length, packed_array_iteration_is_unobservable,
+    uses_builtin_array_iterator,
+};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
@@ -25,24 +28,24 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{
-    get_iterator_from_method_impl, iterator_close, iterator_step_value, try_or_close_iterator,
+    IteratorRecordImpl, get_iterator_from_method_impl, iterator_close, iterator_step_value, try_or_close_iterator,
 };
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
 use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::object::ShouldThrowExceptions;
+use crate::runtime::object::{PropertyKind, ShouldThrowExceptions};
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_constructor::is_raw_native_function_running;
 use crate::runtime::set::Set;
 use crate::runtime::set_iterator::set_iteration_is_unobservable;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 
-/// The getter of Array[@@species], which has_intrinsic_symbol_species_getter() looks for.
-static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(ArrayConstructor::symbol_species_getter);
-
 pub(crate) static IS_ARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::is_array);
+/// %Array.of%, whose calls on the Array constructor JIT code makes as array literals.
+pub(crate) static OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::of);
 
 // OPTIMIZATION: Without a mapper, unobservable collection iteration can copy storage directly.
 fn array_from_array_set_or_map(
@@ -147,15 +150,7 @@ impl ArrayConstructor {
             attributes,
         );
         object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.of,
-            raw_native!(ArrayConstructor::of),
-            0,
-            attributes,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.of, OF_FUNCTION, 0, attributes, None);
 
         // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
         object.define_native_accessor(
@@ -293,12 +288,40 @@ impl ArrayConstructor {
                 Array::create(vm, realm, 0, None).must().upcast()
             };
 
-            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
-            let iterator = get_iterator_from_method_impl(vm, items, using_iterator)?;
-
             // d. Let k be 0.
-            // e. Repeat,
             let mut k: u64 = 0;
+
+            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
+            // OPTIMIZATION: The builtin array iterator reads the length of its array-like and then one element at each
+            //               step. Nothing but that can be observed while nothing closes the iterator, so the steps
+            //               run here without an iterator, for the elements that are appended to the intrinsic array.
+            let iterator = if constructor_is_intrinsic_array
+                && mapfn.is_none()
+                && items.is_object()
+                && uses_builtin_array_iterator(vm, realm, using_iterator)
+            {
+                let array_like = items.as_object();
+                while k < u64::from(u32::MAX) {
+                    if k >= iterated_array_like_length(vm, &array_like)? {
+                        // NB: The array has the k elements that were appended to it, so its length is k.
+                        return Ok(Value::from_object(array));
+                    }
+                    array.indexed_append(iterated_array_like_element(vm, &array_like, k)?, DEFAULT_ATTRIBUTES);
+                    k += 1;
+                }
+
+                // NB: The steps below take over with the iterator as it is after these steps. GetIteratorFromMethod
+                //     reads the next method before anything reads from items, so this is the builtin method that array
+                //     iterators had then, also if a getter of items has replaced it since.
+                let iterator = ArrayIterator::create(vm, realm, items, PropertyKind::Value);
+                iterator.index.set(k);
+                let next_method = Value::from_object(realm_watchpoints::array_iterator_builtin_next(realm));
+                IteratorRecordImpl::new(Some(iterator.upcast()), next_method, false)
+            } else {
+                get_iterator_from_method_impl(vm, items, using_iterator)?
+            };
+
+            // e. Repeat,
             loop {
                 // i. If k ≥ 2^53 - 1, then
                 if k as f64 >= MAX_ARRAY_LIKE_INDEX {
@@ -320,7 +343,11 @@ impl ArrayConstructor {
                 // iv. If next is DONE, then
                 let Some(next) = next else {
                     // 1. Perform ? Set(A, "length", 𝔽(k), true).
-                    array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    // OPTIMIZATION: The intrinsic result array has the k elements that were appended to it, so its
+                    //               length is k already.
+                    if !(constructor_is_intrinsic_array && k <= u64::from(u32::MAX)) {
+                        array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    }
 
                     // 2. Return A.
                     return Ok(Value::from_object(array));
@@ -483,12 +510,5 @@ impl ArrayConstructor {
             return false;
         };
         is_raw_native_function_running(vm, getter, SYMBOL_SPECIES_GETTER)
-    }
-
-    // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions can throw")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
     }
 }

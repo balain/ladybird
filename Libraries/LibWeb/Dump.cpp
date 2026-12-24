@@ -7,12 +7,6 @@
  */
 
 #include <AK/StringBuilder.h>
-#include <LibWeb/CSS/CSSFontFaceRule.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSKeyframesRule.h>
-#include <LibWeb/CSS/CSSNestedDeclarations.h>
-#include <LibWeb/CSS/CSSRule.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
@@ -32,6 +26,9 @@
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 
 namespace Web {
+
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
+extern "C" FlatPtr web_css_style_sheet_dump(void* sheet);
 
 static void dump_session_history_entry(StringBuilder& builder, HTML::SessionHistoryEntry const& session_history_entry)
 {
@@ -91,7 +88,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
             builder.appendff("  (pseudo-element: {})\n", CSS::pseudo_element_name(element->associated_shadow_host_pseudo_element().value()));
         }
     } else if (auto const* text = as_if<DOM::Text>(node)) {
-        builder.appendff("\"{}\"\n", text->data());
+        builder.appendff("\"{}\"\n", DOM::data_of(*text));
     } else {
         builder.appendff("{}\n", node.node_name());
     }
@@ -99,7 +96,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
     if (auto const* element = as_if<DOM::Element>(node); element && element->shadow_root())
         dump_tree(builder, *element->shadow_root());
     if (auto const* image = as_if<HTML::HTMLImageElement>(node)) {
-        if (auto svg_data = image->decoded_image_data(); svg_data && svg_data->is_vector()) {
+        if (auto svg_data = HTML::shown_image_data_of(*image); svg_data && svg_data->is_vector()) {
             ++indent;
             for (int i = 0; i < indent; ++i)
                 builder.append("  "sv);
@@ -115,12 +112,10 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
         dump_tree(builder, HTML::template_contents(*template_element));
         builder.append("(template normal subtree)\n"sv);
     }
-    if (auto const* parent_node = as_if<DOM::ParentNode>(node)) {
-        parent_node->for_each_child([&](auto const& child) {
-            dump_tree(builder, child);
-            return IterationDecision::Continue;
-        });
-    }
+    node.for_each_child([&](auto const& child) {
+        dump_tree(builder, child);
+        return IterationDecision::Continue;
+    });
     --indent;
 }
 
@@ -136,53 +131,9 @@ void dump_tree(StringBuilder& builder, Layout::Node const& layout_node, bool int
     Painting::dump_layout_tree(builder, layout_node, interactive);
 }
 
-void dump_selector(CSS::Selector const& selector)
-{
-    StringBuilder builder;
-    dump_selector(builder, selector);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_selector(StringBuilder& builder, CSS::Selector const& selector, int indent_levels)
-{
-    dump_serialized_selector(builder, selector.serialize().to_utf8(), indent_levels);
-}
-void dump_rule(CSS::CSSRule const& rule)
-{
-    StringBuilder builder;
-    dump_rule(builder, rule);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_rule(StringBuilder& builder, CSS::CSSRule const& rule, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("{}\n", rule.serialized());
-
-    if (auto const* style_rule = as_if<CSS::CSSStyleRule>(rule)) {
-        for (auto const& selector : style_rule->selectors())
-            dump_selector(builder, selector, indent_levels + 1);
-        dump_indent(builder, indent_levels + 1);
-        builder.append("Absolutized selectors:\n"sv);
-        for (auto const& selector : style_rule->absolutized_selectors())
-            dump_selector(builder, selector, indent_levels + 2);
-    }
-}
-
 void dump_sheet(CSS::StyleSheetState const& sheet)
 {
-    StringBuilder builder;
-    dump_sheet(builder, sheet);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_sheet(StringBuilder& builder, CSS::StyleSheetState const& sheet, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("CSSStyleSheet{{{}}}: {} rule(s)\n", &sheet, sheet.rules().length());
-
-    for (auto rule : sheet.rules())
-        dump_rule(builder, rule, indent_levels + 1);
+    dbgln("{}", Utf16String::adopt_raw(web_css_style_sheet_dump(&sheet.cssom_sheet())));
 }
 
 }

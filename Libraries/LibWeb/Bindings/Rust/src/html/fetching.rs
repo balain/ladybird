@@ -27,6 +27,7 @@ use libjs_rust::api::{
 use libtextcodec_rust::encoding_for_label;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
+use libweb_rust::domurl;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
@@ -38,7 +39,6 @@ use crate::bindings::global_object::global_object_is_window;
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
-use crate::domurl::url::parse_url;
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
 };
@@ -385,6 +385,7 @@ fn create_compiled_script(vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
                 script.base_url.clone(),
                 script.options.clone(),
                 *muted_errors,
+                None,
             );
             OnFetchScriptComplete::Cpp(on_complete.clone()).run(vm, Some(&classic_script));
         }
@@ -651,7 +652,7 @@ fn resolve_an_imports_match(
             //    blocked since the afterPrefix portion could not be URL-parsed relative to the resolutionResult mapped
             //    to by the specifierKey prefix.
             // 7. Assert: url is a URL.
-            let Some(url) = parse_url(after_prefix, Some(resolution_result)) else {
+            let Some(url) = domurl::parse(after_prefix.as_units(), Some(resolution_result.as_url_ref()), None) else {
                 return Err(utf16_formatted(
                     "Could not resolve '{}' as the after prefix portion could not be URL-parsed.",
                     &[&normalized_specifier],
@@ -683,7 +684,7 @@ pub(crate) fn resolve_a_url_like_module_specifier(specifier: Utf16View<'_>, base
     let starts_with = |prefix: &'static [u8]| specifier.starts_with(Utf16View::Ascii(prefix));
     if starts_with(b"/") || starts_with(b"./") || starts_with(b"../") {
         // 1. Let url be the result of URL parsing specifier with baseURL.
-        let url = parse_url(specifier, Some(base_url));
+        let url = domurl::parse(specifier.as_units(), Some(base_url.as_url_ref()), None);
 
         // 2. If url is failure, then return null.
         let url = url?;
@@ -693,7 +694,7 @@ pub(crate) fn resolve_a_url_like_module_specifier(specifier: Utf16View<'_>, base
     }
 
     // 2. Let url be the result of URL parsing specifier (with no base URL).
-    let url = parse_url(specifier, None);
+    let url = domurl::parse(specifier.as_units(), None, None);
 
     // 3. If url is failure, then return null.
     let url = url?;
@@ -1093,7 +1094,7 @@ impl EmbedderValue for ClassicWorkerImportedScriptFetch {
 
 /// Returns the script, or none if the algorithm throws a "NetworkError" DOMException.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-fn fetch_a_classic_worker_imported_script(
+pub(crate) fn fetch_a_classic_worker_imported_script(
     vm: &Vm,
     url: &Url,
     settings_object: &CppEnvironmentSettingsObject,
@@ -1208,29 +1209,6 @@ pub extern "C" fn web_html_classic_worker_imported_script_has_response(fetch: No
     // SAFETY: LibWeb passes the cell that fetch_a_classic_worker_imported_script() gave it, which is live.
     let fetch = unsafe { Gc::from_non_null(fetch.cast::<EmbedderCell<ClassicWorkerImportedScriptFetch>>()) };
     fetch.response.borrow().is_some()
-}
-
-/// Fetches a classic worker-imported script, for C++, which passes a perform the fetch hook or null. Returns null if the
-/// algorithm throws a "NetworkError" DOMException.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-///
-/// # Safety
-///
-/// `url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_fetch_a_classic_worker_imported_script(
-    url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    perform_fetch: Option<&LentCppCell<cpp_class::Cell>>,
-) -> *mut c_void {
-    fetch_a_classic_worker_imported_script(
-        settings_object.vm(),
-        // SAFETY: The caller lends a valid URL.
-        &unsafe { url.to_url() },
-        &CppEnvironmentSettingsObject::from_lent(settings_object),
-        perform_fetch.map(CppCell::from_lent).as_ref(),
-    )
-    .map_or(core::ptr::null_mut(), |script| script.as_ptr())
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
@@ -1742,6 +1720,7 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
     settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     options: ScriptFetchOptions,
     source_line_number: usize,
+    from_document_source: bool,
     on_complete: &LentCppCell<cpp_class::Cell>,
 ) {
     let vm = settings_object.vm();
@@ -1758,7 +1737,7 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
         &unsafe { base_url.to_url() },
         options,
         source_line_number,
-        true,
+        from_document_source,
     );
 
     // 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.

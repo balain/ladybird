@@ -7,10 +7,11 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibWeb/Bindings/MediaSession.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Bindings/MediaSession.h>
 #include <LibWebCommon/MediaSession/MediaSessionState.h>
 
 namespace Web::MediaSession {
@@ -21,7 +22,7 @@ class MediaSession final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(MediaSession, media_session)
 
 public:
-    [[nodiscard]] static GC::Ref<MediaSession> create(HTML::Window&);
+    static GC::Ref<MediaSession> of_window(HTML::Window&);
 
     GC::Ptr<MediaMetadata> metadata() const;
     Bindings::MediaSessionPlaybackState playback_state() const;
@@ -41,6 +42,7 @@ public:
         double seek_time;
     };
     void run_action_handler(ActionDetails const&) const;
+    static Utf16String action_to_string(Bindings::MediaSessionAction);
     // The actions of the supported media session actions.
     Vector<Bindings::MediaSessionAction> supported_actions() const;
 };

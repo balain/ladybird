@@ -820,6 +820,7 @@ fn exit_artifact(graph: &Graph, allocation: &Allocation, exit: NodeId) -> crate:
         kind: SiteKind::Exit(ExitKind::NoFeedback),
         stack_slot_offset: &|slot| -8 * (i32::try_from(slot).unwrap() + 1),
         saves: &[],
+        float_saves: &[],
         work,
         embedded: &crate::relocation::EmbeddedCells::new_in(
             &[],
@@ -1431,9 +1432,8 @@ fn float64_values_get_floating_point_registers() {
         ]
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
-    snapshot.runtime.layout.builtin_math_sqrt = 13;
     snapshot.executables[0].feedback.call = snapshot.add(&[crate::snapshot::CallFeedbackSnapshot {
-        target_builtin: Some(13),
+        target_builtin: Some(crate::ir::Builtin::MathSqrt),
         ..Default::default()
     }]);
     let mut graph = crate::builder::build_graph_with_feedback(&snapshot, Some(&|_| true), crate::test_zone()).unwrap();

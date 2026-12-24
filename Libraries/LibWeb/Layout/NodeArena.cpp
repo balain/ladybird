@@ -53,7 +53,8 @@ void NodeArena::start_reporting_box_presence(Badge<DOM::Document>)
 {
     RustFFI::render_state_set_box_presence_host(host(), this, [](void* context, u32 style_node, u8 bits) {
         auto& document = *static_cast<NodeArena*>(context)->m_document;
-        // The document has no StyleNodeID; it is named by 0.
+        // Rust writes the flags on ordinary nodes. The document has no style node ID,
+        // and an embed element may need to run its rendering change steps here.
         GC::Ptr<DOM::Node> node = &document;
         if (style_node != 0)
             node = document.style_computer().node_for_style_node(CSS::StyleNodeID { style_node });
@@ -62,7 +63,7 @@ void NodeArena::start_reporting_box_presence(Badge<DOM::Document>)
             bool changed = node->has_layout_box() != has_layout_box;
             node->set_box_presence({}, has_layout_box, bits & RustFFI::BOX_PRESENCE_HAS_COMMITTED_BOX);
             if (changed && is<HTML::HTMLEmbedElement>(*node))
-                as<HTML::HTMLEmbedElement>(*node).rendering_changed();
+                DOM::RustFFI::rust_html_embed_element_rendering_changed(node.ptr());
         }
     });
 }

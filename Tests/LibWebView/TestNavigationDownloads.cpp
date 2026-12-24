@@ -7,6 +7,7 @@
 #include "HeadlessTest.h"
 #include <AK/Array.h>
 #include <AK/Atomic.h>
+#include <AK/Base64.h>
 #include <AK/LexicalPath.h>
 #include <AK/Mutex.h>
 #include <AK/StringBuilder.h>
@@ -18,6 +19,7 @@
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -34,6 +36,45 @@
 #include <zlib.h>
 
 namespace {
+
+// Holds a navigation opened in a new tab, as the Hub does, for the test to load.
+class TestApplication : public Test::HeadlessApplication {
+    WEB_VIEW_APPLICATION(TestApplication)
+
+public:
+    explicit TestApplication(Optional<ByteString> ladybird_binary_path)
+        : Test::HeadlessApplication(move(ladybird_binary_path))
+    {
+    }
+
+    mutable Optional<Utf16String> background_tab_navigation_id;
+
+private:
+    virtual void open_navigation_in_new_tab(WebView::WebContentPage::NavigationFromPage navigation, Web::HTML::ActivateTab, WebView::ViewImplementation const*) const override
+    {
+        background_tab_navigation_id = navigation.descriptor.navigation_id;
+        WebView::WebContentPage::hold_navigation(move(navigation));
+    }
+};
+
+// A view that leaves its new tabs to the application, as a view in the Hub does.
+class ViewOpeningTabsInTheApplication final : public WebView::HeadlessWebView {
+public:
+    static NonnullOwnPtr<ViewOpeningTabsInTheApplication> create(Core::AnonymousBuffer theme)
+    {
+        auto view = adopt_own(*new ViewOpeningTabsInTheApplication(move(theme)));
+        MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
+        return view;
+    }
+
+private:
+    explicit ViewOpeningTabsInTheApplication(Core::AnonymousBuffer theme)
+        : WebView::HeadlessWebView(move(theme), { 800, 600 })
+    {
+    }
+
+    virtual WebView::ViewImplementation* create_view_for_new_tab_or_window(WebView::IsPrivate) override { return nullptr; }
+};
 
 enum class AfterPause : u8 {
     SendRest,
@@ -113,6 +154,10 @@ public:
     // The number of requests for url(), not counting the page.
     size_t request_count() const { return m_request_count.load(); }
 
+    void hold_headers(bool hold) { m_hold_headers.store(hold); }
+    void rate_limit_next_request() { m_rate_limit_next_request.store(true); }
+    bool disconnected_before_headers() const { return m_disconnected_before_headers.load(); }
+
     // The head of the last request for url().
     ByteString last_request() const
     {
@@ -185,6 +230,22 @@ private:
             m_last_request = request.to_byte_string();
         }
         m_request_count.fetch_add(1);
+        while (m_hold_headers.load() && !m_shutting_down.load()) {
+            pollfd poll_fd { .fd = client, .events = POLLIN, .revents = 0 };
+            auto ready = Core::System::poll({ &poll_fd, 1 }, 10);
+            if (!ready.is_error() && ready.value() > 0) {
+                auto read = Core::System::read(client, buffer);
+                if (read.is_error() || read.value() == 0) {
+                    m_disconnected_before_headers.store(true);
+                    return;
+                }
+            }
+        }
+
+        if (m_rate_limit_next_request.exchange(false)) {
+            (void)write_all(client, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"sv.bytes());
+            return;
+        }
 
         auto head = ByteString::formatted("HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", m_status, m_headers, m_body.size());
         if (!write_all(client, head.bytes()))
@@ -226,6 +287,9 @@ private:
     u16 m_port { 0 };
     RefPtr<Threading::Thread> m_thread;
     Atomic<bool> m_shutting_down { false };
+    Atomic<bool> m_hold_headers { false };
+    Atomic<bool> m_rate_limit_next_request { false };
+    Atomic<bool> m_disconnected_before_headers { false };
     Atomic<size_t> m_request_count { 0 };
     Atomic<bool> m_served_changing_url { false };
     Atomic<int> m_held_client { -1 };
@@ -448,7 +512,7 @@ ByteString name_of_download(StringView what, FinishedDownloadRecorder const& rec
     return recorder.finished()->destination.basename();
 }
 
-void expect_inline_filename_is_used_if_the_source_document_is_same_origin(Core::AnonymousBuffer const& theme)
+void expect_inline_filename_is_used(Core::AnonymousBuffer const& theme)
 {
     auto headers = [](StringView filename) {
         return ByteString::formatted("Content-Type: application/octet-stream\r\nContent-Disposition: inline; filename=\"{}\"\r\n", filename);
@@ -475,7 +539,7 @@ void expect_inline_filename_is_used_if_the_source_document_is_same_origin(Core::
         load_page(*view, server.page_url());
         FinishedDownloadRecorder recorder;
         view->run_javascript(MUST(String::formatted("location.href = '{}'", server.url(true))));
-        EXPECT_NE(name_of_download("a navigation from a cross-site document"sv, recorder), "from-cross-site.bin"sv);
+        EXPECT_EQ(name_of_download("a navigation from a cross-site document"sv, recorder), "from-cross-site.bin"sv);
     }
 }
 
@@ -812,7 +876,7 @@ Web::HTML::SerializedEnvironmentSettingsObject claimed_settings(Web::HTML::Envir
         .agent_cluster_cross_origin_isolation_mode = Web::HTML::CrossOriginIsolationMode::None,
         .time_origin = 0,
         .global = Web::HTML::SerializedWindow {
-            .associated_document = { .url = claimed_url, .site_for_cookies = claimed_origin, .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
+            .associated_document = { .url = claimed_url, .fallback_base_url = claimed_url, .site_for_cookies = claimed_origin, .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
             .navigable_is_top_level = true,
         },
     };
@@ -859,7 +923,7 @@ void expect_ui_process_enforces_the_source_documents_embedder_policy(Core::Anony
     {
         FinishedDownloadRecorder recorder;
         stub.did_request_hyperlink_download(page.id(), claimed_settings(document_id, page_origin), server.url(true), "unembeddable.bin"sv, Web::ReferrerPolicy::ReferrerPolicy::EmptyString);
-        expect_nothing_downloads("a link to a cross-origin response that does not allow embedding"sv, recorder);
+        EXPECT_EQ(finished_download("a link to a cross-origin response that does not allow embedding"sv, recorder).status, WebView::FileDownloader::DownloadStatus::Failed);
     }
 
     // The policy allows a same-origin response.
@@ -868,6 +932,353 @@ void expect_ui_process_enforces_the_source_documents_embedder_policy(Core::Anony
         stub.did_request_hyperlink_download(page.id(), claimed_settings(document_id, page_origin), server.url(), "same-origin.bin"sv, Web::ReferrerPolicy::ReferrerPolicy::EmptyString);
         expect_download_holds_body("a link to a same-origin response"sv, finished_download("a link to a same-origin response"sv, recorder), make_body(100));
     }
+}
+
+WebView::ContextMenuRequest open_context_menu(WebView::HeadlessWebView& view, Web::DevicePixelPoint position)
+{
+    Optional<WebView::ContextMenuRequest> request;
+    view.on_request_context_menu = [&](WebView::ContextMenuRequest const& menu) { request = menu; };
+    view.enqueue_input_event(Web::MouseEvent {
+        .type = Web::MouseEvent::Type::MouseDown,
+        .position = position,
+        .screen_position = position,
+        .button = Web::UIEvents::MouseButton::Secondary,
+        .buttons = Web::UIEvents::MouseButton::Secondary,
+        .browser_data = nullptr,
+    });
+    view.enqueue_input_event(Web::MouseEvent {
+        .type = Web::MouseEvent::Type::MouseUp,
+        .position = position,
+        .screen_position = position,
+        .button = Web::UIEvents::MouseButton::Secondary,
+        .browser_data = nullptr,
+    });
+
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return request.has_value() || !deadline->is_active(); });
+    view.on_request_context_menu = nullptr;
+    if (!request.has_value()) {
+        warnln("FAIL: the page did not ask for a context menu within 30 seconds");
+        VERIFY_NOT_REACHED();
+    }
+    return request.release_value();
+}
+
+void expect_context_menu_actions_take_the_navigations_of_their_menu(Core::AnonymousBuffer const& theme)
+{
+    auto first_body = make_body(100);
+    auto second_body = make_body(200);
+    TestHttpServer first_server { "Content-Type: application/octet-stream\r\n"sv, first_body, {} };
+    TestHttpServer second_server { "Content-Type: application/octet-stream\r\n"sv, second_body, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, first_server.page_url());
+    view->run_javascript(MUST(String::formatted(R"({{
+        for (const [href, top] of [["{}", 0], ["{}", 200]]) {{
+            const link = document.createElement("a");
+            link.href = href;
+            link.style = `position: absolute; left: 0; top: ${{top}}px; width: 100px; height: 100px; display: block`;
+            document.body.append(link);
+        }}
+    }})",
+        first_server.url(), second_server.url())));
+
+    auto first_menu = open_context_menu(*view, { 50, 50 });
+    EXPECT(first_menu.link_url == first_server.url());
+    auto second_menu = open_context_menu(*view, { 50, 250 });
+    EXPECT(second_menu.link_url == second_server.url());
+
+    // An action from a menu that a later menu has replaced does nothing.
+    {
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(first_menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+        expect_nothing_downloads("an action from a replaced context menu"sv, recorder);
+    }
+
+    {
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(second_menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+        expect_download_holds_body("a link downloaded from its context menu"sv, finished_download("a link downloaded from its context menu"sv, recorder), second_body);
+    }
+}
+
+constexpr auto png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="sv;
+
+void kill_page_process(WebView::HeadlessWebView& view)
+{
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool crashed = false;
+    view.on_web_content_crashed = [&](auto) { crashed = true; };
+    MUST(Core::System::kill(view.page().client().pid(), SIGKILL));
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return crashed || !deadline->is_active(); });
+    view.on_web_content_crashed = nullptr;
+    if (!crashed) {
+        warnln("FAIL: the page's process did not exit within 30 seconds");
+        VERIFY_NOT_REACHED();
+    }
+}
+
+// Shows an image in the top-left corner of the view. The script sets the source of `image`.
+void show_image(WebView::HeadlessWebView& view, StringView set_source)
+{
+    // NB: Each image announces its own title, as the view may still have the title of the image before it.
+    static u64 s_next_image_id = 0;
+    auto loaded_title = ByteString::formatted("image {} loaded", s_next_image_id++);
+    view.run_javascript(MUST(String::formatted(R"({{
+        const image = document.createElement("img");
+        image.style = "position: absolute; left: 0; top: 0; width: 100px; height: 100px";
+        image.onload = () => {{ document.title = "{}"; }};
+        document.body.replaceChildren(image);
+        {}
+    }})",
+        loaded_title, set_source)));
+
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return view.title() == loaded_title.view() || !deadline->is_active(); });
+    if (view.title() != loaded_title.view()) {
+        warnln("FAIL: the image did not load within 30 seconds");
+        VERIFY_NOT_REACHED();
+    }
+}
+
+void expect_context_menu_saves_local_images(Core::AnonymousBuffer const& theme)
+{
+    auto png = MUST(decode_base64(png_base64));
+    TestHttpServer server { {}, {}, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+
+    auto save_image = [&](WebView::ContextMenuRequest const& menu, StringView what) {
+        EXPECT(menu.kind == WebView::ContextMenuKind::Image);
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::Download);
+        auto download = finished_download(what, recorder);
+        expect_download_holds_body(what, download, png);
+        EXPECT_EQ(download.destination.extension(), "png"sv);
+    };
+
+    auto show_data_image = MUST(String::formatted("image.src = \"data:image/png;base64,{}\";", png_base64));
+    show_image(*view, show_data_image);
+    save_image(open_context_menu(*view, { 50, 50 }), "a data: image saved from its context menu"sv);
+
+    auto show_blob_image = MUST(String::formatted("fetch(\"data:image/png;base64,{}\").then(response => response.blob()).then(blob => {{ image.src = URL.createObjectURL(blob); }});", png_base64));
+    show_image(*view, show_blob_image);
+    auto menu = open_context_menu(*view, { 50, 50 });
+    view->run_javascript("URL.revokeObjectURL(document.querySelector('img').src); document.title = 'revoked';"_string);
+    Core::EventLoop::current().spin_until([&] { return view->title() == "revoked"sv; });
+    save_image(menu, "a blob: image revoked while its context menu was open"sv);
+    save_image(open_context_menu(*view, { 50, 50 }), "a blob: image revoked before its context menu was opened"sv);
+
+    // Both images are still saved after the process that showed them has exited.
+    show_image(*view, show_data_image);
+    menu = open_context_menu(*view, { 50, 50 });
+    kill_page_process(*view);
+    save_image(menu, "a data: image saved from its context menu after its process exited"sv);
+
+    load_page(*view, server.page_url());
+    show_image(*view, show_blob_image);
+    menu = open_context_menu(*view, { 50, 50 });
+    kill_page_process(*view);
+    save_image(menu, "a blob: image saved from its context menu after its process exited"sv);
+}
+
+void expect_context_menu_saves_images_as_their_elements_fetch_them(Core::AnonymousBuffer const& theme)
+{
+    // The two servers' origins differ only in their port, which cookies do not tell apart.
+    auto png = MUST(decode_base64(png_base64));
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer image_server { "Content-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\n"sv, png, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, page_server.page_url());
+    view->run_javascript("document.cookie = 'visited=yes'"_string);
+
+    auto request_to_save_image = [&](StringView set_attributes, StringView what) {
+        show_image(*view, MUST(String::formatted("{} image.src = \"{}\";", set_attributes, image_server.url())));
+        auto menu = open_context_menu(*view, { 50, 50 });
+        auto request_count = image_server.request_count();
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::Download);
+        expect_download_holds_body(what, finished_download(what, recorder), png);
+        EXPECT_EQ(image_server.request_count(), request_count + 1);
+        return image_server.last_request();
+    };
+
+    auto request = request_to_save_image({}, "a cross-origin image without crossorigin or referrerpolicy attributes"sv);
+    if (!request.contains("Cookie:"sv, CaseSensitivity::CaseInsensitive) || !request.contains("Referer:"sv, CaseSensitivity::CaseInsensitive)) {
+        warnln("FAIL: saving a cross-origin image without crossorigin or referrerpolicy attributes sent no cookies or no referrer");
+        VERIFY_NOT_REACHED();
+    }
+    if (request_to_save_image("image.crossOrigin = \"anonymous\";"sv, "a cross-origin image with crossorigin=anonymous"sv).contains("Cookie:"sv, CaseSensitivity::CaseInsensitive)) {
+        warnln("FAIL: saving a cross-origin image with crossorigin=anonymous sent cookies");
+        VERIFY_NOT_REACHED();
+    }
+    if (request_to_save_image("image.referrerPolicy = \"no-referrer\";"sv, "a cross-origin image with referrerpolicy=no-referrer"sv).contains("Referer:"sv, CaseSensitivity::CaseInsensitive)) {
+        warnln("FAIL: saving a cross-origin image with referrerpolicy=no-referrer sent a referrer");
+        VERIFY_NOT_REACHED();
+    }
+}
+
+void expect_context_menu_save_reports_its_violation(Core::AnonymousBuffer const& theme)
+{
+    auto png = MUST(decode_base64(png_base64));
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer image_server { "Content-Type: image/png\r\n"sv, png, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, page_server.page_url());
+    show_image(*view, MUST(String::formatted("image.src = \"{}\";", image_server.url())));
+
+    // NB: A policy the document gains after the image loaded blocks only the save.
+    view->run_javascript(R"({
+        document.addEventListener("securitypolicyviolation", event => { document.title = `violated ${event.effectiveDirective}`; });
+        const meta = document.createElement("meta");
+        meta.httpEquiv = "Content-Security-Policy";
+        meta.content = "img-src 'none'";
+        document.head.append(meta);
+    })"_string);
+    auto menu = open_context_menu(*view, { 50, 50 });
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::Download);
+
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return view->title() == "violated img-src"sv || !deadline->is_active(); });
+    if (view->title() != "violated img-src"sv) {
+        warnln("FAIL: the document was not told of the save's violation of img-src within 30 seconds");
+        VERIFY_NOT_REACHED();
+    }
+}
+
+// Shows a link in the top-left corner of the view. The script sets other attributes of `link`.
+void show_link(WebView::HeadlessWebView& view, URL::URL const& url, StringView set_attributes = {})
+{
+    view.run_javascript(MUST(String::formatted(R"({{
+        const link = document.createElement("a");
+        link.href = "{}";
+        link.style = "position: absolute; left: 0; top: 0; width: 100px; height: 100px; display: block";
+        {}
+        document.body.append(link);
+    }})",
+        url, set_attributes)));
+}
+
+void expect_context_menu_saves_a_cross_origin_link_with_credentials(Core::AnonymousBuffer const& theme)
+{
+    // The two servers' origins differ only in their port, which cookies do not tell apart.
+    auto body = make_body(100);
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer file_server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, page_server.page_url());
+    view->run_javascript("document.cookie = 'visited=yes'"_string);
+    show_link(*view, file_server.url());
+
+    auto menu = open_context_menu(*view, { 50, 50 });
+    FinishedDownloadRecorder recorder;
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+    expect_download_holds_body("a cross-origin link saved from its context menu"sv, finished_download("a cross-origin link saved from its context menu"sv, recorder), body);
+    if (!file_server.last_request().contains("Cookie:"sv, CaseSensitivity::CaseInsensitive)) {
+        warnln("FAIL: saving a cross-origin link from its context menu sent no cookies");
+        VERIFY_NOT_REACHED();
+    }
+}
+
+void expect_context_menu_saves_a_rate_limited_link_after_retrying(Core::AnonymousBuffer const& theme)
+{
+    // The two servers' origins differ only in their port, which cookies do not tell apart.
+    auto body = make_body(100);
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer file_server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    file_server.rate_limit_next_request();
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, page_server.page_url());
+    view->run_javascript("document.cookie = 'visited=yes'"_string);
+    show_link(*view, file_server.url());
+
+    auto menu = open_context_menu(*view, { 50, 50 });
+    FinishedDownloadRecorder recorder;
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+    expect_download_holds_body("a rate-limited link saved from its context menu"sv, finished_download("a rate-limited link saved from its context menu"sv, recorder), body);
+    EXPECT_EQ(file_server.request_count(), 2uz);
+    EXPECT(file_server.last_request().contains("Cookie:"sv, CaseSensitivity::CaseInsensitive));
+}
+
+void expect_context_menu_saves_a_cross_site_link_without_its_strict_cookies(Core::AnonymousBuffer const& theme)
+{
+    auto body = make_body(100);
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer file_server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, file_server.page_url(true));
+    view->run_javascript(R"(
+        document.cookie = "unset=1";
+        document.cookie = "lax=1; SameSite=Lax";
+        document.cookie = "strict=1; SameSite=Strict";
+        document.title = "cookies set";
+    )"_string);
+    Core::EventLoop::current().spin_until([&] { return view->title() == "cookies set"sv; });
+    load_page(*view, page_server.page_url());
+    show_link(*view, file_server.url(true));
+
+    auto menu = open_context_menu(*view, { 50, 50 });
+    FinishedDownloadRecorder recorder;
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+    expect_download_holds_body("a cross-site link saved from its context menu"sv, finished_download("a cross-site link saved from its context menu"sv, recorder), body);
+    auto request = file_server.last_request();
+    if (!request.contains("unset=1"sv) || !request.contains("lax=1"sv) || request.contains("strict=1"sv)) {
+        warnln("FAIL: saving a cross-site link from its context menu sent the wrong cookies: {}", request);
+        VERIFY_NOT_REACHED();
+    }
+}
+
+void expect_context_menu_saves_a_null_body_as_an_empty_file(Core::AnonymousBuffer const& theme)
+{
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, {}, {}, AfterPause::SendRest, "204 No Content" };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+    show_link(*view, server.url());
+
+    for (auto action : { WebView::ContextMenuNavigationAction::Download, WebView::ContextMenuNavigationAction::SaveAs }) {
+        auto menu = open_context_menu(*view, { 50, 50 });
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, action);
+        expect_download_holds_body("a link to a 204 response saved from its context menu"sv, finished_download("a link to a 204 response saved from its context menu"sv, recorder), {});
+    }
+}
+
+void expect_context_menu_saves_a_link_under_its_download_name(Core::AnonymousBuffer const& theme)
+{
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, make_body(100), {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+    show_link(*view, server.url(), "link.download = \"statement.bin\";"sv);
+
+    auto name_after = [&](WebView::ContextMenuNavigationAction action) {
+        auto menu = open_context_menu(*view, { 50, 50 });
+        FinishedDownloadRecorder recorder;
+        view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, action);
+        return name_of_download("a same-origin link with a download attribute saved from its context menu"sv, recorder);
+    };
+    EXPECT_EQ(name_after(WebView::ContextMenuNavigationAction::Download), "statement.bin"sv);
+    EXPECT_EQ(name_after(WebView::ContextMenuNavigationAction::SaveAs), "statement (1).bin"sv);
+}
+
+// A link opened from a context menu loads though the process of its page exited with the menu open.
+void expect_link_opens_after_its_source_process_exited(Core::AnonymousBuffer const& theme)
+{
+    TestHttpServer page_server { {}, {}, {} };
+    TestHttpServer link_server { "Content-Type: text/html\r\n"sv, MUST(ByteBuffer::copy("<p>Linked</p>"sv.bytes())), {} };
+    auto view = ViewOpeningTabsInTheApplication::create(theme);
+    load_page(*view, page_server.page_url());
+    show_link(*view, link_server.page_url());
+
+    auto menu = open_context_menu(*view, { 50, 50 });
+    kill_page_process(*view);
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::OpenInNewTab);
+    auto navigation = WebView::WebContentPage::take_held_navigation(TestApplication::the().background_tab_navigation_id.release_value());
+
+    auto background_view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*background_view, link_server.page_url(), [&] { background_view->load(navigation.release_value()); });
 }
 
 void expect_navigation_renders_sniffed_html(Core::AnonymousBuffer const& theme)
@@ -885,6 +1296,88 @@ void expect_navigation_renders_sniffed_html(Core::AnonymousBuffer const& theme)
 
 }
 
+TEST_CASE(private_hyperlink_download_outlives_its_window_before_headers)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateHyperlinkDownload"sv };
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", environment.directory().characters(), 1) == 0);
+    signal(SIGPIPE, SIG_IGN);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    auto body = make_body(4096);
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    FinishedDownloadRecorder recorder;
+    WeakPtr<WebView::BrowsingSession> original;
+    {
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+        original = view->session().make_weak_ptr();
+        load_page(*view, server.page_url());
+        server.hold_headers(true);
+        click_download_link(*view, server.url().serialize(), "private-link.bin"sv);
+        Core::EventLoop::current().spin_until([&] { return app->file_downloader().has_detached_downloads(); });
+    }
+    Core::EventLoop::current().spin_until([] { return !WebView::Application::private_session_if_open(); });
+    VERIFY(original);
+    auto next = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    VERIFY(&next->session() != original.ptr());
+    server.hold_headers(false);
+    Core::EventLoop::current().spin_until([&] { return !original; });
+
+    EXPECT(!recorder.has_started());
+    EXPECT(!app->file_downloader().has_detached_downloads());
+    EXPECT(app->file_downloader().downloads_of_session(WebView::IsPrivate::Yes).is_empty());
+    auto file = TRY_OR_FAIL(Core::File::open(LexicalPath::join(environment.directory(), "private-link.bin"sv).string(), Core::File::OpenMode::Read));
+    auto contents = TRY_OR_FAIL(file->read_until_eof());
+    EXPECT(contents.bytes() == body.bytes());
+}
+
+TEST_CASE(resetting_private_browsing_stops_a_pending_hyperlink_request)
+{
+    Test::HeadlessTestEnvironment environment { "TestResetPrivateHyperlink"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, make_body(4096), {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    load_page(*view, server.page_url());
+    server.hold_headers(true);
+    click_download_link(*view, server.url().serialize(), "reset.bin"sv);
+    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return server.request_count() > 0; });
+    VERIFY(app->file_downloader().has_detached_downloads());
+    app->reset_private_browsing_session();
+    EXPECT(!app->file_downloader().has_detached_downloads());
+    Core::EventLoop::current().spin_until([&] { return server.disconnected_before_headers(); });
+}
+
+TEST_CASE(old_private_views_cannot_start_downloads_after_reset)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateDownloadsAfterReset"sv };
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", environment.directory().characters(), 1) == 0);
+    signal(SIGPIPE, SIG_IGN);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    TestHttpServer server { "Content-Disposition: attachment\r\n"sv, make_body(4096), {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    load_page(*view, server.page_url());
+    show_link(*view, server.url());
+    auto menu = open_context_menu(*view, { 50, 50 });
+    FinishedDownloadRecorder recorder;
+    server.hold_headers(true);
+    view->load_from_browser_ui(server.url());
+    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return server.request_count() > 0; });
+
+    app->reset_private_browsing_session();
+    auto next = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    EXPECT(next->session().may_start_download());
+    server.hold_headers(false);
+    view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download);
+    click_download_link(*view, server.url().serialize(), "late.bin"sv);
+    expect_nothing_downloads("an old private view after a reset"sv, recorder);
+    EXPECT_EQ(server.request_count(), 1uz);
+}
+
 TEST_CASE(navigation_downloads)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationDownloads"sv, 120 };
@@ -894,7 +1387,7 @@ TEST_CASE(navigation_downloads)
     VERIFY(setenv("XDG_DOWNLOAD_DIR", test_directory.characters(), 1) == 0);
     signal(SIGPIPE, SIG_IGN);
 
-    auto app = TRY_OR_FAIL(environment.create_application());
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
     auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
@@ -929,7 +1422,7 @@ TEST_CASE(navigation_downloads)
     expect_cross_site_navigation_downloads_body(theme, "a cross-site response sniffed from bytes that arrive in parts"sv, {}, body, false, 500);
     expect_navigation_downloads_buffered_body(theme);
     expect_reload_downloads_body(theme, body);
-    expect_inline_filename_is_used_if_the_source_document_is_same_origin(theme);
+    expect_inline_filename_is_used(theme);
     expect_navigation_renders_sniffed_html(theme);
     expect_response_that_fails_before_its_type_is_known_downloads_nothing(theme);
     expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(theme, NavigationEnd::NavigationAway);
@@ -945,6 +1438,16 @@ TEST_CASE(navigation_downloads)
     expect_sandboxed_frame_does_not_download_navigation_response(theme);
     expect_ui_process_decides_what_a_hyperlink_download_is(theme);
     expect_ui_process_enforces_the_source_documents_embedder_policy(theme);
+    expect_context_menu_actions_take_the_navigations_of_their_menu(theme);
+    expect_context_menu_saves_local_images(theme);
+    expect_context_menu_saves_images_as_their_elements_fetch_them(theme);
+    expect_context_menu_saves_a_cross_origin_link_with_credentials(theme);
+    expect_context_menu_saves_a_rate_limited_link_after_retrying(theme);
+    expect_context_menu_saves_a_cross_site_link_without_its_strict_cookies(theme);
+    expect_context_menu_saves_a_null_body_as_an_empty_file(theme);
+    expect_context_menu_saves_a_link_under_its_download_name(theme);
+    expect_context_menu_save_reports_its_violation(theme);
+    expect_link_opens_after_its_source_process_exited(theme);
 
     outln("PASS: navigation responses and hyperlinks download byte for byte");
 }

@@ -7,7 +7,6 @@
 #![allow(non_camel_case_types)]
 
 pub use libcore_rust::anonymous_buffer::AnonymousBuffer as Core_AnonymousBuffer;
-pub use libipc_rust::TransportHandle as IPC_TransportHandle;
 
 pub use crate::codec_id::CodecID as Media_CodecID;
 pub use crate::codec_parameters::ParsedCodec as Media_ParsedCodec;
@@ -38,6 +37,8 @@ pub use crate::video_frame::VideoFramePixels as Media_VideoFramePixels;
 pub use crate::video_frame_metadata::VideoFrameMetadata as Media_VideoFrameMetadata;
 pub use crate::video_sink_handle::VideoSinkHandle as Media_VideoSinkHandle;
 
+include!(concat!(env!("OUT_DIR"), "/PictureFeedClientEndpoint.rs"));
+include!(concat!(env!("OUT_DIR"), "/PictureFeedServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/VideoPresentationClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/VideoPresentationServerEndpoint.rs"));
 

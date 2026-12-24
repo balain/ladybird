@@ -9,42 +9,33 @@
 //! a token nor call an entry that does.
 
 use super::*;
+use crate::dom::entry_node::EntryHost;
 use crate::layout::layout_changes::relayout_position_options_after_scroll;
 use crate::render_state::BegunRead;
 
-crate::stage::main_thread_ffi_entries!();
-
 /// Runs the document's layout update to a fixed point: style, then the layout tree build, then
 /// either a partial relayout of the registered boundaries or a full pass, until nothing is
-/// pending. The document-side steps run through the registered layout update host. Answers whether any pending font
-/// faces were requested.
+/// pending. The document-side steps run through the registered layout update host.
 ///
 /// # Safety
 ///
-/// `host` must be a live document host with registered layout and layout update hosts, on its document's thread
-/// with no layout update running.
+/// `host` must have registered layout and layout update hosts, with no layout update running, and what `inputs` points at
+/// must be live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_update_layout(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     inputs: &FfiLayoutUpdateInputs,
-) -> bool {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+) {
+    let (main_thread, host) = host.enter();
     abort_on_panic(|| {
         let running = &host.host_tables().update_layout_running;
         assert!(!running.replace(true), "a layout update is already running");
         relayout_position_options_after_scroll(host);
         update_layout(&main_thread, host, read, inputs);
         attach_owed_image_resources(&main_thread, host, read);
-        // A pass that reached a web face still waiting on its load cannot start the fetch itself: the fetch, the
-        // font-display timer and the load-event delayer are all document state. It leaves the face's number behind
-        // instead, and the request happens here, once the pass has ended and in the same rendering update. A face that
-        // resolves as it is requested, as a local() one does, changes the fonts the pass picked.
-        let requested_faces = libgfx_rust::font::ladybird_gfx_request_wanted_pending_faces() != 0;
         assert!(running.replace(false), "no layout update is running");
-        requested_faces
-    })
+    });
 }
 
 /// Attaches the image resources the tree builds of a layout update owe, once its layout is done.
@@ -72,7 +63,7 @@ fn attach_owed_image_resources(main_thread: &MainThread, host: &DocumentHost, re
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn render_state_seal_clock_plan(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     elements: *const u32,
     count: usize,
@@ -83,8 +74,7 @@ pub unsafe extern "C" fn render_state_seal_clock_plan(
     hover: *const crate::render_state::FfiHoverPlanInputs,
     update: u64,
 ) {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     // SAFETY: Guaranteed by the caller.
     let elements = unsafe { ak::slice_from_raw_parts(elements, count) };
     // SAFETY: Guaranteed by the caller.
@@ -136,13 +126,12 @@ pub unsafe extern "C" fn render_state_seal_clock_plan(
 /// As for [`render_state_update_layout`], with no frame of the document in flight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_let_first_layout_round_fly(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     inputs: &FfiLayoutUpdateInputs,
     blocker: crate::painting::ffi::FfiFlightBlocker,
 ) -> bool {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     abort_on_panic(|| {
         relayout_position_options_after_scroll(host);
         let Some(license) = FlightLicense::for_blocker(blocker) else {
@@ -156,13 +145,10 @@ pub unsafe extern "C" fn render_state_let_first_layout_round_fly(
 /// document laid out as of the frame. Answers whether it did; what the host wrote since the frame flew stays the next
 /// layout update's either way.
 ///
-/// # Safety
-///
-/// As for [`render_state_update_layout`].
+/// `host` has registered layout and layout update hosts, and no layout update is running.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_take_flown_layout_in(host: &DocumentHost, read: &BegunRead) -> bool {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+pub extern "C" fn render_state_take_flown_layout_in(host: EntryHost<'_>, read: &BegunRead) -> bool {
+    let (main_thread, host) = host.enter();
     abort_on_panic(|| {
         let running = &host.host_tables().update_layout_running;
         assert!(!running.replace(true), "a layout update is already running");

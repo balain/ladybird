@@ -31,7 +31,7 @@ WebWorkerClient::WebWorkerClient(NonnullOwnPtr<IPC::Transport> transport, Browsi
     , m_is_private(session.is_private())
     , m_session(session.make_weak_ptr())
     , m_request_server_site_bindings([this](RequestServerClientConnection& connection, Optional<Utf16String> const& top_level_site) {
-        async_connect_to_request_server(move(connection.handle), connection.client_id, top_level_site);
+        async_connect_to_request_server(connection.end, connection.client_id, top_level_site);
     })
     , m_agent_id(agent_id)
     , m_agent_type(agent_type)
@@ -93,22 +93,30 @@ void WebWorkerClient::did_close_shared_worker()
     WorkerAgentManager::the().shared_worker_did_close(m_agent_id);
 }
 
-void WebWorkerClient::did_finish_loading_worker_script(bool worker_is_secure_context, Optional<URL::URL> creation_url)
+// https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+void WebWorkerClient::did_set_execution_ready_flag(Optional<URL::URL> creation_url)
 {
-    m_script_blob_url = {};
-    WorkerAgentManager::the().worker_did_finish_loading_script(m_agent_id, worker_is_secure_context);
+    if (!m_inside_settings)
+        return;
 
-    // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     // 2. Set inside settings's creation URL to response's URL.
     // NB: A worker's script is of the origin of the URL that was requested, wherever a redirect leads.
-    if (m_inside_settings) {
-        if (auto requested_url = m_inside_settings->creation_url(); creation_url.has_value() && requested_url.has_value() && creation_url->origin().is_same_origin(requested_url->origin()))
-            m_inside_settings->set_creation_url(creation_url.release_value());
-
-        // 9. Set inside settings's execution ready flag.
-        m_inside_settings->set_execution_ready_flag(true);
-        ServiceWorkerRegistry::environment_became_execution_ready(m_inside_settings->id());
+    if (creation_url.has_value()) {
+        auto session = m_session.strong_ref();
+        (void)rebind_blob_url_entry(session ? session->blob_url_store.ptr() : nullptr, *creation_url);
     }
+    if (auto requested_url = m_inside_settings->creation_url(); creation_url.has_value() && requested_url.has_value() && creation_url->origin().is_same_origin(requested_url->origin()))
+        m_inside_settings->set_creation_url(creation_url.release_value());
+
+    // 9. Set inside settings's execution ready flag.
+    m_inside_settings->set_execution_ready_flag(true);
+    ServiceWorkerRegistry::environment_became_execution_ready(m_inside_settings->id());
+}
+
+void WebWorkerClient::did_finish_loading_worker_script()
+{
+    m_script_blob_url = {};
+    WorkerAgentManager::the().worker_did_finish_loading_script(m_agent_id);
 }
 
 void WebWorkerClient::did_fail_loading_worker_script()
@@ -148,23 +156,23 @@ void WebWorkerClient::forget_inside_settings_of_closing_worker()
 }
 
 // The environment a worker names is its own.
-Optional<CanonicalEnvironmentSettingsObject const&> WebWorkerClient::hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
+Optional<CanonicalWorkerEnvironmentSettingsObject const&> WebWorkerClient::hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
 {
     if (!m_inside_settings || m_inside_settings->id() != environment_id)
         return {};
     return *m_inside_settings;
 }
 
-// A worker may learn the permissions only of its own top-level site; asking about any other gets just the defaults.
-Messages::WebWorkerClient::DidRequestPermissionSnapshotResponse WebWorkerClient::did_request_permission_snapshot(URL::Origin top_level_origin)
+// A worker learns the permissions only of its own top-level site.
+Messages::WebWorkerClient::DidRequestPermissionSnapshotResponse WebWorkerClient::did_request_permission_snapshot()
 {
     auto session = m_session.strong_ref();
     if (!session)
         return Web::Permissions::PermissionSnapshot {};
 
-    auto worker_top_level_origin = m_inside_settings ? m_inside_settings->top_level_origin() : Optional<URL::Origin> {};
-    if (worker_top_level_origin.has_value() && worker_top_level_origin->is_same_origin(top_level_origin) && !top_level_origin.is_opaque() && !m_permission_origins.contains_slow(top_level_origin))
-        m_permission_origins.append(top_level_origin);
+    auto top_level_origin = m_inside_settings ? m_inside_settings->top_level_origin() : Optional<URL::Origin> {};
+    if (top_level_origin.has_value() && !top_level_origin->is_opaque() && !m_permission_origins.contains_slow(*top_level_origin))
+        m_permission_origins.append(*top_level_origin);
     return session->permission_manager->snapshot_for(m_permission_origins);
 }
 
@@ -238,16 +246,16 @@ Messages::WebWorkerClient::DidRequestFileSystemOperationResponse WebWorkerClient
     return session->file_system_store->handle_request(storage_key->to_string(), bit_cast<FlatPtr>(this), environment_id, request);
 }
 
-Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
+Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Web::FileAPI::SerializedBlobURLEntry entry)
 {
     auto session = m_session.strong_ref();
     auto environment = hosted_environment(environment_id);
-    if (!session || !environment.has_value())
-        return 0;
-    entry.origin = environment->origin();
+    if (!session || !session->blob_url_store || !environment.has_value())
+        return { {}, 0 };
 
     auto added_by_local_file_content = m_may_read_local_files ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    return session->blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+    auto added_entry = session->blob_url_store->add_an_entry(move(entry), environment->origin(), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+    return { move(added_entry.url), added_entry.token };
 }
 
 void WebWorkerClient::did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
@@ -270,95 +278,76 @@ Messages::WebWorkerClient::DidRequestBlobUrlEntryResponse WebWorkerClient::did_r
 // A worker of a process that hosts an extension's pages may load each of the extension's files. Any other worker may
 // load only the web-accessible files of extensions. The response does not tell a file the worker may not load from
 // one that does not exist.
-void WebWorkerClient::did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
+void WebWorkerClient::did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, IPC::Reply<Optional<ByteBuffer>, Vector<HTTP::Header>> reply)
 {
     if (!m_inside_settings)
         return;
 
     auto extension = Application::extension_registry().extension_for_url(url);
     // NB: A worker of a private session loads only the files of extensions that run in private sessions.
-    if (!extension || !HTTP::is_method(method) || !extension->may_run_in(is_private())) {
-        async_handle_extension_resource_return(request_id, {}, {});
+    if (!extension || !HTTP::is_method(method) || !extension->may_run_in(is_private()))
         return;
-    }
     auto access = m_host && m_host->hosted_extension() == extension ? ExtensionResourceAccess::All : ExtensionResourceAccess::WebAccessibleOnly;
     ExtensionResourceRequester requester { .origin = m_inside_settings->origin() };
     // NB: The process can only narrow what it loads by naming the URL that redirected, as a page's can.
-    if (url_that_redirected.has_value() && !extension->narrow_access_after_redirect(url.serialize_path(), *url_that_redirected, access, requester)) {
-        async_handle_extension_resource_return(request_id, {}, {});
+    if (url_that_redirected.has_value() && !extension->narrow_access_after_redirect(url.serialize_path(), *url_that_redirected, access, requester))
         return;
-    }
     // NB: A worker has no document that the Hub knows, so it is told of as one of no document, as RequestServer tells of
     //     its other requests.
     ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = {}, .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .is_of_background_page = false };
     web_request.is_private = is_private() == IsPrivate::Yes;
-    ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, [client = NonnullRefPtr { *this }, extension = extension.release_nonnull(), path = url.serialize_path(), access, requester, request_id](bool may_load) {
-        if (!client->is_open())
+    ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, [client = NonnullRefPtr { *this }, extension = extension.release_nonnull(), path = url.serialize_path(), access, requester, reply = move(reply)](bool may_load) mutable {
+        if (!client->is_open() || !may_load)
             return;
-        if (!may_load) {
-            client->async_handle_extension_resource_return(request_id, {}, {});
-            return;
-        }
-        extension->read_resource_in_background(path, access, requester, [client, request_id](Optional<ExtensionResource> resource) {
-            if (!client->is_open())
-                return;
-            if (!resource.has_value()) {
-                client->async_handle_extension_resource_return(request_id, {}, {});
-                return;
-            }
-            client->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+        extension->read_resource_in_background(path, access, requester, [client, reply = move(reply)](Optional<ExtensionResource> resource) {
+            if (client->is_open() && resource.has_value())
+                reply(resource->data, resource->response_headers);
         });
     });
 }
 
-void WebWorkerClient::did_request_file(ByteString path, i32 request_id)
+void WebWorkerClient::did_request_file(ByteString path, IPC::Reply<i32, Optional<IPC::File>> reply)
 {
     if (!m_inside_settings)
         return;
 
     // NB: As a page, a worker reads a local file only through this broker, and only local file content may.
     if (!m_may_read_local_files) {
-        async_handle_file_return(EACCES, {}, request_id);
+        reply(EACCES, {});
         return;
     }
 
     auto file = open_local_file_for_renderer(path);
     if (file.is_error())
-        async_handle_file_return(file.error().code(), {}, request_id);
+        reply(file.error().code(), {});
     else
-        async_handle_file_return(0, file.release_value(), request_id);
+        reply(0, file.release_value());
 }
 
-void WebWorkerClient::request_media_server_connection()
+void WebWorkerClient::request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client)
 {
     // A MediaServer cannot take in new platform features once it is running, so it is not launched without them.
-    Application::the().when_platform_features_are_current([weak_self = make_weak_ptr<WebWorkerClient>()] {
+    Application::the().when_platform_features_are_current([weak_self = make_weak_ptr<WebWorkerClient>(), client = move(client)] mutable {
         auto self = weak_self.strong_ref();
         if (!self || !self->is_open())
             return;
-        auto connection = connect_new_media_server_client(self->m_media_server_client, self->child_id(), self->is_private(), [weak_self]() -> ErrorOr<IPC::TransportHandle> {
+        auto result = connect_new_media_server_client(self->m_media_server_client, self->child_id(), self->is_private(), move(client), [weak_self](IPC::ChannelEnd<AudioServerEndpoint> client) -> ErrorOr<void> {
             auto self = weak_self.strong_ref();
             if (!self)
                 return Error::from_string_literal("The worker is gone");
             TRY(ensure_audio_server_is_running(self->m_audio_server_client, self->child_id(), self->is_private()));
-            return connect_new_audio_server_client(*self->m_audio_server_client, self->m_audio_tab_id);
+            return connect_new_audio_server_client(*self->m_audio_server_client, self->m_audio_tab_id, move(client));
         });
-        if (connection.is_error()) {
-            warnln("Unable to connect a MediaServer client: {}", connection.error());
-            self->async_media_server_connection_ready(OptionalNone {});
-            return;
-        }
-        self->async_media_server_connection_ready(move(connection.value().handle));
+        if (result.is_error())
+            warnln("Unable to connect a MediaServer client: {}", result.error());
     });
 }
 
-Messages::WebWorkerClient::RequestImageDecoderConnectionResponse WebWorkerClient::request_image_decoder_connection()
+void WebWorkerClient::request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client)
 {
     // NB: A thread is part of its process, and what the decoder of a process may see goes by all that the process hosts.
-    auto host = m_host.strong_ref();
-    if (!host)
-        return Optional<IPC::TransportHandle> {};
-    return host->connect_new_image_decoder_client(m_image_decoder_client_generation);
+    if (auto host = m_host.strong_ref())
+        host->connect_new_image_decoder_client(move(client), m_image_decoder_client_generation);
 }
 
 void WebWorkerClient::did_release_image_decoder()
@@ -367,14 +356,9 @@ void WebWorkerClient::did_release_image_decoder()
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
 }
 
-Messages::WebWorkerClient::RequestCompositorConnectionResponse WebWorkerClient::request_compositor_connection()
+void WebWorkerClient::request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply)
 {
-    auto handle = Application::the().connect_new_compositor_canvas_client();
-    if (handle.is_error()) {
-        warnln("Unable to connect a worker to the compositor: {}", handle.error());
-        return { Optional<IPC::TransportHandle> {}, 0 };
-    }
-    return { handle.release_value(), Application::the().compositor_generation() };
+    Application::the().connect_worker_to_compositor(*this, move(client), move(reply));
 }
 
 void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
@@ -383,7 +367,7 @@ void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadc
         WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, *this, m_is_private);
 }
 
-void WebWorkerClient::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request)
+void WebWorkerClient::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(request.client.id);
@@ -392,12 +376,11 @@ void WebWorkerClient::did_schedule_service_worker_job(Web::ServiceWorker::Servic
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->schedule_job(client_environment, move(request));
+    session->service_worker_registry->schedule_job(client_environment, move(request), move(reply));
 }
 
-void WebWorkerClient::did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url)
+void WebWorkerClient::did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, URL::URL client_url, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(environment_id);
@@ -406,12 +389,11 @@ void WebWorkerClient::did_request_service_worker_registration(Web::HTML::Environ
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->get_registration(client_environment, request_id, move(client_url));
+    session->service_worker_registry->get_registration(client_environment, move(client_url), move(reply));
 }
 
-void WebWorkerClient::did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, u64 request_id)
+void WebWorkerClient::did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(environment_id);
@@ -420,12 +402,11 @@ void WebWorkerClient::did_request_service_worker_registrations(Web::HTML::Enviro
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->get_registrations(client_environment, request_id);
+    session->service_worker_registry->get_registrations(client_environment, move(reply));
 }
 
-void WebWorkerClient::did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL creation_url)
+void WebWorkerClient::did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, URL::URL creation_url, IPC::Reply<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(environment_id);
@@ -434,9 +415,8 @@ void WebWorkerClient::did_request_service_worker_ready(Web::HTML::EnvironmentId 
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->get_ready_registration(client_environment, request_id, move(creation_url));
+    session->service_worker_registry->get_ready_registration(client_environment, move(creation_url), move(reply));
 }
 
 void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
@@ -463,7 +443,6 @@ void WebWorkerClient::did_post_message_to_service_worker(Web::ServiceWorker::Ser
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
     registry.post_message_to_service_worker(client_environment, move(source), service_worker_id, move(message));
 }
@@ -474,12 +453,6 @@ void WebWorkerClient::did_post_message_to_service_worker_client(String client_id
         registry->service_worker_did_post_message_to_client(m_agent_id, client_id, move(message));
 }
 
-void WebWorkerClient::did_respond_to_service_worker_heartbeat(u64 heartbeat_id)
-{
-    if (auto* registry = service_worker_registry_of_this_service_worker("did_respond_to_service_worker_heartbeat"sv))
-        registry->service_worker_did_respond_to_heartbeat(m_agent_id, heartbeat_id);
-}
-
 void WebWorkerClient::did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids)
 {
     auto session = m_session.strong_ref();
@@ -487,7 +460,7 @@ void WebWorkerClient::did_release_cache_objects(Web::HTML::EnvironmentId environ
         session->service_worker_registry->cache_objects_were_released(environment_id, cache_ids);
 }
 
-void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request)
+void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, Web::ServiceWorker::CacheStorageRequest request, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(environment_id);
@@ -496,12 +469,11 @@ void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::Environment
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->cache_storage_operation(client_environment, request_id, request);
+    session->service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
 }
 
-void WebWorkerClient::did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+void WebWorkerClient::did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState>> reply)
 {
     auto session = m_session.strong_ref();
     auto settings = hosted_environment(environment_id);
@@ -510,28 +482,17 @@ void WebWorkerClient::did_request_navigation_preload(Web::HTML::EnvironmentId en
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    session->service_worker_registry->navigation_preload(client_environment, request_id, registration_id, operation, move(header_value));
+    session->service_worker_registry->navigation_preload(client_environment, registration_id, operation, move(header_value), move(reply));
 }
 
-void WebWorkerClient::did_request_service_worker_clients(u64 request_id, String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type)
+void WebWorkerClient::did_request_service_worker_clients(String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
 {
     if (auto* registry = service_worker_registry_of_this_service_worker("did_request_service_worker_clients"sv))
-        registry->service_worker_did_request_clients(m_agent_id, request_id, client_id, is_get, include_uncontrolled, type);
+        registry->service_worker_did_request_clients(m_agent_id, client_id, is_get, include_uncontrolled, type, move(reply));
 }
 
-void WebWorkerClient::did_provide_service_worker_client_snapshots(u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
-{
-    auto session = m_session.strong_ref();
-    if (!session)
-        return;
-
-    snapshots.remove_all_matching([&](auto const& snapshot) { return !hosted_environment(snapshot.id).has_value(); });
-    session->service_worker_registry->client_did_provide_service_worker_client_snapshots(gather_id, ServiceWorkerClientConnection { *this }, move(snapshots));
-}
-
-void WebWorkerClient::did_request_service_worker_match(u64 request_id, Web::HTML::EnvironmentId reserved_client, URL::URL url)
+void WebWorkerClient::did_request_service_worker_match(Web::HTML::EnvironmentId reserved_client, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerControllerMatch>> reply)
 {
     auto session = m_session.strong_ref();
     if (!session)
@@ -551,17 +512,16 @@ void WebWorkerClient::did_request_service_worker_match(u64 request_id, Web::HTML
     ServiceWorkerClientEnvironment client_environment {
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
-        .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*settings).has_cross_site_ancestor(),
     };
-    async_service_worker_match_finished(request_id, session->service_worker_registry->match_reserved_client_of_worker(client_environment, url));
+    reply(session->service_worker_registry->match_reserved_client_of_worker(client_environment, url));
 }
 
-void WebWorkerClient::did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id)
+void WebWorkerClient::did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id, IPC::Reply<bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>> reply)
 {
     auto session = m_session.strong_ref();
     if (!session)
         return;
-    session->service_worker_registry->connect_fetch_channel(ServiceWorkerClientConnection { *this }, request_id, client_id, service_worker_id);
+    session->service_worker_registry->connect_fetch_channel(ServiceWorkerClientConnection { *this }, client_id, service_worker_id, move(reply));
 }
 
 void WebWorkerClient::did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id)
@@ -570,16 +530,16 @@ void WebWorkerClient::did_fetch_subresource_with_service_worker(Web::HTML::Envir
         session->service_worker_registry->client_did_fetch_subresource(ServiceWorkerClientConnection { *this }, client_id, service_worker_id);
 }
 
-void WebWorkerClient::did_request_service_worker_claim(u64 request_id)
+void WebWorkerClient::did_request_service_worker_claim(IPC::Reply<bool> reply)
 {
     if (auto* registry = service_worker_registry_of_this_service_worker("did_request_service_worker_claim"sv))
-        registry->service_worker_did_request_claim(m_agent_id, request_id);
+        registry->service_worker_did_request_claim(m_agent_id, move(reply));
 }
 
-void WebWorkerClient::did_request_service_worker_client_navigation(u64 request_id, String client_id, URL::URL url)
+void WebWorkerClient::did_request_service_worker_client_navigation(String client_id, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
 {
     if (auto* registry = service_worker_registry_of_this_service_worker("did_request_service_worker_client_navigation"sv))
-        registry->service_worker_did_request_client_navigation(m_agent_id, request_id, client_id, url);
+        registry->service_worker_did_request_client_navigation(m_agent_id, client_id, url, move(reply));
 }
 
 void WebWorkerClient::did_change_service_worker_pending_events(bool has_pending_events)
@@ -621,28 +581,18 @@ void WebWorkerClient::did_fetch_imported_service_worker_script_from_network()
         registry->service_worker_did_fetch_imported_script_from_network(m_agent_id);
 }
 
-void WebWorkerClient::did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult result, Vector<String> event_types_to_handle)
-{
-    if (auto* registry = service_worker_registry_of_this_service_worker("did_run_service_worker"sv))
-        registry->service_worker_did_run(m_agent_id, result, move(event_types_to_handle));
-}
-
-void WebWorkerClient::did_finish_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, bool succeeded)
-{
-    if (auto* registry = service_worker_registry_of_this_service_worker("did_finish_service_worker_lifecycle_event"sv))
-        registry->service_worker_did_finish_lifecycle_event(m_agent_id, event, succeeded);
-}
-
-void WebWorkerClient::did_call_service_worker_skip_waiting(u64 request_id)
+void WebWorkerClient::did_call_service_worker_skip_waiting(IPC::Reply<> reply)
 {
     if (auto* registry = service_worker_registry_of_this_service_worker("did_call_service_worker_skip_waiting"sv))
-        registry->service_worker_did_call_skip_waiting(m_agent_id, request_id);
+        registry->service_worker_did_call_skip_waiting(m_agent_id, move(reply));
 }
 
-void WebWorkerClient::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport)
+void WebWorkerClient::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
     auto outside_settings = hosted_environment(request.outside_settings.id);
-    WorkerAgentManager::the().register_dedicated_worker(*this, outside_settings, move(request), move(worker_transport));
+    if (!outside_settings.has_value())
+        return;
+    WorkerAgentManager::the().register_dedicated_worker(*this, *outside_settings, move(request), move(end));
 }
 
 Messages::WebWorkerClient::ConnectToIndexedDbResponse WebWorkerClient::connect_to_indexed_db(Web::HTML::EnvironmentId environment_id)

@@ -15,11 +15,14 @@
 //! container, in order, each holding one text node, and the text nodes between them are the separators.
 
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
+use crate::dom::entry_node::EntryNode;
+use crate::html::html_input_element::is_mutable;
+use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
+use crate::html::input_state::set_is_open;
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
 
-use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
 use crate::dom::element_core::INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME;
@@ -45,14 +48,13 @@ use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::remove::remove_all_children;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
-use crate::dom::strings::units_equal_ascii;
 use crate::html::focus::focused_area;
 use crate::html::frameset::trim_ascii_space;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
 use crate::html::input_shadow_tree;
+use crate::html::input_shadow_tree::set_style;
 use crate::html::input_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::select_rendering::append;
@@ -62,8 +64,6 @@ use crate::html::text_control::relevant_value_was_changed;
 use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use ak::time::is_leap_year;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 const MAXIMUM_YEAR: i32 = 275760;
 
@@ -99,6 +99,7 @@ struct Field {
 }
 
 /// The fields of a date and time input. No borrow of a RefCell here lasts across a DOM mutation, a hook or script.
+#[derive(Default)]
 pub(crate) struct DateTimeFields {
     /// The element of the shadow tree of the input that holds the fields.
     container: NodeMember,
@@ -110,20 +111,6 @@ pub(crate) struct DateTimeFields {
     active_field: Cell<usize>,
     typed_digits: Cell<u8>,
     show_seconds: Cell<bool>,
-}
-
-impl Default for DateTimeFields {
-    fn default() -> Self {
-        Self {
-            container: NodeMember::null(),
-            fields: RefCell::default(),
-            day_period_names: RefCell::default(),
-            shown_value: RefCell::default(),
-            active_field: Cell::default(),
-            typed_digits: Cell::default(),
-            show_seconds: Cell::default(),
-        }
-    }
 }
 
 /// The fields of a date and time input, which an input that never showed any keeps none of.
@@ -651,25 +638,9 @@ fn update_elements(main_thread: &mut MainThread<'_>, input: NodeRef) {
 
         let is_active = is_focused && index == state.active_field.get();
         let style = if is_active { ACTIVE_FIELD_STYLE } else { FIELD_STYLE };
-        let has_style = attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("style"))
-            .is_some_and(|value: &StringField| units_equal_ascii(value.units(), style));
-        if !has_style {
-            set_style(main_thread, element, style);
-        }
+        set_style(main_thread, element, style);
         index += 1;
     }
-}
-
-fn set_style(main_thread: &mut MainThread<'_>, element: NodeRef, style: &str) {
-    let local_name = ak::fly_string!("style");
-    set_an_attribute_value(
-        main_thread,
-        element,
-        local_name.raw_identity(),
-        ak::Utf16String::from_ascii(style.as_bytes()),
-        0,
-        0,
-    );
 }
 
 fn set_active_field(main_thread: &mut MainThread<'_>, input: NodeRef, index: usize) {
@@ -790,10 +761,6 @@ pub(crate) enum DateTimeFieldKey {
     Delete,
     /// Any other key, which may type `code_point`.
     Other,
-}
-
-fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
-    input_state::is_mutable(main_thread, input, input_state::facts(input_state::type_state(input)))
 }
 
 /// Edits the fields of `input`, which has the focus, for a press of `key`, which types `code_point`, and answers
@@ -1012,18 +979,7 @@ pub(crate) fn update_for_step(main_thread: &mut MainThread<'_>, input: NodeRef) 
 /// Has the date and time fields of `input` show that it received the focus, or lost it where `focused` is false. A
 /// focus that lands on the input starts at its first field, unless `keep_active_field` says that a click picked the
 /// field it lands on.
-///
-/// # Safety
-///
-/// The input must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_date_time_fields_focus_changed(
-    input: &NodeCell,
-    focused: bool,
-    keep_active_field: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+pub(crate) fn focus_changed(main_thread: &mut MainThread<'_>, input: NodeRef, focused: bool, keep_active_field: bool) {
     if !has_fields(input) {
         return;
     }
@@ -1033,7 +989,7 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_focus_changed(
         state.active_field.set(0);
     }
     state.typed_digits.set(0);
-    update_elements(&mut main_thread, input);
+    update_elements(main_thread, input);
 }
 
 /// Activates the date and time field of `input` that a mousedown event at `target`, a node of the container of its
@@ -1043,14 +999,12 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_focus_changed(
 ///
 /// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_date_time_fields_mousedown(input: &NodeCell, target: Option<&NodeCell>) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+pub unsafe extern "C" fn rust_html_input_date_time_fields_mousedown(input: EntryNode<'_>, target: Option<&NodeCell>) {
+    let (mut main_thread, input) = input.enter();
     let Some(target) = target else {
         return;
     };
-    // SAFETY: The target is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+    let target = NodeRef::from_cell(target, &main_thread);
     let Some(container) = container(input) else {
         return;
     };
@@ -1083,21 +1037,21 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_mousedown(input: &Node
     }
 }
 
-/// Sets the value of `input`, a date and time input, to the string whose raw word is `value`, a reference that passes
-/// to the callee, which the user picked in the date picker, sanitized, as a change the user commits, for C++.
+/// Runs the steps for the user closing the date picker of `input`, having picked `value`, if any.
 ///
-/// # Safety
-///
-/// The input must be live, the word must be that of a live string, and the call must be made on the main thread. Runs
-/// script.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_commit_date_time_value(input: &NodeCell, value: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
-    // SAFETY: Guaranteed by the caller.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
-    let value = input_state::sanitize_value(&mut main_thread, input, value);
-    commit_value(&mut main_thread, input, value);
+/// Runs script.
+pub(crate) fn date_picker_closed(main_thread: &mut MainThread<'_>, input: NodeRef, value: Option<ak::Utf16String>) {
+    set_is_open(input, false);
+    let Some(value) = value else {
+        return;
+    };
+    if input_state::facts(input_state::type_state(input)) & INPUT_FACT_HAS_DATE_PICKER == 0
+        || !is_mutable(main_thread, input)
+    {
+        return;
+    }
+    let value = input_state::sanitize_value(main_thread, input, value);
+    commit_value(main_thread, input, value);
 }
 
 /// Has the date and time fields of `input` show its value again, as setting or resetting the value does, which

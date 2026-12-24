@@ -6,12 +6,7 @@
 
 #include <AK/ScopeGuard.h>
 #include <LibGfx/Color.h>
-#include <LibWeb/CSS/CSSGroupingRule.h>
-#include <LibWeb/CSS/CSSRuleList.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Node.h>
@@ -57,10 +52,10 @@ void RustEditingHooks::set_inline_style_property(DOM::Node* element, u16 propert
     auto property_id = static_cast<CSS::PropertyID>(property);
     if (!value) {
         if (auto inline_style = target.inline_style())
-            (void)MUST(inline_style->remove_property(property_id));
+            inline_style->set_property(property_id, {});
         return;
     }
-    MUST(target.style()->set_property(property_id, Utf16String::from_raw(value)));
+    target.style()->set_property(property_id, Utf16String::from_raw(value));
 }
 
 // https://drafts.csswg.org/css-color/#parse-a-css-color-value
@@ -91,33 +86,6 @@ bool RustEditingHooks::parse_a_css_color(size_t value, DOM::Node* context, u32* 
     return true;
 }
 
-// NB: This looks at the rules that match element, and not at the cascade, so it also finds rules that are overridden.
-bool RustEditingHooks::author_style_sheet_sets_white_space(DOM::Node* node)
-{
-    auto& element = as<DOM::Element>(*node);
-    auto rule_list_sets_white_space = [&](auto& self, CSS::CSSRuleList& rules) -> bool {
-        for (size_t index = 0; index < rules.length(); ++index) {
-            auto* rule = rules.item(index);
-            if (auto* style_rule = as_if<CSS::CSSStyleRule>(rule); style_rule
-                && style_rule->style()->has_property(CSS::PropertyID::WhiteSpaceCollapse)) {
-                auto matches = element.matches(style_rule->selector_text());
-                if (!matches.is_error() && matches.value())
-                    return true;
-            }
-            if (auto* grouping_rule = as_if<CSS::CSSGroupingRule>(rule); grouping_rule && self(self, grouping_rule->css_rules()))
-                return true;
-        }
-        return false;
-    };
-
-    bool sets_white_space = false;
-    element.document().style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& style_sheet) {
-        if (!sets_white_space && !style_sheet.disabled() && style_sheet.is_origin_clean())
-            sets_white_space = rule_list_sets_white_space(rule_list_sets_white_space, style_sheet.rules());
-    });
-    return sets_white_space;
-}
-
 DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert)
 {
     auto& live_range = static_cast<DOM::Range&>(*range);
@@ -135,36 +103,9 @@ DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* rang
     return live_range.create_contextual_fragment(Utf16String::from_raw(html), inert ? HTML::ParserScriptingMode::Inert : HTML::ParserScriptingMode::Fragment).ptr();
 }
 
-// NB: A page may edit for the user, such as with execCommand("insertText") from a keydown handler, or from the click
-//     handler of a toolbar button, which gives the window transient activation. That edit is the user's, unlike one a
-//     script makes on its own.
-bool RustEditingHooks::script_edits_for_the_user(DOM::Node* document)
-{
-    if (Web::EventHandler::is_handling_user_key_press_or_paste())
-        return true;
-    auto window = as<DOM::Document>(*document).window();
-    return window && window->has_transient_activation();
-}
-
 void RustEditingHooks::did_make_user_edit(DOM::Node* document)
 {
     as<DOM::Document>(*document).did_make_user_edit();
-}
-
-bool RustEditingHooks::perform_clipboard_action(DOM::Node* node, bool cut)
-{
-    auto& document = as<DOM::Document>(*node);
-    // NB: See the note about edits for the user in exec_command() in Rust/src/editing/exec_command.rs.
-    auto was_inside_script_edit_on_its_own = document.is_inside_script_edit_on_its_own();
-    document.set_inside_script_edit_on_its_own(!script_edits_for_the_user(node));
-    ScopeGuard restore_script_edit_state = [&] { document.set_inside_script_edit_on_its_own(was_inside_script_edit_on_its_own); };
-    auto navigable = document.navigable();
-    if (!navigable || navigable->active_document().ptr() != &document)
-        return false;
-    auto trigger = Web::EventHandler::ClipboardActionTrigger::Script;
-    if (!cut)
-        return navigable->event_handler().perform_copy_action(trigger);
-    return navigable->event_handler().perform_cut_action(trigger);
 }
 
 size_t RustEditingHooks::text_content_of_html_fragment(DOM::Node* document, size_t html)
@@ -175,59 +116,10 @@ size_t RustEditingHooks::text_content_of_html_fragment(DOM::Node* document, size
     return move(text).into_raw();
 }
 
-void RustEditingHooks::queue_user_edit_tasks(DOM::Node* document, u8 tasks)
+void RustEditingHooks::scroll_selection_focus_into_view(DOM::Node* document)
 {
-    Editing::queue_editing_tasks(as<DOM::Document>(*document), tasks);
-}
-
-void RustEditingHooks::finish_editing_command(DOM::Node* node, u8 tasks)
-{
-    auto& document = as<DOM::Document>(*node);
-    Editing::queue_editing_tasks(document, tasks);
-    if (auto selection = document.get_selection())
+    if (auto selection = as<DOM::Document>(*document).get_selection())
         selection->scroll_focus_into_view();
-}
-
-void RustEditingHooks::request_spell_check(DOM::Node* node, u64 request_id, size_t text)
-{
-    auto& document = as<DOM::Document>(*node);
-    document.page().request_spell_check(Utf16String::from_raw(text), GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, request_id), [](auto& document, auto& request_id, Vector<SpellingError> errors) {
-        auto strong_document = document.ptr();
-        if (!strong_document)
-            return;
-        Vector<DOM::RustFFI::SpellingError> ranges;
-        ranges.ensure_capacity(errors.size());
-        for (auto const& error : errors)
-            ranges.unchecked_append({ .offset = error.offset, .length = error.length });
-        queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_did_check_spelling(strong_document.ptr(), request_id, ranges.span()));
-        strong_document->page().notify_spell_check_progress();
-    }));
-}
-
-bool RustEditingHooks::is_accepted_spelling_word(DOM::Node* document, size_t word)
-{
-    auto word_string = Utf16String::from_raw(word);
-    return document->document().page().is_accepted_spelling_word(word_string.utf16_view());
-}
-
-void RustEditingHooks::spelling_markers_changed(DOM::Node* document)
-{
-    as<DOM::Document>(*document).note_spelling_markers_changed();
-}
-
-void RustEditingHooks::request_writing_suggestion(DOM::Node* node, u64 request_id, size_t text, u32 caret_offset)
-{
-    auto& document = as<DOM::Document>(*node);
-    document.page().request_writing_suggestion(Utf16String::from_raw(text), caret_offset, GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, request_id), [](auto& document, auto& request_id, Optional<WritingSuggestion> suggestion) {
-        auto strong_document = document.ptr();
-        if (!strong_document)
-            return;
-        if (suggestion.has_value())
-            DOM::RustFFI::rust_editing_did_receive_writing_suggestion(strong_document.ptr(), request_id, true, suggestion->replacement_start, suggestion->replacement_length, suggestion->text.raw_identity());
-        else
-            DOM::RustFFI::rust_editing_did_receive_writing_suggestion(strong_document.ptr(), request_id, false, 0, 0, 0);
-        strong_document->page().notify_writing_suggestion_progress();
-    }));
 }
 
 void RustEditingHooks::writing_suggestion_changed(DOM::Node* text)
@@ -256,7 +148,7 @@ void dismiss_writing_suggestion(DOM::Document& document)
         DOM::RustFFI::rust_editing_dismiss_writing_suggestion(&document);
 }
 
-u8 editing_services(DOM::Node* node)
+u8 web_page_editing_services(DOM::Node* node)
 {
     auto& document = as<DOM::Document>(*node);
     u8 services = 0;
@@ -266,36 +158,7 @@ u8 editing_services(DOM::Node* node)
         services |= DOM::RustFFI::EDITING_SERVICE_WRITING_SUGGESTIONS;
     if (auto window = document.window(); window && window->has_transient_activation())
         services |= DOM::RustFFI::EDITING_SERVICE_TRANSIENT_ACTIVATION;
-    if (document.is_input_method_composing())
-        services |= DOM::RustFFI::EDITING_SERVICE_INPUT_METHOD_COMPOSING;
     return services;
-}
-
-void did_user_edit_text_control(DOM::Node& control)
-{
-    auto& document = control.document();
-    // OPTIMIZATION: Neither does anything while the page can neither check spelling nor suggest text.
-    if (!document.page().spell_checking_available() && !document.page().writing_suggestions_available())
-        return;
-    queue_editing_tasks(document, DOM::RustFFI::rust_editing_did_user_edit(&control, editing_services(&document)));
-}
-
-void queue_editing_tasks(DOM::Document& document, u8 tasks)
-{
-    for (u8 task = 1; task && task <= tasks; task <<= 1) {
-        if (!(tasks & task))
-            continue;
-        HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(document), GC::create_function(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, task), [](auto& document, auto& task) {
-            auto strong_document = document.ptr();
-            if (!strong_document)
-                return;
-            queue_editing_tasks(*strong_document, DOM::RustFFI::rust_editing_run_task(strong_document.ptr(), task, editing_services(strong_document.ptr())));
-            if (task & (DOM::RustFFI::EDITING_TASK_SPELL_TYPING_CHECK | DOM::RustFFI::EDITING_TASK_SPELL_EXEMPT_WORD_CHECK))
-                strong_document->page().notify_spell_check_progress();
-            else
-                strong_document->page().notify_writing_suggestion_progress();
-        }));
-    }
 }
 
 }

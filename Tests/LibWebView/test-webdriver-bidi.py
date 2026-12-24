@@ -311,9 +311,6 @@ class ReloadHandler(http.server.BaseHTTPRequestHandler):
                 assert range_header.startswith("bytes="), range_header
                 start_text, end_text = range_header.removeprefix("bytes=").split("-", 1)
                 start, end = int(start_text), min(int(end_text), len(body) - 1)
-            else:
-                # Keep the original transfer from buffering the whole body before its segment is stopped.
-                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
             self.send_response(206 if range_header is not None else 200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Disposition", 'attachment; filename="bidi-split.bin"')
@@ -337,8 +334,15 @@ class ReloadHandler(http.server.BaseHTTPRequestHandler):
             try:
                 if not release.wait(30):
                     raise TimeoutError("The test did not release the segmented download response")
-                self.wfile.write(body[start + 1024 : end + 1])
+                # Withhold the last byte of the original response so only stopping the segment can close it.
+                # The socket may buffer the entire write before the downloader stops reading.
+                stop = end if range_header is None else end + 1
+                self.wfile.write(body[start + 1024 : stop])
                 self.wfile.flush()
+                if range_header is None:
+                    self.connection.settimeout(30)
+                    if not self.connection.recv(1):
+                        server.initial_download_stopped.set()
             except (BrokenPipeError, ConnectionResetError):
                 if range_header is None:
                     server.initial_download_stopped.set()
@@ -507,6 +511,14 @@ def send_fetch(bidi, context, url, options=None):
             "awaitPromise": True,
         },
     )
+
+
+def abort_fetch_waiting_at_the_prompt(bidi, context, command):
+    # The browser's prompt for credentials stays open.
+    time.sleep(0.5)
+    bidi.evaluate(context, "0")
+    assert command not in bidi.responses, bidi.responses[command]
+    bidi.evaluate(context, "globalThis.fetchAtThePrompt.abort()")
 
 
 def fetch_records(bidi, command):
@@ -1148,6 +1160,10 @@ def check_network_authentication_gates(bidi, context, server, kinds, credentials
             options = json.dumps(fetch_options)
             if kind == "stream":
                 options = "{method: 'POST', credentials: 'include', duplex: 'half', body: new ReadableStream({start(controller) {controller.enqueue(new Uint8Array([97])); controller.close();}})}"
+            if kind == "default":
+                options = (
+                    "{credentials: 'include', signal: (globalThis.fetchAtThePrompt = new AbortController()).signal}"
+                )
             pending = bidi.send(
                 "script.evaluate",
                 {
@@ -1156,12 +1172,15 @@ def check_network_authentication_gates(bidi, context, server, kinds, credentials
                     "expression": f"fetch({json.dumps(url)}, {options}).then(async response => JSON.stringify({{status: response.status, body: await response.text()}}), error => JSON.stringify({{error: error.name}}))",
                 },
             )
-            if kind in ["cancel", "default"]:
+            # A request whose response tainting is "cors" authenticates like any other that includes credentials.
+            if kind in ["cancel", "default", "cors"]:
                 event = intercepted_event(bidi, "network.authRequired", url)
-                params = {"request": event["request"]["request"], "action": kind}
+                params = {"request": event["request"]["request"], "action": "cancel" if kind == "cors" else kind}
                 if credentials is not None:
                     params["credentials"] = credentials
                 bidi.command("network.continueWithAuth", params)
+                if kind == "default":
+                    abort_fetch_waiting_at_the_prompt(bidi, context, pending)
             else:
                 # Observe an invalid block immediately, rather than waiting for the blocked fetch to time out.
                 while pending not in bidi.responses:
@@ -1173,9 +1192,9 @@ def check_network_authentication_gates(bidi, context, server, kinds, credentials
             result = fetch_records(bidi, pending)
             if kind == "stream":
                 assert result == {"error": "TypeError"}, result
+            elif kind == "default":
+                assert result == {"error": "AbortError"}, result
             else:
-                # NB: With the default action, no prompt can ask for credentials, so the fetch gets the 401 response,
-                #     as it does when the end user cancels the prompt.
                 assert result == {"status": 401, "body": "authentication required"}, result
             bidi.evaluate(context, "0")
             assert not any(
@@ -1208,13 +1227,15 @@ def check_network_continue_response_auth(bidi, context, server, credentials):
     try:
         with server.interception_lock:
             server.interception_requests.clear()
-        options = {"method": "POST", "body": "continue-response-body"} if credentials else {}
+        options_source = json.dumps({"method": "POST", "body": "continue-response-body"})
+        if not credentials:
+            options_source = "{signal: (globalThis.fetchAtThePrompt = new AbortController()).signal}"
         pending = bidi.send(
             "script.evaluate",
             {
                 "target": {"context": context},
                 "awaitPromise": True,
-                "expression": f"fetch({json.dumps(url)}, {json.dumps(options)}).then(async response => JSON.stringify({{status: response.status, body: await response.text()}}), error => JSON.stringify({{error: error.name}}))",
+                "expression": f"fetch({json.dumps(url)}, {options_source}).then(async response => JSON.stringify({{status: response.status, body: await response.text()}}), error => JSON.stringify({{error: error.name}}))",
             },
         )
         event = intercepted_event(bidi, "network.authRequired", url)
@@ -1222,6 +1243,8 @@ def check_network_continue_response_auth(bidi, context, server, credentials):
         if credentials:
             params["credentials"] = {"type": "password", "username": "user", "password": "pass"}
         bidi.command("network.continueResponse", params)
+        if not credentials:
+            abort_fetch_waiting_at_the_prompt(bidi, context, pending)
         while pending not in bidi.responses:
             assert not any(
                 event["method"] == "network.authRequired" and event["params"]["request"]["url"] == url
@@ -1243,8 +1266,7 @@ def check_network_continue_response_auth(bidi, context, server, credentials):
             authorization = [value for key, value in records[1]["headers"] if key.lower() == "authorization"]
             assert authorization == ["Basic dXNlcjpwYXNz"], records
         else:
-            # NB: Default authentication finds no prompt to ask for credentials, so the fetch gets the 401 response.
-            assert result == {"status": 401, "body": "authentication required"}, result
+            assert result == {"error": "AbortError"}, result
             assert len(records) == 1 and records[0]["method"] == "GET", records
         bidi.evaluate(context, "0")
         assert not any(

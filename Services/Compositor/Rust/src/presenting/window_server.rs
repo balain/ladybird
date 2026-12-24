@@ -201,7 +201,7 @@ impl ContextPresenting {
         if !env.has_gpu {
             return Err(WhyMediaIsReplayed::NoGpu);
         }
-        if self.presents_from_cpu_memory {
+        if env.presents_from_cpu_memory {
             return Err(WhyMediaIsReplayed::ContextIsPresentedFromCpuMemory);
         }
         let Some(window_server) = env.window_server_of_remote_layer() else {
@@ -231,11 +231,19 @@ impl ContextPresenting {
             Some(Err(why)) => return Some(WhyMediaIsReplayed::Placement(*why)),
             None => return Some(WhyMediaIsReplayed::NoPlacement(*content)),
         };
-        // A canvas without a surface and a video without a frame draw nothing, whoever composites them.
+        // A canvas without a surface, a video without a frame and media outside of the viewport draw nothing, whoever
+        // composites them.
+        if placement.visible_content().is_empty() {
+            return None;
+        }
+        let surface_of_canvas;
         let media = match content {
             LiveMedia::Canvas(id) => {
-                let canvas_with_surface = live_content.canvases.get(&id.0)?;
-                let Some(surface) = canvas_with_surface.presentable_surface.as_ref() else {
+                live_content.canvas_generations.get(&id.0)?;
+                surface_of_canvas = env
+                    .raster
+                    .presentable_surface_shown_by_canvas(env.web_content_client_id, *id);
+                let Some(surface) = &surface_of_canvas else {
                     return Some(WhyMediaIsReplayed::CanvasHasNoPresentableSurface);
                 };
                 MediaToShow::Surface(surface)
@@ -310,7 +318,7 @@ impl ContextPresenting {
             .window_server
             .compositor_overlays_surface_pool
             .surface_for_next_content(overlays_size, like.gpu_backend_context(), || {
-                raster.create_presentable_surface(overlays_size, like, PixelRange::Standard)
+                raster.create_presentable_surface(overlays_size, Some(like), PixelRange::Standard)
             })
         else {
             return false;
@@ -343,7 +351,7 @@ impl ContextPresenting {
         if !self.present_compositor_overlays_to_window_server(env, frame, like, overlays_draw_same_as_in_latest_frame) {
             return None;
         }
-        let sublayers = self.sublayers_shown_by_window_server(painted_layers);
+        let sublayers = self.sublayers_shown_by_window_server(env, painted_layers);
         (sublayers.len() <= MAXIMUM_SUBLAYERS_THE_WINDOW_SERVER_SHOWS_OF_FRAME).then_some(sublayers)
     }
 
@@ -519,7 +527,11 @@ impl ContextPresenting {
 
     /// The sublayers the window server shows of a frame that did `painted` with its layers, bottom to top, each group
     /// before the sublayers in it.
-    fn sublayers_shown_by_window_server(&self, painted: &PaintedLayers) -> Vec<PlannedSublayer> {
+    fn sublayers_shown_by_window_server(
+        &self,
+        env: &PresentingEnvironment<'_>,
+        painted: &PaintedLayers,
+    ) -> Vec<PlannedSublayer> {
         let layers = &self.layers.window_server;
         let mut sublayers = Vec::new();
         if !painted.shown_by_window_server() {
@@ -538,7 +550,7 @@ impl ContextPresenting {
         ));
         let index_of_group_of_raster = Some(sublayers.len() - 1);
         // The remote layer scales the sublayers of a frame it scales to fit a view along with the frame.
-        let raster_moves_by_whole_pixels_only = !self.scales_frames_to_fit
+        let raster_moves_by_whole_pixels_only = !env.scales_frames_to_fit
             && painted
                 .raster_to_frame
                 .is_none_or(AffineTransform::is_whole_pixel_translation);

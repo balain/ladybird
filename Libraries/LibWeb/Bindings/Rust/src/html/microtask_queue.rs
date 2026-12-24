@@ -15,8 +15,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction, JobCallback, Object,
-    OwnedExecutionContext, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
+    OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::callback::CallbackFunction;
@@ -24,6 +24,7 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception;
 use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
+use crate::dom::mutation_observer::notify_mutation_observers;
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
@@ -90,16 +91,18 @@ const _: () = assert!(size_of::<MicrotaskCheckpointState>() == 48);
 /// A microtask, https://html.spec.whatwg.org/multipage/webappapis.html#microtask, by what its steps are.
 #[derive(Trace)]
 pub(crate) enum Microtask {
-    PromiseJob(PromiseJob),
+    PromiseJob(PromiseJobMicrotask),
     Callback(CallbackMicrotask),
     Steps(StepsMicrotask),
     CppSteps(CppStepsMicrotask),
+    /// https://dom.spec.whatwg.org/#notify-mutation-observers
+    NotifyMutationObservers,
 }
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 #[derive(Trace)]
-pub(crate) struct PromiseJob {
-    job: Gc<HeapFunction>,
+pub(crate) struct PromiseJobMicrotask {
+    job: PromiseJob,
     /// The realm whose settings object is the job settings, if any.
     realm: Option<Gc<Realm>>,
     script_or_module: ScriptOrModule,
@@ -218,6 +221,12 @@ pub(crate) fn queue_a_microtask_to_call(vm: &Vm, realm: Gc<Realm>, steps: Gc<Obj
     queue_a_microtask(vm, Microtask::Steps(StepsMicrotask { realm, steps }));
 }
 
+/// Queues a microtask to notify mutation observers,
+/// https://dom.spec.whatwg.org/#queue-a-mutation-observer-compound-microtask
+pub(crate) fn queue_a_microtask_to_notify_mutation_observers(vm: &Vm) {
+    queue_a_microtask(vm, Microtask::NotifyMutationObservers);
+}
+
 /// The queueMicrotask(callback) method steps, given the realm of the global object that it is called on,
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
 pub(crate) fn queue_microtask(vm: &Vm, global_realm: Gc<Realm>, callback: CallbackFunction) {
@@ -263,12 +272,13 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
             // SAFETY: The steps and the document are live.
             unsafe { web_html_run_microtask_steps(microtask.steps.as_ptr(), document) };
         }
+        Microtask::NotifyMutationObservers => notify_mutation_observers(vm),
     }
 }
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn run_promise_job(vm: &Vm, job: &PromiseJob) {
+fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
     let job_settings = job.realm.map(|realm| settings_object_of_realm(vm, realm));
 
     // NB: The dummy execution context has to be kept up here to keep it alive for the duration of the function.
@@ -302,10 +312,10 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
 
     // 2. Let result be job().
     let result = match job.realm.zip(job_settings.as_ref()) {
-        Some((realm, job_settings)) => run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || {
-            HeapFunction::call(job.job, vm)
-        }),
-        None => HeapFunction::call(job.job, vm),
+        Some((realm, job_settings)) => {
+            run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || job.job.run(vm))
+        }
+        None => job.job.run(vm),
     };
 
     // 3. If job settings is not null, then clean up after running script with job settings.
@@ -420,7 +430,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 }
 
 /// HostEnqueuePromiseJob(job, realm), https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     // IMPLEMENTATION DEFINED: The JS spec says we must take implementation defined steps to make the currently active
     //                         script or module at the time of HostEnqueuePromiseJob being invoked also be the active
     //                         script or module of the job at the time of its invocation. This means taking it here
@@ -441,7 +451,7 @@ fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Rea
         active_script_realm(script_or_module).and_then(|script_realm| decoded_svg_document_of_realm(vm, script_realm));
     queue_a_microtask(
         vm,
-        Microtask::PromiseJob(PromiseJob {
+        Microtask::PromiseJob(PromiseJobMicrotask {
             job,
             realm,
             script_or_module,
@@ -652,6 +662,8 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     install_diagnostic_hooks(vm);
     #[cfg(web_idl_bindings)]
     crate::bindings::interface::install_direct_indexed_getter(vm);
+    #[cfg(web_idl_bindings)]
+    crate::bindings::host_member::install_host_members(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.
         unsafe { install_async_wait_hooks(vm, async_wait_event_loop) };

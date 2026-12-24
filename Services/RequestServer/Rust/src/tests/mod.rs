@@ -20,6 +20,7 @@ mod disk_cache_waiters;
 mod dns_over_https;
 mod dns_over_udp;
 mod export_import;
+mod host_resolution;
 mod http2_connection_specific_fields;
 mod network_usage;
 // NB: Only on Linux does the service have the UI process look names up, which is what these tests answer for.
@@ -27,6 +28,7 @@ mod network_usage;
 mod proxy_host_resolution;
 mod request_timing_info;
 mod response_body_filter;
+mod shared_connections;
 mod site_binding;
 mod strict_requests;
 mod supplied_credentials;

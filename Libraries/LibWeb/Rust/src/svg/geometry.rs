@@ -10,7 +10,7 @@
 //! https://svgwg.org/svg2-draft/shapes.html
 
 use crate::dom::element::Element;
-use crate::dom::node::NodeCell;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -64,17 +64,17 @@ pub(crate) fn write_geometry_facts(element: Element<'_>, facts: &mut SvgAttribut
     }
     if facts.geometry_kind == SVG_GEOMETRY_KIND_LINE {
         // https://svgwg.org/svg2-draft/shapes.html#LineElement
-        facts.line_x1 = coordinate_attribute(element, ak::fly_string_raw!("x1"));
-        facts.line_y1 = coordinate_attribute(element, ak::fly_string_raw!("y1"));
-        facts.line_x2 = coordinate_attribute(element, ak::fly_string_raw!("x2"));
-        facts.line_y2 = coordinate_attribute(element, ak::fly_string_raw!("y2"));
+        facts.rarer_mut().line_x1 = coordinate_attribute(element, ak::fly_string_raw!("x1"));
+        facts.rarer_mut().line_y1 = coordinate_attribute(element, ak::fly_string_raw!("y1"));
+        facts.rarer_mut().line_x2 = coordinate_attribute(element, ak::fly_string_raw!("x2"));
+        facts.rarer_mut().line_y2 = coordinate_attribute(element, ak::fly_string_raw!("y2"));
     }
     // https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute
     if let Some(path_length) = attribute_in_no_namespace(element, ak::fly_string_raw!("pathLength"))
         .and_then(|value| parse_svg_number(value.units()))
     {
-        facts.has_path_length = true;
-        facts.path_length = path_length;
+        facts.rarer_mut().has_path_length = true;
+        facts.rarer_mut().path_length = path_length;
     }
 }
 
@@ -118,11 +118,8 @@ pub(crate) unsafe fn shape_of(element: NodeRef) -> (SvgAttributeFacts, Box<[FfiF
 /// `host` must be the host of the element's document, the element must be live and have a style node, and the call
 /// must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_publish_attribute_facts(host: &DocumentHost, element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub unsafe extern "C" fn rust_svg_publish_attribute_facts(host: &DocumentHost, element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     publish_attribute_facts(&mut main_thread, host, element);
 }
 

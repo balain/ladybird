@@ -8,12 +8,12 @@
 #pragma once
 
 #include <AK/Forward.h>
-#include <LibWeb/Bindings/ReadableStream.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Streams/Algorithms.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWebCommon/Bindings/ReadableStream.h>
 
 namespace Web::Streams {
 
@@ -81,11 +81,8 @@ public:
 
     // https://streams.spec.whatwg.org/#readablestream-pull-from-bytes
     // NB: The stream is set up with byte reading support, and the caller removes the pulled bytes from its own buffer,
-    //     having sized them by the current BYOB request view.
-    WebIDL::ExceptionOr<void> pull_from_bytes(ReadonlyBytes);
-
-    // Pulls from the bytes into the stream as pull_from_bytes() does, and if that throws, errors the stream with the
-    // exception if it is readable and returns false.
+    //     having sized them by the current BYOB request view. If this throws, errors the stream with the exception if it is
+    //     readable and returns false.
     [[nodiscard]] bool pull_from_bytes_or_error_if_readable(ReadonlyBytes);
 
     // https://streams.spec.whatwg.org/#readablestream-close

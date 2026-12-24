@@ -14,7 +14,7 @@
 //! When none of that changes either, the steps are skipped. The editable flag, which the cores keep, is written here
 //! instead.
 //!
-//! The steps are those of DOM::Node, DOM::Element and HTML::HTMLElement. The steps a class adds of its own, or that a
+//! The steps are those of DOM::Node, DOM::Element and html/html_element.rs. The steps a class adds of its own, or that a
 //! form-associated, body or frameset element has, its NODE_CLASS_HAS_* bits say (see node_class.rs), which
 //! DOM/NodeClassSteps.cpp works out from the class's overrides, and where it also makes sure that character data and
 //! doctypes add none. A form-associated custom element has ELEMENT_IS_FORM_ASSOCIATED_CUSTOM. What the steps do for a
@@ -33,15 +33,17 @@
 //!   styles of the element and its synthetic pseudo-elements. An element only takes a style while it has an identity in
 //!   the style engine, and drops it in the removing steps that run as it disconnects. Fullscreen elements and the
 //!   animations it plays or cancels are connected.
-//! - HTMLElement::inserted() also makes the subtree inert if the nearest HTML element of the parent is inert.
-//!   HTMLElement::removed_from() only recomputes inertness for an inert element. A popover that shows is connected.
+//! - The insertion steps of an HTML element also make it inert if the nearest HTML element of the parent is inert. Its
+//!   removing steps only recompute inertness for an inert element. A popover that shows is connected.
 //! - Node::moved_from() recomputes the editable flag and the blocking wheel event handler state as Node::inserted()
 //!   does, and publishes the paint facts of a node with an identity in the style engine. Element::moved_from() does
 //!   its work for a connected element, a shadow host, and the element a move starts from, whose subtree's
-//!   form-associated elements it repositions in their forms. HTMLElement::moved_from() makes an element inert, or no
+//!   form-associated elements it repositions in their forms. The moving steps of an HTML element make it inert, or no
 //!   longer inert, where it is not inert and the nearest HTML element of its new parent is, or the other way around.
 //! - What runs the steps also enqueues custom element reactions for connected elements, see insert.rs and remove.rs, and
 //!   cancels the animations of elements the style engine tracked, which are connected.
+
+use core::ptr::NonNull;
 
 use super::element_core::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION;
 use super::element_core::ELEMENT_HAS_CONTENT_EDITABLE_STATE;
@@ -120,7 +122,7 @@ pub(super) fn check_for_transfer(parent: NodeRef) -> Option<DescendantRemoval> {
         if !can_skip_temporary_fragment(node) {
             return None;
         }
-        // NB: Keep these checks in sync with try_finish_descendant_removing_steps()
+        // NB: Keep these checks in sync with try_finish_element_removing_steps()
         //     and character_data_removing_steps_do_nothing().
         if only_disconnect {
             only_disconnect = Some(node) != focused_area
@@ -197,7 +199,7 @@ pub(super) fn insertion_steps_do_nothing(node: NodeRef) -> bool {
         // A detached button or input resets its form owner to its nearest form ancestor, even with a form
         // attribute. With neither an owner nor a form ancestor there is no change. Neither the control nor
         // its fieldsets can publish validity or placeholder state while detached. A radio button still has to
-        // join its group. See HTMLElement::inserted() and HTMLInputElement::inserted().
+        // join its group. See the insertion steps in html_element.rs and html_input_element.rs.
         if node.class_id().steps() & NODE_CLASS_HAS_INSERTION_STEPS != 0
             && (!is_unowned_control_outside_radio_group(node)
                 || has_ancestor_of_class(node, &[NodeClassId::HTMLFormElement]))
@@ -258,6 +260,15 @@ impl ConnectingSubtreeFacts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectionMode {
+    /// Check the parent directly, including after insertion steps that can change the tree.
+    General,
+    /// The first walk visits parents first. Each parent inside the subtree has already passed
+    /// the checks for a non-inert, non-editable HTML element without a style identity or shadow root.
+    PlainPrefix,
+}
+
 /// Whether the insertion steps with `node`, which is in a subtree that has just connected and whose
 /// insertion steps the callback for the DOM's insertions into a connected parent serves (see
 /// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp), have nothing to do for a text or comment node.
@@ -277,9 +288,11 @@ impl ConnectingSubtreeFacts {
 ///   identity in the style engine. See publish_is_in_focused_text_control() in html/focus.rs.
 ///
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
+#[inline]
 pub(super) fn connecting_character_data_insertion_steps_do_nothing(
     node: NodeRef,
     facts: &ConnectingSubtreeFacts,
+    mode: ConnectionMode,
 ) -> bool {
     if !matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::COMMENT_NODE) {
         return false;
@@ -287,13 +300,18 @@ pub(super) fn connecting_character_data_insertion_steps_do_nothing(
     if !facts.document_lets_nodes_arrive_with_parent_elements || node.core().style_node_id().is_some() {
         return false;
     }
+    if node.node_type() == NodeType::TEXT_NODE && facts.document_has_element_with_auto_directionality {
+        return false;
+    }
+    // NB: Text and comment roots are handled before the first walk.
+    if mode == ConnectionMode::PlainPrefix {
+        return !node.core().is_in_editable_subtree();
+    }
     let Some(parent) = node.parent() else {
         return false;
     };
     if node.node_type() == NodeType::TEXT_NODE
-        && (facts.document_has_element_with_auto_directionality
-            || parent.element_core().is_none()
-            || parent.core().style_node_id().is_some())
+        && (parent.element_core().is_none() || parent.core().style_node_id().is_some())
     {
         return false;
     }
@@ -316,6 +334,8 @@ pub(super) fn note_connected_auto_directionality(main_thread: &MainThread<'_>, n
 }
 
 unsafe extern "C" {
+    fn web_dom_element_run_pointer_lock_removing_steps(element: NonNull<NodeCell>);
+
     /// Whether the subtree joined a parent with no inclusive form or fieldset ancestor.
     fn web_dom_subtree_is_outside_forms_and_fieldsets(subtree_root: &NodeCell) -> bool;
 }
@@ -378,8 +398,8 @@ fn is_unowned_control_with_no_removing_steps(node: NodeRef) -> bool {
 /// - It publishes paint facts, including the focused text control state in a shadow tree, only for an element with
 ///   an identity in the style engine. See publish_is_in_focused_text_control() in html/focus.rs.
 /// - It checks the declarations of a style attribute that awaits its Content Security Policy check, which only an
-///   element with a style attribute has, notes a dirty style attribute, and brings in the MathML and SVG user agent
-///   style sheets for an element that is no HTML element. It notes auto directionality, which only a bdi element or an
+///   element with a style attribute has, notes a dirty style attribute, and brings in the user agent style sheet for
+///   an SVG or MathML element. It notes auto directionality, which only a bdi element or an
 ///   element with a dir attribute can have, registers an ID or a name attribute, and has the content blocker look at an
 ///   ID or classes where it has cosmetic rules.
 /// - It plays or cancels the CSS animations and transitions of an element that has animations.
@@ -391,9 +411,11 @@ fn is_unowned_control_with_no_removing_steps(node: NodeRef) -> bool {
 ///   custom element registry, it has no scoped document set to update either.
 ///
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
+#[inline]
 pub(super) fn connecting_element_insertion_steps_do_nothing(
     node: NodeRef,
     facts: &ConnectingSubtreeFacts,
+    mode: ConnectionMode,
     subtree_root: NodeRef,
 ) -> bool {
     if !facts.document_lets_nodes_arrive_with_parent_elements {
@@ -415,13 +437,13 @@ pub(super) fn connecting_element_insertion_steps_do_nothing(
     if steps & NODE_CLASS_HAS_INSERTION_STEPS != 0 && !can_skip_form_control_insertion_steps(node, subtree_root) {
         return false;
     }
-    let Some(core) = node.element_core() else {
-        return false;
-    };
+    let core = &prefix.element.core;
     let element_flags = core.flags();
     if (element_flags & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY == 0
         && look_up_a_custom_element_registry(node).is_some())
         || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0
+        // Its children would need to inherit its inertness, even if its own parent is not inert.
+        || (mode == ConnectionMode::PlainPrefix && element_flags & ELEMENT_IS_INERT != 0)
         || prefix.element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
         || prefix.content_editable_state() != CONTENT_EDITABLE_STATE_INHERIT
     {
@@ -442,6 +464,9 @@ pub(super) fn connecting_element_insertion_steps_do_nothing(
     // SAFETY: The prefix is that of a live element, and nothing calls into C++ while it is read.
     if unsafe { prefix.element.has_animations() } {
         return false;
+    }
+    if mode == ConnectionMode::PlainPrefix && node != subtree_root {
+        return true;
     }
     let Some(parent) = node.parent() else {
         return false;
@@ -482,15 +507,16 @@ pub(super) fn removing_steps_do_nothing(node: NodeRef, parent: NodeRef, parent_r
     true
 }
 
-/// Finish removing an HTML element below the removed root where we can account for all its steps.
-/// The node has already been disconnected. Only the root checks for a pointer lock target in the subtree.
-/// Keep in sync with Node::removed_from(), Element::removed_from() and HTMLElement::removed_from().
+/// Finish removing an HTML element where we can account for all its steps.
+/// The node has already been disconnected. A subtree root arrives here only from a connected tree.
+/// Keep in sync with Node::removed_from(), Element::removed_from() and removing_steps() in html_element.rs.
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
 #[inline]
-pub(super) fn try_finish_descendant_removing_steps(
+pub(super) fn try_finish_element_removing_steps(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     old_parent: NodeRef,
+    is_subtree_root: IsSubtreeRoot,
 ) -> bool {
     // Slots affect dir=auto. Of the HTML elements that can block rendering, link and style
     // have removing steps of their own and script has post-connection steps.
@@ -531,6 +557,12 @@ pub(super) fn try_finish_descendant_removing_steps(
         return false;
     }
     node.core().set_in_editable_subtree(false);
+    if is_subtree_root == IsSubtreeRoot::Yes {
+        // The pointer lock target may have left with this element. Check after disconnecting
+        // the whole subtree, before invalidating an ancestor's form control state.
+        // SAFETY: The subtree root is a live HTML element.
+        unsafe { web_dom_element_run_pointer_lock_removing_steps(node.cell().into()) };
+    }
     // Even an unowned control can have contributed to an ancestor fieldset's validity.
     if is_control && document.has_form_or_fieldset_element() {
         super::hooks::invalidate_style_after_form_control_left(main_thread, old_parent);

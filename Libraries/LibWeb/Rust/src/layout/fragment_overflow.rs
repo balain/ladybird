@@ -31,6 +31,15 @@ pub(crate) struct FragmentScrollableOverflow {
     pub(crate) has_scrollable_overflow: bool,
 }
 
+impl FragmentScrollableOverflow {
+    fn padding_box_only(padding_box: CssPixelRect) -> Self {
+        Self {
+            rect_relative_to_padding_box: padding_box,
+            has_scrollable_overflow: false,
+        }
+    }
+}
+
 fn inflated_by(rect: CssPixelRect, sides: Sides) -> CssPixelRect {
     if sides == Sides::default() {
         return rect;
@@ -124,7 +133,7 @@ impl TransformGeometry for ContainedBoxTransformGeometry<'_> {
     }
 }
 
-pub(crate) fn contained_links(fragment: &Fragment) -> impl Iterator<Item = &FragmentLink> {
+fn contained_links(fragment: &Fragment) -> impl Iterator<Item = &FragmentLink> {
     let node = fragment.node;
     fragment.children.iter().flat_map(move |link| {
         let outer_links = (link.fragment.outer_links != OuterLinks::None)
@@ -169,13 +178,6 @@ pub(crate) fn include_links_held_beside_their_containing_blocks(
     }
 }
 
-pub(crate) fn holds_links_of_outer_containing_blocks(node: NodeSlotId, children: &[FragmentLink]) -> bool {
-    children
-        .iter()
-        .any(|link| !link.placement.containing_block.is_invalid() && link.placement.containing_block != node)
-}
-
-// NB: The nearest line-clamp container among a hidden box's ancestors is the one whose formatting context hid it.
 fn hidden_content_is_scrollable_overflow(
     arena: &LayoutNodeArena,
     fragment_being_built: &Fragment,
@@ -259,8 +261,21 @@ fn inline_box_unions(
     })
 }
 
+/// Later updates can include links held beside their containing block, even if the
+/// fragment itself has no children. Only skip the calculation when building the fragment.
+pub(crate) fn initial_scrollable_overflow(arena: &LayoutNodeArena, fragment: &Fragment) -> FragmentScrollableOverflow {
+    if fragment.children.is_empty()
+        && fragment.line_data.is_none()
+        && fragment.payload.is_none()
+        && !fragment.line_clamp.has_line_clamp_point()
+    {
+        return FragmentScrollableOverflow::padding_box_only(BoxesRelativeToOwnPaddingBox::of(fragment).padding_box);
+    }
+    scrollable_overflow_of(arena, fragment, contained_links(fragment))
+}
+
 // https://drafts.csswg.org/css-overflow-3/#scrollable-overflow-calculation
-pub(crate) fn scrollable_overflow_of<'link>(
+fn scrollable_overflow_of<'link>(
     arena: &LayoutNodeArena,
     fragment: &Fragment,
     contained_links: impl Iterator<Item = &'link FragmentLink>,
@@ -268,20 +283,14 @@ pub(crate) fn scrollable_overflow_of<'link>(
     let node = fragment.node;
     let own = BoxesRelativeToOwnPaddingBox::of(fragment);
     let Some(row) = GeometryRead::node(arena, node) else {
-        return FragmentScrollableOverflow {
-            rect_relative_to_padding_box: own.padding_box,
-            has_scrollable_overflow: false,
-        };
+        return FragmentScrollableOverflow::padding_box_only(own.padding_box);
     };
     let kind = row.kind();
     let style = row.style();
 
     // Replaced SVG viewports clip their content
     if kind == NodeKind::SVGSVGBox {
-        return FragmentScrollableOverflow {
-            rect_relative_to_padding_box: own.padding_box,
-            has_scrollable_overflow: false,
-        };
+        return FragmentScrollableOverflow::padding_box_only(own.padding_box);
     }
 
     let box_is_scroll_container = node_facts::kind_and_style_make_scroll_container(kind, style);
@@ -376,9 +385,29 @@ pub(crate) fn scrollable_overflow_of<'link>(
     }
 
     // - The border boxes of all boxes for which it is the containing block and whose border boxes are positioned not
-    //   wholly in the negative scrollable overflow region,
-    //   FIXME: accounting for 3D transforms by projecting each box onto the plane of the element that establishes
-    //          its 3D rendering context. [CSS3-TRANSFORMS]
+    //   wholly within its unreachable scrollable overflow region (if any),
+    //   FIXME: accounting for transforms by projecting each box onto the plane of the element that establishes its
+    //          3D rendering context. [CSS3-TRANSFORMS]
+    // Border boxes with zero area do not affect the scrollable overflow area.
+    let has_reachable_area = |rect: CssPixelRect| {
+        if rect.is_empty() {
+            return false;
+        }
+        if !box_is_scroll_container {
+            return true;
+        }
+        let reaches_x = if overflow_directions.horizontal_axis_is_positive {
+            rect.right() > own.padding_box.x
+        } else {
+            rect.x < own.padding_box.right()
+        };
+        let reaches_y = if overflow_directions.vertical_axis_is_positive {
+            rect.bottom() > own.padding_box.y
+        } else {
+            rect.y < own.padding_box.bottom()
+        };
+        reaches_x && reaches_y
+    };
     let container_inline_axis_is_horizontal =
         style.is_none_or(|style| style.writing_mode() == writing_mode::HORIZONTAL_TB);
     let container_frame = Frame::of(style.map_or(writing_mode::HORIZONTAL_TB, |style| style.writing_mode()));
@@ -497,6 +526,20 @@ pub(crate) fn scrollable_overflow_of<'link>(
             in_flow_and_floated_content_bounds.unite_horizontally(content_box);
             in_flow_and_floated_content_bounds.unite_vertically(content_box);
         }
+
+        // OPTIMIZATION: With normal-flow bounds accounted for, only the border box and scrollable overflow
+        //               can extend the bounds. Clipping can only shrink them, but a transform can move them.
+        let untransformed_child_scrollable_overflow = child
+            .scrollable_overflow
+            .rect_relative_to_padding_box
+            .translated_by(contained.padding_box.location());
+        if !child_has_css_transform
+            && scrollable_overflow_rect.contains_rect(untransformed_child_border_box)
+            && scrollable_overflow_rect.contains_rect(untransformed_child_scrollable_overflow)
+        {
+            continue;
+        }
+
         let transform = child_has_css_transform
             .then(|| {
                 node_values::compute_transform_against(
@@ -524,11 +567,7 @@ pub(crate) fn scrollable_overflow_of<'link>(
         if !child_is_absolutely_positioned {
             child_border_box = clip_in_flow(child_border_box);
         }
-        // NB: A border box wholly in the unreachable scrollable overflow region of an axis only extends that region,
-        //     which is clipped away below, so it needs no filter here. The scrollable overflow of its contents still
-        //     counts wherever it reaches.
-        // Border boxes with zero area do not affect the scrollable overflow area.
-        if !child_border_box.is_empty() {
+        if has_reachable_area(child_border_box) {
             scrollable_overflow_rect.unite_horizontally(child_border_box);
             scrollable_overflow_rect.unite_vertically(child_border_box);
         }
@@ -548,15 +587,11 @@ pub(crate) fn scrollable_overflow_of<'link>(
         let child_overflow_x = child_style.map_or(overflow::VISIBLE, |style| style.overflow_x());
         let child_overflow_y = child_style.map_or(overflow::VISIBLE, |style| style.overflow_y());
         if child_overflow_x == overflow::VISIBLE || child_overflow_y == overflow::VISIBLE {
-            let untransformed_child_scrollable_overflow = child
-                .scrollable_overflow
-                .rect_relative_to_padding_box
-                .translated_by(contained.padding_box.location());
             let mut child_scrollable_overflow = through_transform(untransformed_child_scrollable_overflow);
             if !child_is_absolutely_positioned {
                 child_scrollable_overflow = clip_in_flow(child_scrollable_overflow);
             }
-            if !child_scrollable_overflow.is_empty() {
+            if has_reachable_area(child_scrollable_overflow) {
                 if child_overflow_x == overflow::VISIBLE {
                     scrollable_overflow_rect.unite_horizontally(child_scrollable_overflow);
                 }
@@ -590,10 +625,7 @@ pub(crate) fn scrollable_overflow_of<'link>(
     // The padding box starts at the origin. If no content expanded it, no edge can
     // extend into an unreachable region or need rounding back to the scrollport.
     if scrollable_overflow_rect == own.padding_box {
-        return FragmentScrollableOverflow {
-            rect_relative_to_padding_box: own.padding_box,
-            has_scrollable_overflow: false,
-        };
+        return FragmentScrollableOverflow::padding_box_only(own.padding_box);
     }
 
     // Additionally, due to Web-compatibility constraints (caused by authors exploiting legacy bugs to surreptitiously
@@ -984,32 +1016,50 @@ mod tests {
                 style.surround_mut().margin.bottom =
                     ComputedLengthPercentageOrAuto::new(false, ComputedStyleValueHandle::percentage(50.0));
             });
+            let root = arena.allocate_for_test().slot;
+            arena.write_shape(root).set_kind(NodeKind::BlockContainer);
             let container = arena.allocate_for_test().slot;
             let child = arena.allocate_for_test().slot;
             for (node, style) in [(container, &container_style), (child, &child_style)] {
                 arena.write_shape(node).set_kind(NodeKind::BlockContainer);
                 arena.set_node_style(node, 0, Some(style.style()));
             }
+            arena.insert_child(root, container, NodeSlotId::INVALID);
             arena.insert_child(container, child, NodeSlotId::INVALID);
             let mut container_link = FragmentLink::for_test(container);
+            container_link.placement.containing_block = root;
             let fragment = std::sync::Arc::get_mut(&mut container_link.fragment).unwrap();
             fragment.sides.content_size.width = CssPixels::from_integer(100);
             fragment.sides.content_size.height = CssPixels::from_integer(200);
             fragment.sides.padding.bottom = CssPixels::from_integer(10);
+
+            // The child link is held beside its containing block, so the initial fragment is empty.
+            let initial = initial_scrollable_overflow(&arena, fragment);
+            assert_eq!(initial, scrollable_overflow_of(&arena, fragment, std::iter::empty()));
+            assert_eq!(
+                initial.rect_relative_to_padding_box.bottom(),
+                CssPixels::from_integer(210)
+            );
+            assert!(!initial.has_scrollable_overflow);
+            fragment.scrollable_overflow = initial;
+
             let mut child_link = FragmentLink::for_test(child);
             let fragment = std::sync::Arc::get_mut(&mut child_link.fragment).unwrap();
             fragment.sides.content_size.width = CssPixels::from_integer(20);
             fragment.sides.content_size.height = CssPixels::from_integer(20);
             child_link.offset.y = CssPixels::from_integer(180).into();
             child_link.placement.containing_block = container;
-            let overflow = scrollable_overflow_of(&arena, &container_link.fragment, std::iter::once(&child_link));
+            let mut links = [container_link, child_link];
+            include_links_held_beside_their_containing_blocks(&arena, root, &mut links);
+            let overflow = links[0].fragment.scrollable_overflow;
+            assert!(overflow.has_scrollable_overflow);
             assert_eq!(
                 overflow.rect_relative_to_padding_box.bottom(),
                 CssPixels::from_integer(expected_bottom),
                 "writing mode {mode}"
             );
             arena
-                .free_subtree(container)
+                .free_subtree(root)
                 .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
         }
     }

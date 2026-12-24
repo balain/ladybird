@@ -12,16 +12,12 @@ namespace MediaClient {
 
 class Client;
 class DecoderError;
-class RemoteLiveSource;
-class RemoteMediaStream;
+class RemoteLiveAudioSource;
+class RemoteLivePictureSource;
 class OwnedRemotePlaybackManager;
 class RemotePlaybackManager;
-class Track;
 
 using DecoderErrorCategory = RustFFI::DecoderErrorCategory;
-using MediaSupport = RustFFI::MediaSupport;
 using PlaybackMode = RustFFI::PlaybackMode;
-using PlaybackState = RustFFI::PlaybackState;
-using TrackType = RustFFI::TrackType;
 
 }

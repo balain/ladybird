@@ -12,10 +12,17 @@ directory to `Build/release` and then running `ninja <target>`:
 - `ninja lint-shell-scripts`: Checks style of shell scripts in the source tree with shellcheck
 - `ninja all_generated`: Builds all generated code. Useful for running analysis tools that can use compile_commands.json without a full system build
 
-When testing is enabled, the default build also compiles the main Rust
-workspace's test binaries and Flap's test targets on supported platforms.
-It does not run them. Use `ninja rust-tests` to compile just these Rust tests,
-or `ctest -R '^(RustWorkspace|Flap)$' --output-on-failure` to run the suites.
+When testing is enabled, the default build also compiles the test binaries of
+the Rust crates, with what it builds the crates with, and Flap's test targets on
+supported platforms. It does not run them. Use `ninja rust-tests` to compile
+just these Rust tests, `ninja <crate>-test` to run those of one crate, or
+`ctest -R '^(Rust/|RustWasmEngine|Flap)' --output-on-failure` to run them all.
+A crate's tests that call into the C++ of the build need its `test-support`
+feature when run with `cargo test` directly. Only a shared, non-sanitizer
+build has those: a static or sanitizer build leaves them out, and builds the
+rest of the tests apart from the libraries. On Windows there is no
+`rust-tests` target and no `Rust/` ctest; run the tests of a crate with
+`ninja <crate>-test`.
 
 ## CMake build options
 
@@ -32,6 +39,7 @@ There are some optional features that can be enabled during compilation that are
 - `ENABLE_FUZZERS_OSSFUZZ`: builds OSS-Fuzz compatible [fuzzers](../Meta/Fuzzers/README.md) for various parts of the system.
 - `ENABLE_ALL_THE_DEBUG_MACROS`: used for checking whether debug code compiles on CI. This should not be set normally, as it clutters the console output and makes the system run very slowly. Instead, enable only the needed debug macros, as described below.
 - `ENABLE_COMPILETIME_FORMAT_CHECK`: checks for the validity of `std::format`-style format string during compilation. Enabled by default.
+- `LADYBIRD_CARGO_REPLAY`: builds the Rust crates by running the compiler commands of a recording of cargo's builds, in the same build graph as the C++, rather than one cargo invocation after another. Enabled by default everywhere but Windows, where it isn't supported. `Meta/ladybird.py build --rust cargo` (or `-DLADYBIRD_CARGO_REPLAY=OFF`) builds with cargo instead.
 - `ENABLE_JS_JIT`: builds the optimizing JIT for JavaScript. Enabled by default on x86-64 and AArch64 Linux and macOS and on x86-64 Windows, the platforms it generates code for. Without it, LibJS runs JavaScript in its interpreter alone, and the interpreter is built without the feedback collection and tier-up checks that only the JIT needs. See [the configuration of the JIT](../Libraries/LibJS/JIT/ARCHITECTURE.md#13-configuration).
 - `LADYBIRD_ENABLE_UPDATE_CHECK`: checks whether a newer release of Ladybird is available. Enabled by default. Without it, Ladybird never downloads the list of releases and has no menu item or notice about updates, and its setting in `about:settings` says that updates are managed externally. Turning it off also turns off `LADYBIRD_ENABLE_SPARKLE`.
 - `LADYBIRD_ENABLE_SPARKLE`: updates the macOS app with [Sparkle](https://sparkle-project.org). Enabled by default. Without it, vcpkg doesn't build Sparkle, which needs Xcode, and Ladybird links to the release page of a newer version instead of installing it.
@@ -130,9 +138,9 @@ three steps:
 2. Run the workloads with the `--disable-sandbox` flag, without which helper processes cannot write their counters,
    and with `LLVM_PROFILE_FILE` set to a path that contains `%p` and `%m`, such as `/tmp/profiles/%p-%m.profraw`.
    Each process writes its counts as it exits, and processes that get the same PID add theirs to one file. A process
-   that is killed or that crashes writes none. Helper processes do not die with the browser in such a build, so that
-   they write their counters as they exit. A helper that does not notice the browser exit, such as one that waits for
-   a debugger, stays behind.
+   that is killed or that crashes writes none. As it quits, the browser of such a build waits up to five seconds for
+   its helper processes to exit, so that they write their counters. Helpers die with the browser, so those of a
+   browser that is killed may write none.
 3. Merge the files with `llvm-profdata merge -o ladybird.profdata /tmp/profiles/*.profraw`. A process that is killed
    during a write leaves an incomplete file, which fails the merge. Leave such files out, since a merge with
    `--failure-mode=all` reports them but keeps what it could read of them. Clang and rustc have to be built on the same

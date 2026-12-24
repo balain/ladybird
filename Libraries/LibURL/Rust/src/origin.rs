@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 
-use crate::url::{BasicParseOptions, HostKind, Url, basic_parse, is_extension_scheme};
+use crate::url::{BasicParseOptions, BlobUrlEntrySlot, HostKind, Url, basic_parse, is_extension_scheme};
 
 unsafe extern "C" {
     // NB: LibWeb's library links its own copy of this crate, so process-wide state lives in LibURL's C++.
@@ -65,6 +65,15 @@ pub enum OpaqueOriginKind {
 
 pub type Nonce = [u8; 16];
 
+// https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-tuple
+#[derive(Clone, Debug)]
+pub struct Tuple {
+    pub scheme: String,
+    pub host: Host,
+    pub port: Option<u16>,
+    pub domain: Option<Host>,
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
 #[derive(Clone, Debug)]
 pub enum Origin {
@@ -72,6 +81,8 @@ pub enum Origin {
     Opaque {
         nonce: Nonce,
         kind: OpaqueOriginKind,
+        // https://whatpr.org/html/13110/browsers.html#concept-origin-precursor
+        precursor: Option<Tuple>,
     },
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-tuple
     Tuple {
@@ -92,7 +103,11 @@ impl Origin {
     pub fn new_opaque(kind: OpaqueOriginKind) -> Self {
         let mut nonce = Nonce::default();
         getrandom::fill(&mut nonce).expect("the platform CSPRNG fills buffers");
-        Self::Opaque { nonce, kind }
+        Self::Opaque {
+            nonce,
+            kind,
+            precursor: None,
+        }
     }
 
     fn new_tuple(scheme: &str, host: Host, port: Option<u16>) -> Self {
@@ -129,6 +144,35 @@ impl Origin {
                     ..
                 },
             ) => scheme_a == scheme_b && port_a == port_b && host_a == host_b,
+            // 3. Return false.
+            _ => false,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#same-origin-domain
+    pub fn is_same_origin_domain(&self, other: &Self) -> bool {
+        match (self, other) {
+            // 1. If A and B are the same opaque origin, then return true.
+            (Self::Opaque { nonce: a, .. }, Self::Opaque { nonce: b, .. }) => a == b,
+            // 2. If A and B are both tuple origins:
+            (
+                Self::Tuple {
+                    scheme: scheme_a,
+                    domain: domain_a,
+                    ..
+                },
+                Self::Tuple {
+                    scheme: scheme_b,
+                    domain: domain_b,
+                    ..
+                },
+            ) => match (domain_a, domain_b) {
+                // 1. If A and B's schemes are identical, and their domains are identical and non-null, then return true.
+                (Some(domain_a), Some(domain_b)) => scheme_a == scheme_b && domain_a == domain_b,
+                // 2. Otherwise, if A and B are same origin and their domains are both null, return true.
+                (None, None) => self.is_same_origin(other),
+                _ => false,
+            },
             // 3. Return false.
             _ => false,
         }
@@ -208,7 +252,7 @@ impl Origin {
     }
 }
 
-impl<Serialization: AsRef<str>, BlobUrlEntrySlot> Url<Serialization, BlobUrlEntrySlot> {
+impl<Serialization: AsRef<str>, Slot: BlobUrlEntrySlot> Url<Serialization, Slot> {
     fn host(&self) -> Host {
         Host {
             kind: self.host_kind(),
@@ -217,12 +261,16 @@ impl<Serialization: AsRef<str>, BlobUrlEntrySlot> Url<Serialization, BlobUrlEntr
     }
 
     // https://url.spec.whatwg.org/#concept-url-origin
-    // NB: A URL of this crate has no blob URL entry, so the caller runs step 1 of "blob".
     pub fn origin(&self) -> Origin {
         // The origin of a URL url is the origin returned by running these steps, switching on url’s scheme:
         match self.scheme() {
             // -> "blob"
             "blob" => {
+                // 1. If url’s blob URL entry is non-null, then return url’s blob URL entry’s environment’s origin.
+                if let Some(blob_url_entry) = self.blob_url_entry.entry() {
+                    return blob_url_entry.environment_origin();
+                }
+
                 // 2. Let pathURL be the result of parsing the result of URL path serializing url.
                 let Some(path_url) = basic_parse(self.serialize_path(), BasicParseOptions::new()) else {
                     // 3. If pathURL is failure, then return a new opaque origin.
@@ -295,7 +343,7 @@ fn empty_host() -> Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::url::ExtensionFlavor;
+    use crate::url::{BlobUrlEntry, ExtensionFlavor};
 
     const EXTENSION_ID: &str = "0b4e6b7a-6c1e-4f43-a8cf-7a5e2f2c8a51";
 
@@ -373,5 +421,20 @@ mod tests {
         ));
         assert_eq!(origin.serialize(), format!("moz-extension://{EXTENSION_ID}"));
         assert!(origin_of("blob:moz-extension:///5d6f4a3e-0000-4000-8000-000000000000").is_opaque());
+    }
+
+    #[test]
+    fn blob_urls_have_the_origin_of_the_environment_of_their_entry() {
+        let environment_origin = origin_of("resource://ladybird/page.html");
+        let mut url = basic_parse(
+            "blob:resource:///5d6f4a3e-0000-4000-8000-000000000000",
+            BasicParseOptions::new(),
+        )
+        .expect("the URL parses");
+        assert!(url.origin().is_opaque());
+
+        // SAFETY: The entry of a unit test is a live origin.
+        url.blob_url_entry = unsafe { BlobUrlEntry::from_borrowed((&raw const environment_origin).cast()) };
+        assert!(url.origin().is_same_origin(&environment_origin));
     }
 }

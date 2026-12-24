@@ -4,9 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <LibMediaCodecs/Limits.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
+#include <LibWebView/ScreenCaptureServerControlClient.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebContentTestClient.h>
@@ -100,6 +106,114 @@ Messages::WebContentTestClient::DidRequestCameraStateForTestingResponse WebConte
     return "{}"_string;
 }
 
+void WebContentTestClient::set_next_synthetic_display_capture_selection_for_testing(Web::PageId page_id, ScreenCapture::SyntheticSelection selection)
+{
+    if (!m_client.page(page_id))
+        return;
+    if (auto* server = m_client.ensure_screen_capture_server_for_testing())
+        server->async_set_next_synthetic_selection(selection);
+}
+
+// The page's live sessions are on the server of its process, which Hub forgets them with.
+static void for_each_display_capture_session_of_page(WebContentClient& client, Web::PageId page_id, Function<void(ScreenCaptureServerControlClient&, u64 session_id)> const& callback)
+{
+    auto* page = client.page(page_id);
+    auto* server = client.screen_capture_server();
+    if (!page || !server)
+        return;
+    for (auto session_id : DisplayCaptureManager::the().live_sessions_of(*page))
+        callback(*server, session_id);
+}
+
+void WebContentTestClient::end_display_capture_sources_for_testing(Web::PageId page_id, ScreenCapture::SourceEnd end)
+{
+    for_each_display_capture_session_of_page(m_client, page_id, [&](auto& server, u64 session_id) {
+        server.async_end_synthetic_source(session_id, end);
+    });
+}
+
+void WebContentTestClient::set_display_capture_sources_muted_for_testing(Web::PageId page_id, bool muted)
+{
+    for_each_display_capture_session_of_page(m_client, page_id, [&](auto& server, u64 session_id) {
+        server.async_set_synthetic_source_muted(session_id, muted);
+    });
+}
+
+void WebContentTestClient::resize_display_capture_sources_for_testing(Web::PageId page_id, u32 width, u32 height)
+{
+    // NB: The server takes a size that no frame can have for a mistake of the Browser's, and ends.
+    if (width == 0 || height == 0 || Media::video_frame_exceeds_limits(width, height))
+        return;
+    for_each_display_capture_session_of_page(m_client, page_id, [&](auto& server, u64 session_id) {
+        server.async_resize_synthetic_source(session_id, width, height);
+    });
+}
+
+void WebContentTestClient::stop_display_capture_for_testing(Web::PageId page_id)
+{
+    auto* page = m_client.page(page_id);
+    if (auto* view = page ? page->view_if_exists() : nullptr)
+        view->stop_sharing_display();
+}
+
+Messages::WebContentTestClient::DidRequestDisplayCaptureSessionCountForTestingResponse WebContentTestClient::did_request_display_capture_session_count_for_testing(Web::PageId page_id)
+{
+    auto* page = m_client.page(page_id);
+    if (!page)
+        return 0u;
+    return static_cast<u32>(DisplayCaptureManager::the().live_sessions_of(*page).size());
+}
+
+static StringView surface_kind_name(ScreenCapture::SurfaceKind kind)
+{
+    switch (kind) {
+    case ScreenCapture::SurfaceKind::Monitor:
+        return "monitor"sv;
+    case ScreenCapture::SurfaceKind::Window:
+        return "window"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static Optional<ViewImplementation&> tab_view_of_page(WebContentClient& client, Web::PageId page_id)
+{
+    auto* page = client.page(page_id);
+    auto* view = page ? page->view_if_exists() : nullptr;
+    if (!view)
+        return {};
+    return view->tab_view();
+}
+
+Messages::WebContentTestClient::DidRequestDisplaySharingStateForTestingResponse WebContentTestClient::did_request_display_sharing_state_for_testing(Web::PageId page_id)
+{
+    auto tab_view = tab_view_of_page(m_client, page_id);
+    if (!tab_view.has_value())
+        return "{}"_string;
+
+    JsonArray sources;
+    for (auto const& source : tab_view->shared_display_sources())
+        sources.must_append(MUST(String::formatted("{}: {}", surface_kind_name(source.kind), source.label)));
+    JsonObject state;
+    state.set("sharing"sv, tab_view->is_sharing_display());
+    state.set("shown"sv, tab_view->tab_indicator_visible(TabIndicator::SharingDisplay));
+    state.set("sources"sv, move(sources));
+    state.set("keepsTabLoaded"sv, has_flag(tab_view->discard_blockers_of_activity(MonotonicTime::now()), DiscardBlockers::SharingDisplay));
+    return state.serialized();
+}
+
+// The browser's picker comes up over the tab, whatever document of it asks.
+void WebContentTestClient::set_next_display_capture_choice_for_testing(Web::PageId page_id, ScreenCapture::BrowserPickerAnswerForTesting answer)
+{
+    if (auto tab_view = tab_view_of_page(m_client, page_id); tab_view.has_value())
+        tab_view->set_next_display_capture_choice_for_testing(answer);
+}
+
+Messages::WebContentTestClient::DidRequestDisplayCaptureChoiceIsOpenForTestingResponse WebContentTestClient::did_request_display_capture_choice_is_open_for_testing(Web::PageId page_id)
+{
+    auto tab_view = tab_view_of_page(m_client, page_id);
+    return tab_view.has_value() && tab_view->display_capture_choice_is_open_for_testing();
+}
+
 void WebContentTestClient::release_held_permission_prompt_for_testing(Web::PageId page_id, u32 waiters)
 {
     if (auto* page = m_client.page(page_id))
@@ -128,6 +242,15 @@ void WebContentTestClient::did_request_clear_storage_for_testing(Web::PageId pag
 void WebContentTestClient::did_store_hsts_policy_for_testing(String domain, HTTP::HSTS::ParsedHSTSPolicy policy)
 {
     m_client.session().hsts_store->store_policy(domain, policy);
+}
+
+Messages::WebContentTestClient::DidRequestEchoServerHostnameResponse WebContentTestClient::did_request_echo_server_hostname(Web::PageId page_id)
+{
+    if (auto* page = m_client.page(page_id)) {
+        if (auto* view = page->view_if_exists())
+            return view->echo_server_hostname();
+    }
+    return String {};
 }
 
 Messages::WebContentTestClient::DidRequestUiProcessSessionHistoryForTestingResponse WebContentTestClient::did_request_ui_process_session_history_for_testing(Web::PageId page_id)

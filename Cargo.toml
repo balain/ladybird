@@ -1,6 +1,9 @@
 [workspace]
 members = [
     "AK/Rust",
+    "Libraries/LibAllocator",
+    "Libraries/LibAllocator/Derive",
+    "Libraries/LibAllocator/FFI",
     "Libraries/LibAudio/Rust",
     "Libraries/LibCompositing/Rust",
     "Libraries/LibCompress/Rust",
@@ -28,6 +31,7 @@ members = [
     "Libraries/LibMediaCodecs/Rust",
     "Libraries/LibRegex/Compiler/Rust",
     "Libraries/LibRegex/Rust",
+    "Libraries/LibScreenCapture/Rust",
     "Libraries/LibTest/Rust",
     "Libraries/LibTextCodec/Rust",
     "Libraries/LibUnicode/Rust",
@@ -38,26 +42,37 @@ members = [
     "Libraries/LibWebCommon/Rust",
     "Libraries/LibWebView/Rust",
     "Libraries/LibWeb/Bindings/Rust",
+    "Libraries/LibWeb/CSS/Parser/Rust",
+    "Libraries/LibWeb/CSS/Syntax/Rust",
     "Libraries/LibWeb/Rust",
     "Libraries/LibWeb/Rust/ffi_headers",
     "Libraries/LibWeb/Rust/ua_stylesheet_compiler",
+    "Libraries/LibWeb/WebAudio/Rust",
     "Libraries/LibWeb/HTML/Parser/Rust",
     "Libraries/LibWebRTC/Rust",
+    "Libraries/LibWebRTCClient/Rust",
     "Libraries/LibWebSocket/Rust",
     "Libraries/LibXML/Rust",
     "Libraries/RustAllocator",
+    "Libraries/RustObjectiveC",
+    "Meta/AllocationReplay",
     "Meta/Fuzzers/MatroskaReader",
     "Meta/Fuzzers/WasmParser",
     "Meta/RustBuildSupport",
+    "Meta/RustTestLinks",
+    "Services/CameraServer/Rust",
     "Services/Compositor/Rust",
+    "Services/Hub/Rust",
     "Services/MediaServer/Rust",
     "Services/RequestServer/Rust",
+    "Services/ScreenCaptureServer/Rust",
     "Services/VideoDecoderServer/Rust",
     "Services/WebRTCClient",
     "Tests/LibGC/RustAPI",
     "Tests/LibJS/Rust",
     "Tests/LibWasm/Callback",
     "Tests/LibWasm/Rust",
+    "Tests/LibWeb/AllocationCount",
     "Tests/LibIPC/RustEchoServer",
     "Tests/LibMedia/RustDemuxer",
     "Utilities/wasm",
@@ -82,7 +97,7 @@ opt-level = 3
 debug = "line-tables-only"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)", "cfg(ladybird_pgo_generate)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)", "cfg(ladybird_pgo_generate)", "cfg(ladybird_shared_libs)"] }
 
 [workspace.lints.clippy]
 all = "deny" # includes lintgroups: correctness, suspicious, style, complexity, perf

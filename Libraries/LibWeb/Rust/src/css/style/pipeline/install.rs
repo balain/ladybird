@@ -99,6 +99,25 @@ pub(crate) struct StyleInstallation {
     pub(crate) cleared_descendants: Vec<u32>,
 }
 
+/// The pins of one installation all last until the host finishes with it.
+/// Siblings often share a record, so remember a few pins to avoid holding and
+/// releasing the same record for every sibling. A collision just takes another pin.
+#[derive(Default)]
+pub(crate) struct RecentStylePins([u64; 32]);
+
+impl RecentStylePins {
+    pub(crate) fn pin(&mut self, record: u64, pins: &mut Vec<u64>, hold: impl FnOnce(u64)) {
+        debug_assert_ne!(record, 0);
+        let index = record as usize % self.0.len();
+        let recent = &mut self.0[index];
+        if *recent != record {
+            hold(record);
+            pins.push(record);
+            *recent = record;
+        }
+    }
+}
+
 impl StyleInstallation {
     /// The effects of `node`, where its style moves.
     #[cfg(test)]
@@ -299,8 +318,15 @@ impl RetainedState {
         scratch.order(&self.projection, root, changed);
         let ordered = std::mem::take(&mut scratch.ordered);
         let mut moves = self.element_moves(live, &ordered).into_iter().peekable();
+        // Elements without a previous style usually need both a swap and
+        // effects. Leave room for them without counting on a swap for
+        // every restyle or walking the pseudo-elements ahead of time.
+        let first_styles = ordered.len() - moves.len();
+        installation.swaps.reserve(first_styles);
+        installation.effects.reserve(first_styles);
         let mut rows = Vec::with_capacity(ordered.len());
         let mut recent_effects = [(0, bridge::MainEffects::NONE); 32];
+        let mut recent_pins = RecentStylePins::default();
         for (index, &(node, parent)) in ordered.iter().enumerate() {
             if let Some(ahead) = ordered
                 .get(index + super::records::RECORDS_AHEAD)
@@ -371,8 +397,9 @@ impl RetainedState {
             // of: an animation overlay no one else holds, as below an element that was display:none, would go with
             // it. It stays pinned until the host ends the transaction. A record the element keeps stays assigned.
             if old != 0 && old != new_record.raw() {
-                self.computed_group_sets.pin_style_record(old);
-                installation.pinned_records.push(old);
+                recent_pins.pin(old, &mut installation.pinned_records, |record| {
+                    self.computed_group_sets.pin_style_record(record);
+                });
             }
             // The installation is final: the main thread installs what the render side did, and nothing takes
             // it back.
@@ -427,9 +454,18 @@ impl RetainedState {
             };
             let plan_owed = plans_owed.binary_search(&node).is_ok();
             let composition_owed = compositions_owed.binary_search(&node).is_ok();
-            let owes_an_animation_plan = (plan_owed && self.record_declares_animations(new))
-                || self.row_owes_an_animation_plan(node, old, new, record);
-            let owes_a_transition_step = self.row_owes_a_transition_step(node, old_record, new_record);
+            let check_animation_work = || {
+                let plan = (plan_owed && self.record_declares_animations(new))
+                    || self.row_owes_an_animation_plan(node, old, new, record);
+                (plan, self.row_owes_a_transition_step(node, old_record, new_record))
+            };
+            let (owes_an_animation_plan, owes_a_transition_step) =
+                if self.can_skip_animation_checks(node, old_record, installed) {
+                    debug_assert_eq!(check_animation_work(), (false, false));
+                    (false, false)
+                } else {
+                    check_animation_work()
+                };
             // The host composes the record where the element has animations, or the row owes their plan
             // or the transition step, before it settles the element's pseudo-elements. It composes it too
             // where it composes over the record the element holds: the element is not yet associated
@@ -444,8 +480,6 @@ impl RetainedState {
                 style_node: node.raw(),
                 old_style_record: old,
                 new_style_record: new,
-                reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE | input_types::STYLE_REACTION_RECOMPUTE_STYLE,
-                inherited_style_groups: 0,
                 pseudo_kind: u8::MAX,
                 explicitly_inherited_groups: record.rare().reads.parent_reset_groups,
                 record_damage,
@@ -499,8 +533,9 @@ impl RetainedState {
                             // The pseudo-element's move reads the record it moves from, which the assignment lets go
                             // of, as the element's does.
                             if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                                self.computed_group_sets.pin_style_record(old_pseudo);
-                                installation.pinned_records.push(old_pseudo);
+                                recent_pins.pin(old_pseudo, &mut installation.pinned_records, |record| {
+                                    self.computed_group_sets.pin_style_record(record);
+                                });
                             }
                             self.computed_group_sets
                                 .assign_installed_pseudo_record(node, kind, new_pseudo_record);
@@ -598,8 +633,6 @@ impl RetainedState {
                         style_node: node.raw(),
                         old_style_record: old_pseudo,
                         new_style_record: new_pseudo,
-                        reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE,
-                        inherited_style_groups: 0,
                         pseudo_kind: kind,
                         explicitly_inherited_groups: 0,
                         record_damage,
@@ -647,8 +680,9 @@ impl RetainedState {
                                 &self.record_in_environment(pseudo_record, pseudo_environment);
                             let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
                             if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                                self.computed_group_sets.pin_style_record(old_pseudo);
-                                installation.pinned_records.push(old_pseudo);
+                                recent_pins.pin(old_pseudo, &mut installation.pinned_records, |record| {
+                                    self.computed_group_sets.pin_style_record(record);
+                                });
                             }
                             self.computed_group_sets
                                 .assign_installed_pseudo_record_of(node, target, new_pseudo_record);
@@ -686,8 +720,10 @@ impl RetainedState {
                     }
                 }
             }
+            let hidden_by_composition = live.hidden_by_composition.contains(&node) && self.record_is_display_none(new);
             if old != new
                 || !main_holds_new
+                || hidden_by_composition
                 || plan_owed
                 || composition_owed
                 || pseudo_elements.moved
@@ -722,6 +758,9 @@ impl RetainedState {
                 };
                 let first_style = facts.element_damage.is_none();
                 let mut effects = self.main_effects(node, old_view, new_view, facts);
+                effects.effects = effects
+                    .effects
+                    .with(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS, hidden_by_composition);
                 if effects
                     .effects
                     .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
@@ -760,6 +799,25 @@ impl RetainedState {
             installation.effects.iter().map(InstalledElementEffects::damage),
         );
         rows
+    }
+
+    /// Animation, timeline and transition declarations share a group. If it is unchanged,
+    /// one lookup of the previous record suffices for both checks. For an animation overlay
+    /// we still need the full checks against the underlying style.
+    fn can_skip_animation_checks(&self, node: StyleNodeID, old: computed::FinalStyleRecordID, new: &Record) -> bool {
+        use crate::css::table_group_builder::group_index::ANIMATION;
+        let facts = new.facts();
+        if facts.declares_css_animations()
+            || facts.declares_transitions()
+            || self.css_defined_animations.node_runs_a_css_animation(node)
+        {
+            return false;
+        }
+        old == computed::FinalStyleRecordID::NONE
+            || self.computed_group_sets.installed_record(old).is_some_and(|previous| {
+                !previous.facts().declares_transitions()
+                    && previous.payloads[ANIMATION].as_ptr() == new.payloads[ANIMATION].as_ptr()
+            })
     }
 
     pub(super) fn rechecks_starting_style(
@@ -1143,6 +1201,20 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn temporary_pins_compare_the_full_style_record_identity() {
+        let mut recent = super::RecentStylePins::default();
+        let mut held = Vec::new();
+        let mut to_release = Vec::new();
+        let first = 1;
+        let next_generation = first + (1u64 << 32);
+        for record in [first, first, next_generation, next_generation, first] {
+            recent.pin(record, &mut to_release, |record| held.push(record));
+        }
+        assert_eq!(held, [first, next_generation, first]);
+        assert_eq!(to_release, held);
+    }
+
+    #[test]
     fn only_a_fieldset_rebuilds_its_content_box_for_the_same_alignment_change() {
         use super::super::super::bridge::{ElementBoxKind, MainEffects};
         use super::super::super::style_invalidation::main_effects_of_damage;
@@ -1180,6 +1252,34 @@ mod tests {
         };
         assert!(!rebuilds(moves[0].damage));
         assert!(rebuilds(moves[1].damage));
+    }
+
+    #[test]
+    fn removing_timeline_and_transition_declarations_still_requires_animation_work() {
+        let (mut engine, nodes) = document_with_children(3);
+        let (root, timeline, transition) = (nodes[0], nodes[1], nodes[2]);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            ".timeline { scroll-timeline-name: --progress } .transition { transition: opacity 1s }",
+        );
+        add_class(&mut engine, timeline, "timeline");
+        add_class(&mut engine, transition, "transition");
+        start_live(&mut engine, root);
+        engine.take_installation().note_held_by_the_host(&mut engine.retained);
+
+        remove_class(&mut engine, timeline, "timeline");
+        remove_class(&mut engine, transition, "transition");
+        let rows = engine.run_style_update(root);
+        assert!(
+            rows.iter()
+                .any(|row| row.style_node == timeline.raw() && row.owes_an_animation_plan)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.style_node == transition.raw() && row.owes_a_transition_step)
+        );
     }
 
     #[test]

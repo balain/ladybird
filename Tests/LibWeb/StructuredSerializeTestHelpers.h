@@ -24,10 +24,8 @@
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Message.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Bindings/CryptoKey.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PredefinedColorSpace.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -46,6 +44,8 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibWebCommon/Bindings/CryptoKey.h>
+#include <LibWebCommon/Bindings/PredefinedColorSpace.h>
 
 #include "StructuredSerializeEntryPoints.h"
 
@@ -402,11 +402,17 @@ inline TestWindow& principal_test_window()
     static TestWindow* principal_test_window;
     if (!principal_test_window) {
         (void)test_window();
-        principal_test_window = new TestWindow { create_test_window() };
+
+        // A FileSystemHandle is only deserialized in an environment of the origin that it was serialized in.
+        auto origin = URL::Origin { "https"_string, URL::Host { "example.com"_string }, {} };
+
+        // The realm is a secure context because its top-level origin is potentially trustworthy: its top-level
+        // creation URL is about:blank, so that origin decides. The window is created with it, as the interfaces that
+        // are [SecureContext] are exposed on the global object only if the realm is a secure context then.
+        principal_test_window = new TestWindow { create_test_window(origin) };
 
         // The Content Security Policy requires a document.
-        static Web::Platform::FontPlugin font_plugin { false };
-        Web::Platform::FontPlugin::install(font_plugin);
+        Web::Platform::FontPlugin::install(false);
 
         auto& window = *principal_test_window->window;
         auto& settings = window.relevant_settings_object();
@@ -414,8 +420,7 @@ inline TestWindow& principal_test_window()
         window.set_associated_document(document);
         document->set_window(window);
 
-        // A FileSystemHandle is only deserialized in an environment of the origin that it was serialized in.
-        document->set_origin(URL::Origin { "https"_string, URL::Host { "example.com"_string }, {} });
+        document->set_origin(move(origin));
     }
     return *principal_test_window;
 }

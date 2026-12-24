@@ -20,11 +20,9 @@
 #include <AK/Vector.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/Bindings/Node.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
-#include <LibWeb/DOM/Slottable.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/TraversalDecision.h>
@@ -59,11 +57,6 @@ struct SetHTMLOptions;
 
 namespace Web::DOM {
 
-enum class ShouldComputeRole {
-    No,
-    Yes,
-};
-
 #define ENUMERATE_SET_NEEDS_LAYOUT_REASONS(X)         \
     X(CharacterDataReplaceData)                       \
     X(DefaultPreferredSizeAttributeChange)            \
@@ -96,11 +89,7 @@ enum class SetNeedsLayoutReason {
 
 #define ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASONS(X) \
     X(CharacterDataReplaceData)                           \
-    X(ElementSetShadowRoot)                               \
     X(DetailsElementOpenedOrClosed)                       \
-    X(HTMLImageElementUpdateTheImageData)                 \
-    X(HTMLInputElementSrcAttribute)                       \
-    X(HTMLInputElementTypeAttribute)                      \
     X(HTMLEmbedElementRepresentationChanged)              \
     X(HTMLObjectElementUpdateLayoutAndChildObjects)       \
     X(KeyframeEffect)                                     \
@@ -150,6 +139,9 @@ struct RustMadePrefix {
 // The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
 // their classes befriend.
 struct RustElementObjectHooks;
+
+// The same for the nodes other than elements (see DOM/NodeObjects.cpp).
+struct RustNodeObjectHooks;
 
 // Whether T is the C++ shell of a class of nodes whose objects libweb_rust defines whole, as RustObject: it adds no
 // member to the object Rust lays out, has no allocator of its own, so that C++ cannot allocate one, and no destructor
@@ -266,8 +258,6 @@ public:
         return is_html_olist_element() || is_html_ulist_element() || is_html_menu_element();
     }
     bool is_navigable_container() const { return fast_is<HTML::NavigableContainer>(); }
-    // NB: HTML::LazyLoadingElement asserts that these are its only classes.
-    bool is_lazy_loading() const { return fast_is<HTML::HTMLImageElement>() || fast_is<HTML::HTMLIFrameElement>(); }
 
     WebIDL::ExceptionOr<GC::Ref<Node>> pre_insert(GC::Ref<Node>, GC::Ptr<Node>);
     WebIDL::ExceptionOr<GC::Ref<Node>> pre_remove(GC::Ref<Node>);
@@ -305,12 +295,7 @@ public:
     bool has_child_nodes() const { return has_children(); }
     GC::RootVector<GC::Ref<Node>> children_as_vector() const;
 
-    // NB: Not pure, so that Node is not an abstract class: the node objects libweb_rust defines destroy the members of
-    //     Node with a call to its destructor (see DOM/NodeObjects.cpp), and a compiler may leave out the destructor
-    //     that destroys a complete object of an abstract class.
-    virtual Utf16FlyString node_name() const { VERIFY_NOT_REACHED(); }
-
-    virtual Optional<Utf16String> alternative_text() const;
+    Utf16String node_name() const;
 
     Utf16String descendant_text_content() const;
     Optional<Utf16String> text_content() const;
@@ -333,7 +318,6 @@ public:
     u64 dom_tree_version() const;
     u64 character_data_version() const;
     void bump_dom_tree_version();
-    void bump_character_data_version();
 
     GC::Ptr<Document> owner_document() const;
 
@@ -377,13 +361,10 @@ public:
     // OPTIMIZATION: Ancestor walks and removals ask this of every node they pass, and almost none are assigned to a slot,
     //               so a node of any kind answers it without finding the core that holds its assigned slot.
     bool has_assigned_slot() const { return m_core.cpp_flags.has_assigned_slot; }
-    void set_has_assigned_slot(Badge<SlottableMixin>, bool value) { m_core.cpp_flags.has_assigned_slot = value; }
 
     bool inside_blocking_wheel_event_handler() const { return m_core.cpp_flags.inside_blocking_wheel_event_handler; }
     bool update_inside_blocking_wheel_event_handler_state();
     void update_inside_blocking_wheel_event_handler_state_for_subtree();
-
-    [[nodiscard]] bool is_browsing_context_connected() const;
 
     Node* parent_node() { return parent(); }
     Node const* parent_node() const { return parent(); }
@@ -498,9 +479,6 @@ public:
     [[nodiscard]] UniqueNodeID unique_id() const;
     static Node* from_unique_id(UniqueNodeID);
 
-    Optional<String> webdriver_node_id() const;
-    void set_webdriver_node_id(String) const;
-
     // NB: Empty if the steps threw.
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
@@ -524,15 +502,6 @@ public:
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
 
-    template<typename U>
-    U const* first_flat_tree_ancestor_of_type() const
-    {
-        return const_cast<Node*>(this)->template first_flat_tree_ancestor_of_type<U>();
-    }
-
-    template<typename U>
-    U* first_flat_tree_ancestor_of_type();
-
     template<typename Predicate>
     requires requires(Predicate& predicate, Node const& node) { { predicate(node) } -> ConvertibleTo<bool>; }
     Node const* find_in_shadow_including_ancestry(Predicate&& predicate) const
@@ -544,14 +513,13 @@ public:
         return nullptr;
     }
 
-    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes) const;
+    // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
 
     bool is_inert() const;
 
-    bool has_inclusive_ancestor_with_display_none_ignoring_animations() const;
     GC::Ptr<ShadowRoot> containing_shadow_root();
     GC::Ptr<ShadowRoot const> containing_shadow_root() const
     {
@@ -575,8 +543,6 @@ protected:
         // NB: libweb_rust owns and traces the extras, at RustFFI::RARE_DATA_EXTRAS_OFFSET, see
         //     Rust/src/dom/rare_extras.rs.
         RustFFI::RareExtrasField rust_extras {};
-
-        Optional<String> webdriver_node_id;
 
         GC::Member<NodeList> child_nodes;
         GC::Member<HTMLCollection> children;
@@ -619,8 +585,6 @@ protected:
     // NB: libweb_rust keeps the directory and the slot, see Rust/src/dom/node_directory.rs.
     u32 m_node_directory_slot { 0 };
 
-    // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
-
 private:
     friend class TreeNode<Node>;
     friend class RustDOMHooks;
@@ -638,12 +602,15 @@ private:
     void report_removal_to_style_engine();
     void update_layout_tree_for_removal(Node& parent);
 
-    void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
-    void after_move_link(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
-    void end_move(MoveScope&, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling);
+    bool begin_move(Node& old_parent, Node& old_parent_root, Node& new_parent);
+    void after_move_link(Node& old_parent_root, Node& new_parent, GC::Ptr<Node> old_flat_tree_parent);
+    void end_move(Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling);
 
     mutable OwnPtr<RareData> m_rare_data;
 };
+
+WEB_API Utf16String document_type_public_id(DocumentType const&);
+WEB_API Utf16String document_type_system_id(DocumentType const&);
 
 static_assert(Node::parent_node_offset().value == offsetof(RustFFI::NodePrefix, core) + offsetof(RustFFI::NodeCore, parent));
 // NB: libweb_rust reads the class id and the wrapper preservation flags of an event target from the WrappablePrefix the
@@ -714,29 +681,27 @@ struct CellConstructionHook<T> {
         using namespace Web::DOM::RustFFI;
         using DOM::Node;
         using IsSubtreeRoot = Node::IsSubtreeRoot;
-        // NB: libweb_rust adds the steps of a form-associated element, which HTML::HTMLElement runs, to those of each
-        //     form-associated class.
+        // NB: libweb_rust adds the steps of a form-associated element to those of each form-associated class.
         u16 steps = 0;
-        if (!IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)(), void (HTML::HTMLElement::*)()>)
+        if (!IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)()>)
             steps |= NODE_CLASS_HAS_INSERTION_STEPS;
-        if (!IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&), void (HTML::HTMLElement::*)(IsSubtreeRoot, Node*, Node&)>)
+        if (!IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&)>)
             steps |= NODE_CLASS_HAS_REMOVING_STEPS;
-        // NB: The moving steps of DOM::Node tell the page of a body or frameset element.
-        if (!IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>), void (HTML::HTMLElement::*)(IsSubtreeRoot, GC::Ptr<Node>)>
-            || DOM::node_class_id_is_a<HTML::HTMLBodyElement>(DOM::NodeClassTraits<T>::id) || DOM::node_class_id_is_a<HTML::HTMLFrameSetElement>(DOM::NodeClassTraits<T>::id))
+        if (!IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>)>)
             steps |= NODE_CLASS_HAS_MOVING_STEPS;
         if (!IsSame<decltype(&T::post_connection), void (Node::*)()>)
             steps |= NODE_CLASS_HAS_POST_CONNECTION_STEPS;
         if constexpr (IsBaseOf<DOM::Element, T>) {
             using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            if (!IsOneOf<decltype(&T::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>)
+            if (!IsSame<decltype(&T::attribute_changed), AttributeChanged>)
                 steps |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
-            if (!IsSame<decltype(&T::is_presentational_hint), bool (DOM::Element::*)(Utf16FlyString const&) const>
-                || !IsSame<decltype(&T::apply_presentational_hints), void (DOM::Element::*)(Vector<CSS::StyleProperty>&) const>)
-                steps |= NODE_CLASS_HAS_PRESENTATIONAL_HINTS;
             if (!IsSame<decltype(&T::box_kind), CSS::ElementBoxKind (DOM::Element::*)() const>)
                 steps |= NODE_CLASS_HAS_BOX_KIND;
+            if (!IsSame<decltype(&T::is_focusable), bool (DOM::Element::*)() const>)
+                steps |= NODE_CLASS_HAS_FOCUSABILITY;
+            if (!IsSame<decltype(&T::did_receive_focus), void (DOM::Element::*)()>
+                || !IsSame<decltype(&T::did_lose_focus), void (DOM::Element::*)()>)
+                steps |= NODE_CLASS_HAS_FOCUS_CHANGE_STEPS;
         }
         if (!IsSame<decltype(&T::has_activation_behavior), bool (DOM::EventTarget::*)() const>)
             steps |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
@@ -748,7 +713,7 @@ struct CellConstructionHook<T> {
     }
 
     // The subtree name filter bits (see DOM::Element::name_filter_bit()) of the local names that the attribute change
-    // steps of T act on for an attribute without a namespace, beyond those of every element and every HTML element.
+    // steps of T act on for an attribute without a namespace, beyond those of every element.
     // libweb_rust runs the steps of T in C++ only for a name whose bit is set, see Rust/src/dom/attributes.rs. A class
     // whose override of attribute_changed() acts on a few names lists all of them in its public
     // own_attribute_change_step_names, next to the override. Every other class has all the bits, so its steps run for
@@ -758,13 +723,12 @@ struct CellConstructionHook<T> {
         using namespace Web;
         if constexpr (requires { T::own_attribute_change_step_names; }) {
             using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
             using OwnAttributeChanged = void (T::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
             // NB: The list holds the names of the override of T alone, so a class that inherits the list cannot use it,
             //     and the override's base class must have no attribute change steps whose names the list leaves out.
             static_assert(IsSame<decltype(&T::attribute_changed), OwnAttributeChanged>,
                 "Only a class that overrides attribute_changed() can list the names its attribute change steps act on");
-            static_assert(IsOneOf<decltype(&T::Base::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>,
+            static_assert(IsSame<decltype(&T::Base::attribute_changed), AttributeChanged>,
                 "Only a class whose base class has no attribute change steps of its own can list the names its own act on");
             constexpr auto names = T::own_attribute_change_step_names;
             u64 mask = 0;

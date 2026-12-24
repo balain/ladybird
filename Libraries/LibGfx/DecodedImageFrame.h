@@ -56,8 +56,6 @@ public:
 
         u64 m_id { 0 };
         RefPtr<DecodedGainMap const> m_gain_map;
-        Optional<IntSize> m_natural_size;
-        u64 m_image_id { 0 };
         RasterizerDataSlot<DecodedImageFrameRasterizerData> m_rasterizer_data;
     };
 
@@ -73,14 +71,11 @@ public:
     // For the same pixels decoded again, which caches keyed by the id of a frame may still hold.
     static ErrorOr<DecodedImageFrame> create_with_id(u64 id, Bitmap const&, ColorSpace = {}, Optional<GainMap> = {});
 
-    DecodedImageFrame with_new_id() const;
+    // An id that no frame has, for an image that is drawn with other frames over time.
+    // NB: Defined out of line, as each library that this was inlined into could count for itself.
+    static u64 allocate_id();
 
-    DecodedImageFrame with_pixels_reinterpreted_in(ColorSpace color_space) const
-    {
-        auto frame = with_new_id();
-        frame.m_color_space = move(color_space);
-        return frame;
-    }
+    DecodedImageFrame with_pixels_reinterpreted_in(ColorSpace) const;
 
     DecodedGainMap const* gain_map() const { return m_identity->gain_map(); }
     ColorSpace const& color_space() const { return m_color_space; }
@@ -94,17 +89,6 @@ public:
     int height() const { return m_size.height(); }
     IntRect rect() const { return { {}, m_size }; }
     IntSize size() const { return m_size; }
-
-    // The size of the image in its own pixels, of which the frame may hold a reduction. Only the process that decoded
-    // the image knows it, so a frame received over IPC has its own size. Copies of the frame share it, so it is set
-    // before the frame is handed out.
-    IntSize natural_size() const { return m_identity->m_natural_size.value_or(m_size); }
-    void set_natural_size(IntSize natural_size) { m_identity->m_natural_size = natural_size; }
-
-    // An id that the image's frames at every size share, or 0 for an image that is only decoded at one size. Like the
-    // natural size, a frame received over IPC does not have it, and copies of the frame share it.
-    u64 image_id() const { return m_identity->m_image_id; }
-    void set_image_id(u64 image_id) { m_identity->m_image_id = image_id; }
 
     size_t pitch() const { return m_pitch; }
     size_t size_in_bytes() const { return Bitmap::size_in_bytes(m_pitch, m_size.height()); }
@@ -151,7 +135,7 @@ private:
 #endif
 
     DecodedImageFrame(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
-        : m_identity(adopt_ref(*new SharedIdentity(next_id())))
+        : m_identity(adopt_ref(*new SharedIdentity(allocate_id())))
         , m_shared_memory(move(shared_memory))
         , m_offset_of_pixels(offset_of_pixels)
         , m_pixels(m_shared_memory.data<u8>() + offset_of_pixels)
@@ -165,7 +149,7 @@ private:
 
 #ifdef AK_OS_MACOS
     DecodedImageFrame(NonnullRefPtr<SharedIOSurface> iosurface, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
-        : m_identity(adopt_ref(*new SharedIdentity(next_id())))
+        : m_identity(adopt_ref(*new SharedIdentity(allocate_id())))
         , m_iosurface(move(iosurface))
         , m_pixels(static_cast<u8 const*>(m_iosurface->handle.data()))
         , m_pitch(m_iosurface->handle.bytes_per_row())
@@ -176,12 +160,6 @@ private:
     {
     }
 #endif
-
-    static u64 next_id()
-    {
-        static Atomic<u64> s_next_id { 1 };
-        return s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
-    }
 
     NonnullRefPtr<SharedIdentity> m_identity;
     Core::AnonymousBuffer m_shared_memory;

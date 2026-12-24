@@ -20,10 +20,13 @@ use crate::css::css_string::CssString;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style_value::{
     CalculatedPayload, ColorSchemePayload, ContentPayload, CounterPayload, CounterStylePayload, FunctionPayload,
-    ImagePayload, OpenTypeTaggedPayload, RandomValueSharingPayload, ShorthandPayload, UrlPayload,
+    OpenTypeTaggedPayload,
 };
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
 use ak::math;
+pub use libweb_css_parser::css::style_compute::*;
 use smallvec::SmallVec;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -35,466 +38,36 @@ use crate::css::computed_longhand_table::{
 };
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::display::FfiDisplay;
+use crate::css::media_features::FfiViewportSize;
 use crate::css::property_metadata::longhands_for_shorthand;
 use crate::css::property_metadata::property_id;
 use crate::css::property_metadata::property_is_inherited;
 use crate::css::property_metadata::property_is_shorthand;
 use crate::css::style_value::{RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData};
 
-pub use crate::css::css_enums::*;
-
-include!(concat!(env!("OUT_DIR"), "/length_units_generated.rs"));
-
-/// The font metrics needed for font-relative length resolution, as unrounded
-/// CSS pixel values.
-#[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq)]
-pub struct FfiFontMetrics {
-    pub font_size: f64,
-    pub x_height: f64,
-    pub cap_height: f64,
-    pub zero_advance: f64,
-    pub line_height: f64,
-}
-
-/// Mirror of the length resolution parts of Length::ResolutionContext.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-pub struct FfiLengthResolutionContext {
-    pub viewport_width: f64,
-    pub viewport_height: f64,
-    pub font_metrics: FfiFontMetrics,
-    pub root_font_metrics: FfiFontMetrics,
-    pub font_metrics_depend_on_viewport_metrics: bool,
-    pub root_font_metrics_depend_on_viewport_metrics: bool,
-    pub has_container_width_basis: bool,
-    pub has_container_height_basis: bool,
-    pub container_width_basis: f64,
-    pub container_height_basis: f64,
-    pub container_width_basis_depends_on_viewport_metrics: bool,
-    pub container_height_basis_depends_on_viewport_metrics: bool,
-    pub subject_inline_axis_is_horizontal: bool,
-    /// Optional flag owned by Length::ResolutionContext, set to true whenever a
-    /// resolution here consumed viewport metrics. Callers that report the
-    /// dependency through their return value may leave this null.
-    pub resolved_viewport_relative_length: *mut bool,
-    /// https://drafts.csswg.org/css-viewport/#effective-zoom
-    /// The effective zoom that absolute and viewport-relative lengths are multiplied by. The font metrics are those
-    /// of fonts the effective zoom already applies to.
-    pub zoom: f64,
-}
-
-/// A context with no viewport, font metrics or container basis, which tracks no viewport dependency.
-impl Default for FfiLengthResolutionContext {
-    fn default() -> Self {
-        Self {
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-            font_metrics: FfiFontMetrics::default(),
-            root_font_metrics: FfiFontMetrics::default(),
-            font_metrics_depend_on_viewport_metrics: false,
-            root_font_metrics_depend_on_viewport_metrics: false,
-            has_container_width_basis: false,
-            has_container_height_basis: false,
-            container_width_basis: 0.0,
-            container_height_basis: 0.0,
-            container_width_basis_depends_on_viewport_metrics: false,
-            container_height_basis_depends_on_viewport_metrics: false,
-            subject_inline_axis_is_horizontal: false,
-            resolved_viewport_relative_length: std::ptr::null_mut(),
-            zoom: 1.0,
-        }
-    }
-}
-
-/// Records a viewport metric dependency on the context's tracking flag, if one is set.
-fn record_viewport_relative_length_resolution(context: &FfiLengthResolutionContext) {
-    if context.resolved_viewport_relative_length.is_null() {
-        return;
-    }
-    // SAFETY: The flag belongs to a Length::ResolutionContext that outlives this call.
-    unsafe { *context.resolved_viewport_relative_length = true };
-}
-
-/// Result of absolutizing a length.
-#[repr(C)]
-pub struct FfiAbsolutizedLength {
-    /// False when the unit cannot be handled with the supplied context; the
-    /// caller must fall back to the C++ resolution.
-    pub handled: bool,
-    /// False when the length was already absolute pixels and is unchanged.
-    pub changed: bool,
-    /// True when resolving consumed viewport metrics, either directly or
-    /// through font metrics that depend on them.
-    pub resolved_viewport_relative_length: bool,
-    pub px: f64,
-}
-
-#[derive(Clone, Copy)]
-enum LengthUnitKind {
-    Px,
-    Absolute { px_per_unit: f64 },
-    FontRelative { metric: FontMetricSelector, root: bool },
-    ViewportRelative { axis: ViewportAxis },
-    ContainerRelative { axis: ContainerAxis },
-}
-
-#[derive(Clone, Copy)]
-enum FontMetricSelector {
-    FontSize,
-    XHeight,
-    CapHeight,
-    ZeroAdvance,
-    LineHeight,
-}
-
-#[derive(Clone, Copy)]
-enum ViewportAxis {
-    Width,
-    Height,
-    Inline,
-    Block,
-    Min,
-    Max,
-}
-
-#[derive(Clone, Copy)]
-enum ContainerAxis {
-    Width,
-    Height,
-    Inline,
-    Block,
-    Min,
-    Max,
-}
-
-pub(crate) fn px_length_unit() -> u8 {
-    static PX: OnceLock<u8> = OnceLock::new();
-    *PX.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "px").unwrap() as u8)
-}
-
-pub(crate) fn em_length_unit() -> u8 {
-    static EM: OnceLock<u8> = OnceLock::new();
-    *EM.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "em").unwrap() as u8)
-}
-
-pub(crate) fn ex_length_unit() -> u8 {
-    static EX: OnceLock<u8> = OnceLock::new();
-    *EX.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "ex").unwrap() as u8)
-}
-
-pub(crate) fn none_keyword() -> u16 {
-    keyword::NONE
-}
-
-pub(crate) fn current_color_keyword() -> u16 {
-    keyword::CURRENTCOLOR
-}
-
-pub(crate) fn absolute_length_to_px(value: f64, unit: u8) -> Option<f64> {
-    match length_unit_kinds().get(unit as usize)? {
-        LengthUnitKind::Px => Some(value),
-        LengthUnitKind::Absolute { px_per_unit } => Some(value * px_per_unit),
-        _ => None,
-    }
-}
-
-fn length_unit_kinds() -> &'static [LengthUnitKind] {
-    static KINDS: OnceLock<Vec<LengthUnitKind>> = OnceLock::new();
-    KINDS.get_or_init(|| {
-        LENGTH_UNIT_NAMES
-            .iter()
-            .zip(LENGTH_UNIT_CANONICAL_PX_RATIOS)
-            .map(|(&name, ratio)| match name {
-                "px" => LengthUnitKind::Px,
-                // NB: ic and ric use the font size until the CJK water ideograph
-                //     advance is available, matching the C++ FIXME.
-                "em" | "ic" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::FontSize,
-                    root: false,
-                },
-                "rem" | "ric" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::FontSize,
-                    root: true,
-                },
-                "ex" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::XHeight,
-                    root: false,
-                },
-                "rex" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::XHeight,
-                    root: true,
-                },
-                "cap" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::CapHeight,
-                    root: false,
-                },
-                "rcap" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::CapHeight,
-                    root: true,
-                },
-                "ch" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::ZeroAdvance,
-                    root: false,
-                },
-                "rch" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::ZeroAdvance,
-                    root: true,
-                },
-                "lh" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::LineHeight,
-                    root: false,
-                },
-                "rlh" => LengthUnitKind::FontRelative {
-                    metric: FontMetricSelector::LineHeight,
-                    root: true,
-                },
-                "vw" | "svw" | "lvw" | "dvw" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Width,
-                },
-                "vh" | "svh" | "lvh" | "dvh" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Height,
-                },
-                // https://drafts.csswg.org/css-values-4/#vi
-                // Equal to 1% of the size of the large viewport size, small viewport size, large viewport size, and
-                // dynamic viewport size (respectively) in the box’s inline axis.
-                "vi" | "svi" | "lvi" | "dvi" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Inline,
-                },
-                "vb" | "svb" | "lvb" | "dvb" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Block,
-                },
-                "vmin" | "svmin" | "lvmin" | "dvmin" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Min,
-                },
-                "vmax" | "svmax" | "lvmax" | "dvmax" => LengthUnitKind::ViewportRelative {
-                    axis: ViewportAxis::Max,
-                },
-                "cqw" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Width,
-                },
-                "cqh" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Height,
-                },
-                "cqi" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Inline,
-                },
-                "cqb" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Block,
-                },
-                "cqmin" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Min,
-                },
-                "cqmax" => LengthUnitKind::ContainerRelative {
-                    axis: ContainerAxis::Max,
-                },
-                _ if ratio.is_finite() => LengthUnitKind::Absolute { px_per_unit: ratio },
-                _ => unreachable!("unknown length unit without an absolute conversion ratio"),
-            })
-            .collect()
-    })
-}
-
-/// Whether a length unit is font-relative or container-relative, the two
-/// relativities that make a length depend on more than global information.
-pub(crate) fn length_unit_is_font_or_container_relative(unit: u8) -> bool {
-    matches!(
-        length_unit_kinds().get(unit as usize),
-        Some(LengthUnitKind::FontRelative { .. } | LengthUnitKind::ContainerRelative { .. })
+/// The metrics that the lengths relative to the font of a style with `font` resolve against.
+pub(crate) fn font_metrics_of(font: &crate::css::computed_value_types::FontValues) -> FfiFontMetrics {
+    let first_available = font.first_available_font_metrics();
+    FfiFontMetrics::new(
+        font.font_size_for_lengths(),
+        [
+            first_available.x_height,
+            first_available.cap_height,
+            first_available.zero_advance,
+        ],
+        font.line_height_used().to_double(),
     )
+    .with_ideographic_advance(font.ideographic_advance())
 }
 
-pub(crate) fn length_unit_is_container_relative(unit: u8) -> bool {
-    matches!(
-        length_unit_kinds().get(unit as usize),
-        Some(LengthUnitKind::ContainerRelative { .. })
+/// The context for a value of `document` that is not of an element.
+pub(crate) fn length_context_of_document(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+) -> FfiLengthResolutionContext {
+    FfiLengthResolutionContext::outside_an_element(
+        crate::css::media_features::viewport_size(main_thread, document).unwrap_or_default(),
     )
-}
-
-pub(crate) fn length_unit_is_absolute(unit: u8) -> bool {
-    matches!(
-        length_unit_kinds().get(unit as usize),
-        Some(LengthUnitKind::Px | LengthUnitKind::Absolute { .. })
-    )
-}
-
-pub(crate) fn length_unit_is_absolute_or_local_font_relative(unit: u8) -> bool {
-    matches!(
-        length_unit_kinds().get(unit as usize),
-        Some(LengthUnitKind::Px | LengthUnitKind::Absolute { .. } | LengthUnitKind::FontRelative { root: false, .. })
-    )
-}
-
-fn select_font_metric(metrics: &FfiFontMetrics, metric: FontMetricSelector) -> f64 {
-    match metric {
-        FontMetricSelector::FontSize => metrics.font_size,
-        FontMetricSelector::XHeight => metrics.x_height,
-        FontMetricSelector::CapHeight => metrics.cap_height,
-        FontMetricSelector::ZeroAdvance => metrics.zero_advance,
-        FontMetricSelector::LineHeight => metrics.line_height,
-    }
-}
-
-/// Crate-visible length absolutization for the calc evaluation, which needs
-/// the unrounded pixel result.
-pub(crate) fn absolutize_length_for_calc(
-    value: f64,
-    unit: usize,
-    context: &FfiLengthResolutionContext,
-) -> FfiAbsolutizedLength {
-    absolutize_length(value, unit, context)
-}
-
-pub(crate) fn absolutize_length(value: f64, unit: usize, context: &FfiLengthResolutionContext) -> FfiAbsolutizedLength {
-    let kinds = length_unit_kinds();
-    let unhandled = FfiAbsolutizedLength {
-        handled: false,
-        changed: false,
-        resolved_viewport_relative_length: false,
-        px: 0.0,
-    };
-    let Some(kind) = kinds.get(unit) else {
-        return unhandled;
-    };
-    // https://drafts.csswg.org/css-viewport/#zoom-property
-    // To apply zoom, the used value of a CSS property is pre-multiplied (before any other steps in the used value
-    // stage) by the used value of zoom for the element.
-    // INTEROP: Lengths are zoomed as they compute instead, as other browsers do. Font-relative lengths resolve against
-    //          font metrics that are zoomed already.
-    let zoom = context.zoom;
-    match *kind {
-        LengthUnitKind::Px if zoom == 1.0 => FfiAbsolutizedLength {
-            handled: true,
-            changed: false,
-            resolved_viewport_relative_length: false,
-            px: value,
-        },
-        LengthUnitKind::Px => FfiAbsolutizedLength {
-            handled: true,
-            changed: true,
-            resolved_viewport_relative_length: false,
-            px: value * zoom,
-        },
-        LengthUnitKind::Absolute { px_per_unit } => FfiAbsolutizedLength {
-            handled: true,
-            changed: true,
-            resolved_viewport_relative_length: false,
-            px: px_per_unit * value * zoom,
-        },
-        LengthUnitKind::FontRelative { metric, root } => {
-            let metrics = if root {
-                &context.root_font_metrics
-            } else {
-                &context.font_metrics
-            };
-            let depends_on_viewport = if root {
-                context.root_font_metrics_depend_on_viewport_metrics
-            } else {
-                context.font_metrics_depend_on_viewport_metrics
-            };
-            if depends_on_viewport {
-                record_viewport_relative_length_resolution(context);
-            }
-            FfiAbsolutizedLength {
-                handled: true,
-                changed: true,
-                resolved_viewport_relative_length: depends_on_viewport,
-                px: value * select_font_metric(metrics, metric),
-            }
-        }
-        LengthUnitKind::ViewportRelative { axis } => {
-            record_viewport_relative_length_resolution(context);
-            let basis = match axis {
-                ViewportAxis::Width => context.viewport_width,
-                ViewportAxis::Height => context.viewport_height,
-                ViewportAxis::Inline => {
-                    if context.subject_inline_axis_is_horizontal {
-                        context.viewport_width
-                    } else {
-                        context.viewport_height
-                    }
-                }
-                ViewportAxis::Block => {
-                    if context.subject_inline_axis_is_horizontal {
-                        context.viewport_height
-                    } else {
-                        context.viewport_width
-                    }
-                }
-                ViewportAxis::Min => context.viewport_width.min(context.viewport_height),
-                ViewportAxis::Max => context.viewport_width.max(context.viewport_height),
-            };
-            FfiAbsolutizedLength {
-                handled: true,
-                changed: true,
-                resolved_viewport_relative_length: true,
-                px: basis * value / 100.0 * zoom,
-            }
-        }
-        LengthUnitKind::ContainerRelative { axis } => {
-            let physical_axis_basis = |width: bool| {
-                if width {
-                    context.has_container_width_basis.then_some((
-                        context.container_width_basis,
-                        context.container_width_basis_depends_on_viewport_metrics,
-                    ))
-                } else {
-                    context.has_container_height_basis.then_some((
-                        context.container_height_basis,
-                        context.container_height_basis_depends_on_viewport_metrics,
-                    ))
-                }
-            };
-            let inline_is_width = context.subject_inline_axis_is_horizontal;
-            let basis = match axis {
-                ContainerAxis::Width => physical_axis_basis(true),
-                ContainerAxis::Height => physical_axis_basis(false),
-                ContainerAxis::Inline => physical_axis_basis(inline_is_width),
-                ContainerAxis::Block => physical_axis_basis(!inline_is_width),
-                ContainerAxis::Min | ContainerAxis::Max => {
-                    match (physical_axis_basis(true), physical_axis_basis(false)) {
-                        (Some((width, width_depends_on_viewport)), Some((height, height_depends_on_viewport))) => {
-                            Some((
-                                if matches!(axis, ContainerAxis::Min) {
-                                    width.min(height)
-                                } else {
-                                    width.max(height)
-                                },
-                                width_depends_on_viewport || height_depends_on_viewport,
-                            ))
-                        }
-                        _ => None,
-                    }
-                }
-            };
-            let Some((basis, depends_on_viewport)) = basis else {
-                return unhandled;
-            };
-            if depends_on_viewport {
-                record_viewport_relative_length_resolution(context);
-            }
-            FfiAbsolutizedLength {
-                handled: true,
-                changed: true,
-                resolved_viewport_relative_length: depends_on_viewport,
-                px: basis * value / 100.0,
-            }
-        }
-    }
-}
-
-/// Absolutizes a length during style computation.
-///
-/// # Safety
-/// `context.resolved_viewport_relative_length` must be null or point to a live flag, which the
-/// absolutization may set.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_absolutize_length(
-    value: f64,
-    unit: u8,
-    context: &FfiLengthResolutionContext,
-) -> FfiAbsolutizedLength {
-    absolutize_length(value, unit as usize, context)
 }
 
 /// Result of computing a property that resolves to a number.
@@ -524,7 +97,7 @@ impl From<Option<ComputedNumber>> for FfiComputedNumber {
 
 /// What computing a property that resolves to a number came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ComputedNumber {
+pub(crate) enum ComputedNumber {
     /// The absolutized value is already the computed value.
     Unchanged,
     Computed(f64),
@@ -542,7 +115,7 @@ enum ComputedLineHeight {
 
 // https://drafts.csswg.org/css-fonts-4/#font-weight-prop
 // a number, see below
-fn compute_font_weight(value: &StyleValueData, inherited_font_weight: f64) -> Option<ComputedNumber> {
+pub(crate) fn compute_font_weight(value: &StyleValueData, inherited_font_weight: f64) -> Option<ComputedNumber> {
     let computed = |value| Some(ComputedNumber::Computed(value));
     match value {
         // <number [1,1000]>
@@ -605,7 +178,7 @@ fn compute_font_weight(value: &StyleValueData, inherited_font_weight: f64) -> Op
 
 // https://drafts.csswg.org/css-fonts-4/#font-width-prop
 // a percentage, see below
-fn compute_font_width(value: &StyleValueData) -> Option<ComputedNumber> {
+pub(crate) fn compute_font_width(value: &StyleValueData) -> Option<ComputedNumber> {
     let computed = |value| Some(ComputedNumber::Computed(value));
     match value {
         // <percentage [0,inf]>
@@ -641,8 +214,7 @@ fn compute_font_width(value: &StyleValueData) -> Option<ComputedNumber> {
 }
 
 /// Computes the font-width property from its absolutized value.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_compute_font_width(absolutized_value: &StyleValueData) -> FfiComputedNumber {
+pub(crate) fn rust_compute_font_width(absolutized_value: &StyleValueData) -> FfiComputedNumber {
     compute_font_width(absolutized_value).into()
 }
 
@@ -851,18 +423,6 @@ pub struct FontSizeRecascadeDocumentInputs {
     pub root_font_metrics_depend_on_viewport_metrics: bool,
     pub viewport_width: f64,
     pub viewport_height: f64,
-}
-
-impl FontSizeRecascadeDocumentInputs {
-    pub(crate) fn from_document(inputs: &crate::css::style::bridge::FfiDocumentStyleComputationInputs) -> Self {
-        Self {
-            root_font_size: inputs.root_font_size,
-            root_effective_zoom: inputs.root_effective_zoom,
-            root_font_metrics_depend_on_viewport_metrics: inputs.root_font_metrics_depend_on_viewport_metrics,
-            viewport_width: inputs.viewport_width,
-            viewport_height: inputs.viewport_height,
-        }
-    }
 }
 
 /// Drives the time-traveling font-size inheritance applied when the cascade
@@ -1109,353 +669,6 @@ pub extern "C" fn rust_style_reads_counter_style_environment(
     is_pseudo: bool,
 ) -> bool {
     style_reads_counter_style_environment(content, list_style_type, is_pseudo)
-}
-
-/// https://drafts.css-houdini.org/css-properties-values-api/#computationally-independent
-/// A property value is computationally independent if it can be converted into a computed value
-/// using only the value of the property on the element, and "global" information that cannot be
-/// changed by CSS.
-///
-/// Returns None for value types that must not reach computational-independence checks. A
-/// container is likewise undecided when a nested value is unsupported, unless another nested value
-/// already makes it dependent.
-pub(crate) fn value_is_computationally_independent(value: &StyleValueData) -> Option<bool> {
-    match value {
-        StyleValueData::Keyword { .. } => {
-            if value_is_css_wide_keyword(value) {
-                return Some(false);
-            }
-            // NB: System colors are computationally independent, although the color scheme decides what they compute
-            //     to, and so is light-dark():
-            //     https://github.com/w3c/csswg-drafts/issues/12735
-            // FIXME: Are there any other keywords which aren't computationally independent?
-            Some(true)
-        }
-        StyleValueData::Length { unit, .. } => Some(!length_unit_is_font_or_container_relative(*unit)),
-        // NB: anchor() and anchor-size() count as independent even though they carry a fallback value.
-        StyleValueData::Anchor { .. } | StyleValueData::AnchorSize { .. } => Some(true),
-        StyleValueData::TreeCountingFunction { .. } => Some(false),
-        // The calculation tree decides natively; its style value leaves resolve through the
-        // same decision, falling back for the types the core cannot decide.
-        StyleValueData::Calculated(calculated_payload) => {
-            let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
-            Some(rust_calculation.node().is_computationally_independent(
-                &|unit| !length_unit_is_font_or_container_relative(unit),
-                &|retained| value_is_computationally_independent(retained.data()).unwrap_or_default(),
-            ))
-        }
-        // FIXME: Consider sub-values once we support <custom-color-space> values
-        StyleValueData::ColorInterpolationMethod { .. } => Some(true),
-        StyleValueData::UnicodeRange { .. }
-        | StyleValueData::GuaranteedInvalid
-        | StyleValueData::PendingSubstitution { .. }
-        | StyleValueData::CounterStyleSystem { .. }
-        | StyleValueData::Unresolved { .. } => None,
-        // Any other value is independent when all the values it holds are. A dependent child
-        // decides the answer wherever it is, so the order of the children does not matter.
-        _ => {
-            let mut independent = Some(true);
-            value.for_each_child(&mut |child| {
-                if independent != Some(false) {
-                    let answer = value_is_computationally_independent(child);
-                    if answer != Some(true) {
-                        independent = answer;
-                    }
-                }
-            });
-            independent
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct ExternalValueDependencies {
-    pub uses_tree_counting_function: bool,
-    pub container_relative_length_unit_mask: u8,
-    pub has_unfixed_random_sharing: bool,
-    /// The value draws a `random()` result, which the document's random base values decide.
-    pub uses_random_function: bool,
-    pub needs_document_base_url: bool,
-    pub may_need_style_sheet_resource_context: bool,
-    pub inheritance_dependent: bool,
-    /// How much of the root element's font the value's root-relative lengths (`rem`, `rex`,
-    /// `rcap`, `rch`, `ric` or `rlh`) resolve against, which the document element's font decides.
-    pub root_font_reads: RootFontReads,
-    /// The value holds a length relative to a metric of the first available font of the element
-    /// or its parent (`ex`, `cap`, `ch` or `lh`), which a load of one of its faces moves.
-    pub font_metric_relative_length: bool,
-    /// The value resolves against the used color scheme: it holds `light-dark()` or a system color.
-    pub color_scheme_dependent: bool,
-    /// The value resolves against the device pixel ratio: it holds an `image-set()`, whose option
-    /// is chosen for the ratio.
-    pub device_pixel_ratio_dependent: bool,
-    /// The axes of the viewport the value's viewport-relative lengths resolve against, as
-    /// `VIEWPORT_WIDTH_AXIS` and `VIEWPORT_HEIGHT_AXIS` bits.
-    pub viewport_axes: u8,
-}
-
-/// The `viewport_axes` bit of a length relative to the viewport's width.
-pub(crate) const VIEWPORT_WIDTH_AXIS: u8 = 1 << 0;
-/// The `viewport_axes` bit of a length relative to the viewport's height.
-pub(crate) const VIEWPORT_HEIGHT_AXIS: u8 = 1 << 1;
-
-/// The axes of the viewport `unit` resolves against, as `viewport_axes` bits: an inline or block
-/// size, which the writing mode maps to an axis, and the smaller or larger size read either.
-/// https://drafts.csswg.org/css-values-4/#viewport-relative-lengths
-// NB: The small, large and dynamic viewports are the same size here, so their units read the same
-//     axes.
-pub(crate) fn viewport_length_unit_axes(unit: u8) -> u8 {
-    let Some(name) = LENGTH_UNIT_NAMES.get(usize::from(unit)) else {
-        return 0;
-    };
-    match *name {
-        "vw" | "svw" | "lvw" | "dvw" => VIEWPORT_WIDTH_AXIS,
-        "vh" | "svh" | "lvh" | "dvh" => VIEWPORT_HEIGHT_AXIS,
-        "vi" | "svi" | "lvi" | "dvi" | "vb" | "svb" | "lvb" | "dvb" | "vmin" | "svmin" | "lvmin" | "dvmin" | "vmax"
-        | "svmax" | "lvmax" | "dvmax" => VIEWPORT_WIDTH_AXIS | VIEWPORT_HEIGHT_AXIS,
-        _ => 0,
-    }
-}
-
-/// Which metrics of a first available font the lengths in `value` read: whether one is an `lh`,
-/// relative to a line height, and whether one is an `ex`, `cap` or `ch`, relative to a glyph metric.
-pub(crate) fn font_metric_length_reads(value: &StyleValueData) -> (bool, bool) {
-    fn read_unit(unit: u8, reads: &mut (bool, bool)) {
-        if let Some(LengthUnitKind::FontRelative { metric, root: false }) = length_unit_kinds().get(usize::from(unit)) {
-            match metric {
-                FontMetricSelector::LineHeight => reads.0 = true,
-                FontMetricSelector::FontSize => {}
-                _ => reads.1 = true,
-            }
-        }
-    }
-    fn read_calculation(node: &crate::css::calc::CalcNode, reads: &mut (bool, bool)) {
-        if let crate::css::calc::CalcNode::Numeric(crate::css::calc::CalcNumericValue::Length { unit, .. }) = node {
-            read_unit(*unit, reads);
-        }
-        node.for_each_child(&mut |child| read_calculation(child, reads));
-    }
-    fn read(value: &StyleValueData, reads: &mut (bool, bool)) {
-        match value {
-            StyleValueData::Length { unit, .. } => read_unit(*unit, reads),
-            StyleValueData::Calculated(payload) => read_calculation(payload.rust_calculation.node(), reads),
-            _ => {}
-        }
-        value.for_each_child(&mut |child| read(child, reads));
-    }
-    let mut reads = (false, false);
-    read(value, &mut reads);
-    reads
-}
-
-/// Whether `unit` is relative to a metric of the element's or its parent's first available font,
-/// rather than to its font size alone.
-pub(crate) fn is_font_metric_relative_length_unit(unit: u8) -> bool {
-    matches!(
-        length_unit_kinds().get(usize::from(unit)),
-        Some(LengthUnitKind::FontRelative { root: false, metric }) if !matches!(metric, FontMetricSelector::FontSize)
-    )
-}
-
-/// How much of the root element's font a style resolves lengths against, ordered by what moves of
-/// that font it resolves them again for. As the move of a root element's font, the least a style
-/// must read of it to resolve its lengths again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub(crate) enum RootFontReads {
-    #[default]
-    None,
-    /// Its font size, as zoomed, through `rem` or `ric`. As a move, the size moved, and with it
-    /// what every root-relative length resolves against.
-    FontSize,
-    /// A metric of its first available font, through `rex`, `rcap`, `rch` or `rlh`, which a load
-    /// of one of its faces moves without its size. As a move, only those metrics moved.
-    Metrics,
-}
-
-impl RootFontReads {
-    /// Whether a style reading this much of the root element's font resolves its lengths again
-    /// when the font makes the move `moved`.
-    pub(crate) fn reads_move(self, moved: RootFontReads) -> bool {
-        self != RootFontReads::None && moved != RootFontReads::None && self >= moved
-    }
-}
-
-/// How much of the root element's font `unit` is relative to.
-pub(crate) fn root_font_reads_of_length_unit(unit: u8) -> RootFontReads {
-    match length_unit_kinds().get(usize::from(unit)) {
-        Some(LengthUnitKind::FontRelative {
-            root: true,
-            metric: FontMetricSelector::FontSize,
-        }) => RootFontReads::FontSize,
-        Some(LengthUnitKind::FontRelative { root: true, .. }) => RootFontReads::Metrics,
-        _ => RootFontReads::None,
-    }
-}
-
-pub(crate) fn container_relative_length_unit_bit(unit: u8) -> u8 {
-    match LENGTH_UNIT_NAMES[unit as usize] {
-        "cqw" => 1 << 0,
-        "cqh" => 1 << 1,
-        "cqi" => 1 << 2,
-        "cqb" => 1 << 3,
-        "cqmin" => 1 << 4,
-        "cqmax" => 1 << 5,
-        _ => 0,
-    }
-}
-
-/// Which physical axes, width and height, the units of a `container_relative_length_unit_mask`
-/// read the bases of, for a subject whose inline axis is or is not the horizontal one.
-pub(crate) fn container_relative_axes_read(unit_mask: u8, subject_inline_axis_is_horizontal: bool) -> (bool, bool) {
-    const CQW: u8 = 1 << 0;
-    const CQH: u8 = 1 << 1;
-    const CQI: u8 = 1 << 2;
-    const CQB: u8 = 1 << 3;
-    const CQMIN_OR_CQMAX: u8 = (1 << 4) | (1 << 5);
-    let (width_axis, height_axis) = if subject_inline_axis_is_horizontal {
-        (CQW | CQI, CQH | CQB)
-    } else {
-        (CQW | CQB, CQH | CQI)
-    };
-    (
-        unit_mask & (width_axis | CQMIN_OR_CQMAX) != 0,
-        unit_mask & (height_axis | CQMIN_OR_CQMAX) != 0,
-    )
-}
-
-pub(crate) fn collect_external_value_dependencies(value: &StyleValueData) -> ExternalValueDependencies {
-    fn collect_calculation(node: &crate::css::calc::CalcNode, dependencies: &mut ExternalValueDependencies) {
-        match node {
-            crate::css::calc::CalcNode::Numeric(crate::css::calc::CalcNumericValue::Length { unit, .. }) => {
-                dependencies.container_relative_length_unit_mask |= container_relative_length_unit_bit(*unit);
-                dependencies.root_font_reads = dependencies.root_font_reads.max(root_font_reads_of_length_unit(*unit));
-                dependencies.font_metric_relative_length |= is_font_metric_relative_length_unit(*unit);
-                dependencies.viewport_axes |= viewport_length_unit_axes(*unit);
-            }
-            crate::css::calc::CalcNode::Random { sharing, .. } => {
-                dependencies.uses_random_function = true;
-                collect(sharing.data(), dependencies);
-            }
-            crate::css::calc::CalcNode::NonMathFunction { value: sharing, .. } => {
-                collect(sharing.data(), dependencies);
-            }
-            _ => {}
-        }
-        node.for_each_child(&mut |child| collect_calculation(child, dependencies));
-    }
-
-    fn collect(value: &StyleValueData, dependencies: &mut ExternalValueDependencies) {
-        match value {
-            StyleValueData::TreeCountingFunction { .. } => dependencies.uses_tree_counting_function = true,
-            // https://drafts.csswg.org/css-color-4/#css-system-colors
-            StyleValueData::Keyword { keyword } => {
-                dependencies.color_scheme_dependent |=
-                    crate::css::color_resolution::system_color_for_keyword(*keyword, false).is_some();
-            }
-            StyleValueData::Length { unit, .. } => {
-                dependencies.container_relative_length_unit_mask |= container_relative_length_unit_bit(*unit);
-                dependencies.root_font_reads = dependencies.root_font_reads.max(root_font_reads_of_length_unit(*unit));
-                dependencies.font_metric_relative_length |= is_font_metric_relative_length_unit(*unit);
-                dependencies.viewport_axes |= viewport_length_unit_axes(*unit);
-            }
-            StyleValueData::Image(image_payload) => {
-                let ImagePayload {
-                    url, resource_context, ..
-                } = &**image_payload;
-                dependencies.needs_document_base_url |= !url.is_empty() && !resource_context.has_base_url;
-                dependencies.may_need_style_sheet_resource_context |= !url.is_empty();
-            }
-            StyleValueData::Url(url_payload) => {
-                let UrlPayload { url, .. } = &**url_payload;
-                if !url.is_empty() && !url.is_fragment() {
-                    let needs_base_url =
-                        liburl_rust::basic_parse(url.url_input(), liburl_rust::BasicParseOptions::new()).is_none();
-                    dependencies.needs_document_base_url |= needs_base_url;
-                    dependencies.may_need_style_sheet_resource_context |= needs_base_url;
-                }
-            }
-            StyleValueData::Calculated(calculated_payload) => {
-                let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
-                collect_calculation(rust_calculation.node(), dependencies);
-            }
-            StyleValueData::RandomValueSharing(random_value_sharing_payload) => {
-                dependencies.uses_random_function = true;
-                dependencies.has_unfixed_random_sharing |=
-                    random_value_sharing_payload.fixed_value.optional_data().is_none();
-            }
-            StyleValueData::ImageSet(_) => dependencies.device_pixel_ratio_dependent = true,
-            StyleValueData::LightDark(_) => dependencies.color_scheme_dependent = true,
-            _ => {}
-        }
-        value.for_each_child(&mut |child| collect(child, dependencies));
-    }
-
-    let mut dependencies = ExternalValueDependencies::default();
-    collect(value, &mut dependencies);
-    dependencies
-}
-
-/// The external dependencies of a value, or `None` for one whose computational independence is
-/// not known, which only a value that never reaches computation has.
-pub(crate) fn try_external_value_dependencies(value: &StyleValueData) -> Option<ExternalValueDependencies> {
-    let mut dependencies = collect_external_value_dependencies(value);
-    dependencies.inheritance_dependent =
-        crate::css::style_value::value_depends_on_current_color(value) || !value_is_computationally_independent(value)?;
-    Some(dependencies)
-}
-
-pub(crate) fn external_value_dependencies(value: &StyleValueData) -> ExternalValueDependencies {
-    let mut dependencies = collect_external_value_dependencies(value);
-    dependencies.inheritance_dependent = crate::css::style_value::value_depends_on_current_color(value)
-        || !value_is_computationally_independent(value)
-            .expect("computational independence requested for an unsupported value");
-    dependencies
-}
-
-/// The random caching key a random function's `<random-value-sharing>` gives it, as its name and
-/// whether its element is null: a sharing that names a `<dashed-ident>` is shared by every element,
-/// as an `element-shared` one is.
-/// https://drafts.csswg.org/css-values-5/#random-caching
-pub(crate) fn random_caching_key(sharing: &StyleValueData) -> (&[u16], bool) {
-    let StyleValueData::RandomValueSharing(random_value_sharing_payload) = sharing else {
-        unreachable!("a random caching key is a random sharing's");
-    };
-    let RandomValueSharingPayload {
-        has_name,
-        name,
-        element_shared,
-        is_auto,
-        ..
-    } = &**random_value_sharing_payload;
-    (if *has_name { name.units() } else { &[] }, *element_shared || !*is_auto)
-}
-
-/// Collects the element- or document-cached random sharing nodes reachable through the
-/// recursively absolutized style-value graph.
-pub(crate) fn collect_unfixed_random_sharings_in_value(
-    value: &StyleValueData,
-    sharings: &mut Vec<*const StyleValueData>,
-) {
-    match value {
-        StyleValueData::Calculated(calculated_payload) => {
-            let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
-            crate::css::calc::collect_unfixed_random_sharings(rust_calculation.node(), sharings);
-        }
-        StyleValueData::RandomValueSharing(random_value_sharing_payload)
-            if random_value_sharing_payload.fixed_value.optional_data().is_none() =>
-        {
-            if !sharings.contains(&std::ptr::from_ref(value)) {
-                sharings.push(value);
-            }
-        }
-        _ => value.for_each_child(&mut |child| collect_unfixed_random_sharings_in_value(child, sharings)),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_is_computationally_independent(data: &StyleValueData) -> bool {
-    value_is_computationally_independent(data).expect("computational independence requested for an unsupported value")
 }
 
 /// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
@@ -1841,33 +1054,15 @@ pub(crate) fn value_depends_on_inherited_info_for_property(value: &StyleValueDat
     }
 }
 
-/// The outcome of the font-style computation: whether a keyword was mapped to
-/// a font-style keyword the caller should construct, and that keyword's code.
-#[repr(C)]
-pub struct FfiFontStyleComputation {
-    pub is_keyword: bool,
-    pub font_style_keyword: u8,
-}
-
-/// Computes font-style: a bare keyword maps to a font-style keyword (the caller
+/// Computes font-style: a bare keyword maps to a font-style keyword, whose code this answers (the caller
 /// constructs the FontStyleStyleValue from it); any other value is already the
 /// computed value. Font-style normally parses straight to a FontStyleStyleValue;
 /// this keyword arm is reached when StylePropertyMap sets a keyword directly.
 /// https://drafts.csswg.org/css-fonts-4/#font-style-prop
-///
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_compute_font_style(absolutized_value: &StyleValueData) -> FfiFontStyleComputation {
-    if let StyleValueData::Keyword { keyword } = absolutized_value
-        && let Some(font_style_keyword) = keyword_to_font_style_keyword(*keyword)
-    {
-        return FfiFontStyleComputation {
-            is_keyword: true,
-            font_style_keyword,
-        };
-    }
-    FfiFontStyleComputation {
-        is_keyword: false,
-        font_style_keyword: 0,
+pub(crate) fn compute_font_style(absolutized_value: &StyleValueData) -> Option<u8> {
+    match absolutized_value {
+        StyleValueData::Keyword { keyword } => keyword_to_font_style_keyword(*keyword),
+        _ => None,
     }
 }
 
@@ -2197,81 +1392,6 @@ fn collapse_containment_list(value: &StyleValueData) -> Option<StyleValueArc> {
     }))
 }
 
-/// The per-longhand initial values as shared Rust value identities, parsed from Properties.json on
-/// first use.
-struct InitialValueTable {
-    values: Box<[crate::css::style_value::RetainedStyleValueData]>,
-    dependencies: Box<[ExternalValueDependencies]>,
-}
-
-// SAFETY: The entries reference immortal, immutable style values.
-unsafe impl Send for InitialValueTable {}
-unsafe impl Sync for InitialValueTable {}
-
-fn initial_value_table() -> &'static InitialValueTable {
-    use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
-    use crate::css::style_value::RetainedStyleValueData;
-
-    static TABLE: std::sync::OnceLock<InitialValueTable> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let values: Box<[_]> = (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID)
-            .map(|property| {
-                crate::css::parser::value_parser::parse_initial_value(property).map_or_else(
-                    RetainedStyleValueData::none,
-                    |value| match crate::css::style_value_arc::StyleValueArc::is_unique(&value) {
-                        // NB: The table holds the value for the rest of the process.
-                        true => RetainedStyleValueData::from_arc(
-                            crate::css::style_value_arc::StyleValueArc::into_immortal(value),
-                        ),
-                        false => RetainedStyleValueData::from_arc(value),
-                    },
-                )
-            })
-            .collect();
-        let dependencies = values
-            .iter()
-            .map(|value| {
-                value
-                    .optional_data()
-                    .map_or_else(Default::default, external_value_dependencies)
-            })
-            .collect();
-        InitialValueTable { values, dependencies }
-    })
-}
-
-/// Returns the initial value data of a longhand property.
-pub(crate) fn initial_value(property_id: u16) -> Option<&'static crate::css::style_value::StyleValueData> {
-    initial_value_table().values[longhand_index(property_id)].optional_data()
-}
-
-pub(crate) fn initial_value_data(property_id: u16) -> *const crate::css::style_value::StyleValueData {
-    initial_value_handle(property_id).pointer()
-}
-
-pub(crate) fn initial_value_handle(property_id: u16) -> &'static crate::css::style_value::RetainedStyleValueData {
-    &initial_value_table().values[longhand_index(property_id)]
-}
-
-pub(crate) fn initial_value_dependencies(property_id: u16) -> ExternalValueDependencies {
-    initial_value_table().dependencies[longhand_index(property_id)]
-}
-
-fn longhand_index(property_id: u16) -> usize {
-    usize::from(property_id - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID)
-}
-
-/// A longhand's initial value, which C++ property_initial_value() shares.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_metadata_initial_value(property_id: u16) -> *const c_void {
-    initial_value_data(property_id).cast()
-}
-
-/// Whether a keyword resolves as a color during computed-value processing.
-pub(crate) fn keyword_is_color(keyword: u16) -> bool {
-    keyword == keyword::CURRENTCOLOR || crate::css::color_resolution::system_color_for_keyword(keyword, false).is_some()
-}
-
 /// The inherit-or-initial decision for one longhand in the property
 /// computation loop.
 pub struct LonghandDecision {
@@ -2326,52 +1446,6 @@ fn highlight_longhand_inherits(value: Option<&StyleValueData>, pseudo_kind: u8, 
             Some(StyleValueData::Keyword { keyword }) => *keyword == keyword::INHERIT || *keyword == keyword::UNSET,
             Some(_) => false,
         }
-}
-
-/// The number of writing-mode and direction values represented in the
-/// generated logical-property mapping tables.
-pub const WRITING_MODE_COUNT: usize = 5;
-pub const DIRECTION_COUNT: usize = 2;
-
-/// Maps a logical alias longhand to its physical property for the given
-/// writing mode and direction, or returns the property itself when it is not
-/// a logical alias.
-pub fn map_logical_alias_to_physical(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
-    use crate::css::property_metadata::{
-        FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, LOGICAL_ALIAS_TO_PHYSICAL,
-    };
-    if !(FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).contains(&property_id) {
-        return property_id;
-    }
-    let longhand_index = (property_id - FIRST_LONGHAND_PROPERTY_ID) as usize;
-    let index = (longhand_index * WRITING_MODE_COUNT + writing_mode as usize) * DIRECTION_COUNT + direction as usize;
-    match LOGICAL_ALIAS_TO_PHYSICAL.get(index) {
-        Some(&physical) if physical != 0 => physical,
-        _ => property_id,
-    }
-}
-
-/// FFI accessor for the parity test on the C++ side.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_map_logical_alias_to_physical(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
-    map_logical_alias_to_physical(property_id, writing_mode, direction)
-}
-
-/// Maps a physical longhand to its logical alias for the given writing mode
-/// and direction, or returns the property itself when it has no logical alias.
-pub fn map_physical_to_logical_alias(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
-    use crate::css::property_metadata::{
-        FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, PHYSICAL_TO_LOGICAL_ALIAS,
-    };
-    if !(FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).contains(&property_id) {
-        return property_id;
-    }
-    let longhand_index = (property_id - FIRST_LONGHAND_PROPERTY_ID) as usize;
-    let index = (longhand_index * WRITING_MODE_COUNT + writing_mode as usize) * DIRECTION_COUNT + direction as usize;
-    match PHYSICAL_TO_LOGICAL_ALIAS.get(index) {
-        Some(&logical) if logical != 0 => logical,
-        _ => property_id,
-    }
 }
 
 /// A longhand's computed value, as the drive found it.
@@ -2477,7 +1551,6 @@ pub struct FfiEffectiveColorSchemeInput {
 #[repr(C)]
 pub struct FfiDocumentLonghandInput {
     pub color_scheme_input: FfiEffectiveColorSchemeInput,
-    pub length_resolution_context: FfiLengthResolutionContext,
     pub device_pixels_per_css_pixel: f64,
     pub initial_font_size_raw: i32,
     pub default_font_size_raw: i32,
@@ -2533,12 +1606,6 @@ pub struct FfiStyleComputationEnvironment {
 }
 
 #[repr(C)]
-pub struct FfiRandomBaseValue {
-    pub source: *const c_void,
-    pub value: f64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FfiStyleSheetResourceContext {
     pub base_url: *const u8,
@@ -2556,114 +1623,6 @@ impl FfiStyleSheetResourceContext {
             origin_clean: false,
         }
     }
-}
-
-/// Whether a value's absolutization is the identity, so the specified value
-/// is already the computed value. Mirrors the value types that fall through
-/// to the default arm of StyleValue::absolutized, plus keywords that resolve
-/// to themselves: the currentcolor keyword computes to itself, and only
-/// color keywords resolve to something else at computed-value time.
-pub(crate) fn value_absolutization_is_identity(value: &StyleValueData) -> bool {
-    match value {
-        StyleValueData::Keyword { keyword } => *keyword == keyword::CURRENTCOLOR || !keyword_is_color(*keyword),
-        StyleValueData::Number { .. }
-        | StyleValueData::Integer { .. }
-        | StyleValueData::String { .. }
-        | StyleValueData::CustomIdent { .. }
-        | StyleValueData::Percentage { .. }
-        | StyleValueData::Flex { .. }
-        | StyleValueData::UnicodeRange { .. } => true,
-        StyleValueData::Url(url_payload) => {
-            let UrlPayload { url, .. } = &**url_payload;
-            url.is_empty() || url.is_fragment()
-        }
-        _ => false,
-    }
-}
-
-/// Whether `value` is a scalar that reads nothing of any context and computes to itself where nothing
-/// zooms it: a length in pixels, a percentage, a number, an opaque legacy color, or a keyword that is
-/// no color and no CSS-wide keyword.
-pub(crate) fn value_is_a_plain_scalar(value: &StyleValueData) -> bool {
-    match value {
-        StyleValueData::Length { unit, .. } => *unit == px_length_unit(),
-        StyleValueData::Percentage { .. } | StyleValueData::Number { .. } | StyleValueData::Integer { .. } => true,
-        StyleValueData::Keyword { keyword } => {
-            *keyword != keyword::CURRENTCOLOR && !keyword_is_color(*keyword) && !value_is_css_wide_keyword(value)
-        }
-        _ => crate::css::absolutize::color_function_is_canonical_legacy_rgb(value),
-    }
-}
-
-/// What is known of how a declared value computes from how it was written, for the winners it is
-/// known of.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct KnownComputation {
-    /// The value computes to itself where nothing zooms it.
-    pub(crate) to_itself: bool,
-    /// The value is the initial value of a longhand that does not inherit, and depends on nothing.
-    pub(crate) is_initial: bool,
-}
-
-/// Whether `value` computes to itself against the length context `length`, without looking any
-/// further into it.
-fn value_computes_to_itself(value: &StyleValueData, length: &FfiLengthResolutionContext) -> bool {
-    length.zoom == 1.0 && value_absolutization_is_identity_where_nothing_zooms(value)
-}
-
-/// Whether `value` computes to itself where nothing zooms it: a length in pixels, or a value whose
-/// absolutization is the identity.
-pub(crate) fn value_absolutization_is_identity_where_nothing_zooms(value: &StyleValueData) -> bool {
-    match value {
-        StyleValueData::Length { unit, .. } => *unit == px_length_unit(),
-        _ => {
-            value_absolutization_is_identity(value)
-                || crate::css::absolutize::color_function_is_canonical_legacy_rgb(value)
-        }
-    }
-}
-
-/// Properties with a dedicated computed-value rule in the native driver;
-/// everything else computes as plain absolutization.
-fn property_has_dedicated_compute_rule(property_id: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    matches!(
-        property_id,
-        prop::_WEBKIT_TEXT_STROKE_WIDTH
-            | prop::ANIMATION_NAME
-            | prop::BACKGROUND_ATTACHMENT
-            | prop::BACKGROUND_CLIP
-            | prop::BACKGROUND_ORIGIN
-            | prop::BACKGROUND_POSITION_X
-            | prop::BACKGROUND_POSITION_Y
-            | prop::BACKGROUND_REPEAT
-            | prop::BACKGROUND_SIZE
-            | prop::BORDER_BOTTOM_WIDTH
-            | prop::BORDER_LEFT_WIDTH
-            | prop::BORDER_RIGHT_WIDTH
-            | prop::BORDER_TOP_WIDTH
-            | prop::CONTAIN
-            | prop::OUTLINE_WIDTH
-            | prop::COLUMN_RULE_WIDTH
-            | prop::ROW_RULE_WIDTH
-            | prop::CORNER_BOTTOM_LEFT_SHAPE
-            | prop::CORNER_BOTTOM_RIGHT_SHAPE
-            | prop::CORNER_TOP_LEFT_SHAPE
-            | prop::CORNER_TOP_RIGHT_SHAPE
-            | prop::FONT_SIZE
-            | prop::FONT_STYLE
-            | prop::FONT_WEIGHT
-            | prop::FONT_WIDTH
-            | prop::FONT_FEATURE_SETTINGS
-            | prop::FONT_VARIATION_SETTINGS
-            | prop::LETTER_SPACING
-            | prop::WORD_SPACING
-            | prop::LINE_HEIGHT
-            | prop::MATH_DEPTH
-            | prop::POSITION_AREA
-            | prop::TRANSFORM_ORIGIN
-            | prop::ZOOM
-    )
 }
 
 /// Repeats a coordinated list to the background layer count. The outer option
@@ -2912,27 +1871,6 @@ pub const LONGHAND_DRIVE_PHASE_LINE_HEIGHT: u8 = 1;
 pub const LONGHAND_DRIVE_PHASE_COLOR_SCHEME: u8 = 2;
 pub const LONGHAND_DRIVE_PHASE_REMAINING: u8 = 3;
 
-/// The positions of line-height and color-scheme in the property computation order, which split it
-/// into the font, line-height, color-scheme and remaining phases.
-fn property_computation_phase_boundaries() -> (usize, usize) {
-    use crate::css::property_metadata::{property_computation_order, property_id as prop};
-
-    static PHASE_BOUNDARIES: OnceLock<(usize, usize)> = OnceLock::new();
-    let order = property_computation_order();
-    *PHASE_BOUNDARIES.get_or_init(|| {
-        let line_height = order
-            .iter()
-            .position(|&property_id| property_id == prop::LINE_HEIGHT)
-            .expect("line-height must be in the property computation order");
-        let color_scheme = order
-            .iter()
-            .position(|&property_id| property_id == prop::COLOR_SCHEME)
-            .expect("color-scheme must be in the property computation order");
-        assert_eq!(color_scheme, line_height + 1);
-        (line_height, color_scheme)
-    })
-}
-
 pub(crate) fn property_computation_order_for_phase(phase: u8) -> &'static [u16] {
     use crate::css::property_metadata::{property_computation_order, property_id as prop};
 
@@ -3029,25 +1967,6 @@ fn partial_drive_phase_order(phase: u8, words: &[u64]) -> SmallVec<[u16; 48]> {
     order
 }
 
-pub(crate) const LOGICAL_ALIAS_BIT: u8 = 1;
-pub(crate) const PHYSICAL_TO_LOGICAL_BIT: u8 = 2;
-
-pub(crate) fn table_row_bits(property_id: u16) -> u8 {
-    use crate::css::property_metadata::{
-        FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, longhand_is_logical_alias, property_is_in_logical_group,
-    };
-    if !(FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).contains(&property_id) {
-        return 0;
-    }
-    if longhand_is_logical_alias(property_id) {
-        LOGICAL_ALIAS_BIT
-    } else if property_is_in_logical_group(property_id) {
-        PHYSICAL_TO_LOGICAL_BIT
-    } else {
-        0
-    }
-}
-
 fn value_is_initial_or_unset(value: &StyleValueData) -> bool {
     match value {
         StyleValueData::Keyword { keyword } => *keyword == keyword::INITIAL || *keyword == keyword::UNSET,
@@ -3121,20 +2040,6 @@ fn store_computed_value(writer: &mut GroupValuesWriter<'_>, entry: ComputedStore
     writer.set_computed(entry.property_id, computed);
 }
 
-/// The background longhands whose lists are coordinated with the number of background-image layers when they compute.
-pub(crate) const BACKGROUND_LAYER_LONGHANDS: [u16; 7] = {
-    use crate::css::property_metadata::property_id as prop;
-    [
-        prop::BACKGROUND_ATTACHMENT,
-        prop::BACKGROUND_CLIP,
-        prop::BACKGROUND_ORIGIN,
-        prop::BACKGROUND_POSITION_X,
-        prop::BACKGROUND_POSITION_Y,
-        prop::BACKGROUND_REPEAT,
-        prop::BACKGROUND_SIZE,
-    ]
-};
-
 /// https://drafts.csswg.org/css-viewport/#zoom-property
 /// The used value of a computed zoom: a 0 value is treated as if it was 1.
 pub(crate) fn used_zoom(value: Option<&StyleValueData>) -> f64 {
@@ -3207,6 +2112,7 @@ impl DriveZoom {
             cap_height: metrics.cap_height * factor,
             zero_advance: metrics.zero_advance * factor,
             line_height: metrics.line_height * factor,
+            ideographic_advance: metrics.ideographic_advance * factor,
         };
         let mut context = *context;
         let own_zoom = self.own_zoom();
@@ -3474,23 +2380,16 @@ pub(crate) unsafe fn drive_property_computation(
         }
 
         let mut value: Option<&RetainedStyleValueData> = None;
-        let mut source_slot = -1;
-        let mut has_style_sheet_context = false;
+        let mut resource_slot = None;
         let mut external_dependencies = None;
         let winning_declaration = store.winning_declaration(cascaded_property_id);
         let has_winning_declaration = winning_declaration.is_some();
-        if let Some((
-            value_data,
-            important,
-            cascaded_source_slot,
-            cascaded_has_style_sheet_context,
-            cascaded_external_dependencies,
-        )) = winning_declaration
+        if let Some((value_data, important, cascaded_resource_slot, cascaded_external_dependencies)) =
+            winning_declaration
         {
             // An empty winning value cascades nothing, as no declaration would.
             value = Some(value_data).filter(|value| value.optional_data().is_some());
-            source_slot = i64::from(cascaded_source_slot);
-            has_style_sheet_context = cascaded_has_style_sheet_context;
+            resource_slot = cascaded_resource_slot;
             external_dependencies = Some(cascaded_external_dependencies);
             if important {
                 set_longhand_bit(&mut important_words, property_id);
@@ -3568,8 +2467,7 @@ pub(crate) unsafe fn drive_property_computation(
             decision.should_inherit && has_inheritance_parent
         };
         if inherit_fetch_attempted {
-            source_slot = -1;
-            has_style_sheet_context = false;
+            resource_slot = None;
             external_dependencies = None;
             let snapshot = highlight_parent_snapshot.or(snapshot).unwrap();
             set_longhand_bit(&mut inherited_words, property_id);
@@ -3592,8 +2490,7 @@ pub(crate) unsafe fn drive_property_computation(
             decision.use_initial_without_inherit
         };
         if use_initial {
-            source_slot = -1;
-            has_style_sheet_context = false;
+            resource_slot = None;
             external_dependencies = Some(initial_value_dependencies(property_id));
             value = Some(initial_value_handle(property_id));
             required_level = REQUIRES_COMPUTATION_NON_INHERITED;
@@ -3676,24 +2573,20 @@ pub(crate) unsafe fn drive_property_computation(
         let inheritance_dependent = external_dependencies.inheritance_dependent
             || value_depends_on_inherited_info_for_property(value_data, property_id);
 
-        let style_sheet_resource_context = if has_style_sheet_context && source_slot >= 0 {
-            style_sheet_resource_contexts
-                .get(source_slot as usize)
-                .filter(|context| context.has_value)
-                .map(|context| {
-                    let base_url = if context.base_url_length == 0 {
-                        &[][..]
-                    } else {
-                        unsafe { ak::slice_from_raw_parts(context.base_url, context.base_url_length) }
-                    };
-                    crate::css::absolutize::StyleSheetResourceContext {
-                        base_url,
-                        origin_clean: context.origin_clean,
-                    }
-                })
-        } else {
-            None
-        };
+        let style_sheet_resource_context = resource_slot
+            .and_then(|slot| style_sheet_resource_contexts.get(slot as usize))
+            .filter(|context| context.has_value)
+            .map(|context| {
+                let base_url = if context.base_url_length == 0 {
+                    &[][..]
+                } else {
+                    unsafe { ak::slice_from_raw_parts(context.base_url, context.base_url_length) }
+                };
+                crate::css::absolutize::StyleSheetResourceContext {
+                    base_url,
+                    origin_clean: context.origin_clean,
+                }
+            });
         // https://www.w3.org/TR/css-color-4/#resolving-other-colors
         // In the color property, the used value of currentcolor is the resolved inherited value.
         let current_color = (inherited_property_id == prop::COLOR).then(|| {
@@ -4223,6 +3116,28 @@ pub(crate) unsafe fn drive_property_computation(
                         NativeValue::Unchanged
                     }
                 }
+                // https://drafts.csswg.org/css-text-decor-4/#text-emphasis-style-property
+                // If only filled or open is specified, the shape keyword computes to circle in horizontal typographic
+                // modes and sesame in vertical typographic modes.
+                (_, prop::TEXT_EMPHASIS_STYLE) => match value_data {
+                    StyleValueData::Keyword {
+                        keyword: fill @ (keyword::FILLED | keyword::OPEN),
+                    } => {
+                        let is_vertical = computed_writing_mode
+                            .is_some_and(|mode| matches!(mode, writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR));
+                        let shape = RetainedStyleValueData::shared_keyword(if is_vertical {
+                            keyword::SESAME
+                        } else {
+                            keyword::CIRCLE
+                        });
+                        NativeValue::StyleValue(if *fill == keyword::FILLED {
+                            shape.clone().into_arc()
+                        } else {
+                            crate::css::parser::value_parser::open_text_emphasis_style(shape.data().clone())
+                        })
+                    }
+                    _ => NativeValue::Unchanged,
+                },
                 (_, prop::POSITION_AREA) => match compute_position_area(value_data) {
                     Some(value) => NativeValue::StyleValue(value),
                     None => NativeValue::Unchanged,
@@ -4599,130 +3514,6 @@ fn adjust_computed_box(
     for property_id in adjusted.cleared_flags {
         writer.clear_flags(property_id);
     }
-}
-
-/// Whether the engine computes a declared longhand's value directly: the longhand computes directly,
-/// and the value reads nothing beyond the element's own font and the document's metrics.
-pub(crate) fn value_computes_directly(
-    property_id: u16,
-    data: &StyleValueData,
-    prepared_dependencies: Option<ExternalValueDependencies>,
-) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    if !computes_directly(property_id) || computes_in_font_phases(property_id) {
-        return false;
-    }
-    // The background layer longhands coordinate with the number of background-image layers,
-    // which is the identity only where every one of them holds a single layer.
-    if matches!(data, StyleValueData::ValueList { values, .. } if values.as_slice().len() != 1)
-        && (property_id == prop::BACKGROUND_IMAGE || BACKGROUND_LAYER_LONGHANDS.contains(&property_id))
-    {
-        return false;
-    }
-    let Some(dependencies) = prepared_dependencies.or_else(|| try_external_value_dependencies(data)) else {
-        return false;
-    };
-    // A value that is not computationally independent, such as a font-relative length or one
-    // reading `currentcolor`, still computes directly: the context it absolutizes against is the
-    // element's own, with the font of its drive or, for an element declaring no font longhand, its
-    // parent's, and the table keeps its specified value for the groups as a drive's does.
-    // The color property's own `currentcolor` is the inherited color, which the drive resolves.
-    !((property_id == prop::COLOR && crate::css::style_value::value_depends_on_current_color(data))
-        || dependencies.uses_tree_counting_function
-        || dependencies.uses_random_function
-        || dependencies.needs_document_base_url
-        || dependencies.may_need_style_sheet_resource_context
-        || dependencies.container_relative_length_unit_mask != 0)
-}
-
-/// Whether a longhand computes in the font or line-height phase of a drive.
-pub(crate) fn computes_in_font_phases(property_id: u16) -> bool {
-    use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-    static FONT_PHASES: OnceLock<Box<[bool]>> = OnceLock::new();
-    let font_phases = FONT_PHASES.get_or_init(|| {
-        let mut font_phases =
-            vec![false; crate::css::property_metadata::NUMBER_OF_LONGHAND_PROPERTIES].into_boxed_slice();
-        // NB: The font phase also computes writing-mode first, but writing-mode belongs to the remaining
-        //     phase, so this reads the unmodified computation order up to color-scheme.
-        let (_, color_scheme) = property_computation_phase_boundaries();
-        for &property in &crate::css::property_metadata::property_computation_order()[..color_scheme] {
-            font_phases[usize::from(property - FIRST_LONGHAND_PROPERTY_ID)] = true;
-        }
-        font_phases
-    });
-    font_phases[usize::from(property_id - FIRST_LONGHAND_PROPERTY_ID)]
-}
-
-/// Whether the engine computes a declared longhand directly: its computed value is its specified
-/// value absolutized against the element's context, with nothing the longhand drive special-cases.
-pub(crate) fn computes_directly(property_id: u16) -> bool {
-    use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-    static DIRECT: OnceLock<Box<[bool]>> = OnceLock::new();
-    let direct = DIRECT.get_or_init(|| {
-        (0..crate::css::property_metadata::NUMBER_OF_LONGHAND_PROPERTIES)
-            .map(|index| longhand_computes_directly(FIRST_LONGHAND_PROPERTY_ID + index as u16))
-            .collect()
-    });
-    property_id
-        .checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-        .and_then(|index| direct.get(usize::from(index)))
-        .copied()
-        .unwrap_or(false)
-}
-
-fn longhand_computes_directly(property_id: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    // The background layer longhands coordinate with the number of background-image layers, which
-    // the direct computation checks for itself.
-    if property_id == prop::BACKGROUND_IMAGE || BACKGROUND_LAYER_LONGHANDS.contains(&property_id) {
-        return true;
-    }
-    // Direct computation snaps line widths and normalizes transform-origin keywords
-    // after resolving lengths.
-    if is_line_width(property_id) || property_id == prop::TRANSFORM_ORIGIN {
-        return true;
-    }
-    if property_has_dedicated_compute_rule(property_id) || computes_in_font_phases(property_id) {
-        return false;
-    }
-    !matches!(
-        property_id,
-        // The drive computes these with rules of their own.
-        prop::TEXT_EMPHASIS_POSITION
-            | prop::BORDER_SPACING
-            | prop::BORDER_SHAPE
-            | prop::OFFSET_ROTATE
-            | prop::ANIMATION_RANGE_START
-            | prop::ANIMATION_RANGE_END
-            | prop::TEXT_ALIGN_LAST
-            | prop::COLOR_SCHEME
-            | prop::MATH_STYLE
-            // The logical mapping of the element's own declarations reads these.
-            | prop::DIRECTION
-            | prop::WRITING_MODE
-    )
-}
-
-/// Whether `property_id` computes as a width snapped as a border width, which the device pixel
-/// ratio decides: a border, outline or column rule width, or a logical alias of one.
-pub(crate) fn property_snaps_as_border_width(property_id: u16) -> bool {
-    is_line_width(property_id)
-        || (table_row_bits(property_id) & LOGICAL_ALIAS_BIT != 0
-            && is_line_width(map_logical_alias_to_physical(property_id, 0, 0)))
-}
-
-fn is_line_width(property_id: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    matches!(
-        property_id,
-        prop::BORDER_TOP_WIDTH
-            | prop::BORDER_RIGHT_WIDTH
-            | prop::BORDER_BOTTOM_WIDTH
-            | prop::BORDER_LEFT_WIDTH
-            | prop::OUTLINE_WIDTH
-            | prop::COLUMN_RULE_WIDTH
-            | prop::ROW_RULE_WIDTH
-    )
 }
 
 /// The engine: what a thread absolutized each computationally independent value to, and whether that
@@ -5821,8 +4612,9 @@ pub extern "C" fn rust_animation_values_declare_timelines(
         || is_declared(&values.timeline_scope)
 }
 
-/// Whether a parsed `view-timeline-inset` value has a length in a unit that is not absolute.
-pub(crate) fn view_timeline_inset_has_relative_length(value: &StyleValueData) -> bool {
+/// Whether a parsed style value, such as a `view-timeline-inset` or an `animation-range-start` value, has a length in a
+/// unit that is not absolute.
+pub(crate) fn style_value_has_relative_length(value: &StyleValueData) -> bool {
     let is_absolute = |unit: u8| {
         matches!(
             length_unit_kinds().get(unit as usize),
@@ -6028,7 +4820,7 @@ fn in_display_none_subtree_for_animations(
             .or_else(|| style_engine.parent_or_shadow_host(node)),
         false => Some(node),
     };
-    start.is_some_and(|start| style_engine.has_inclusive_ancestor_with_display_none_ignoring_animations(start))
+    start.is_some_and(|start| style_engine.has_inclusive_ancestor_hidden_by_display_none(start))
 }
 
 /// The animation plan the record an element or pseudo-element holds decides, where applying it
@@ -6300,6 +5092,7 @@ pub(crate) fn display_of(value: &RetainedStyleValueData) -> FfiDisplay {
 unsafe fn create_document_style_record(
     defaults: &crate::css::computed_values::DefaultGroups,
     input: &FfiDocumentLonghandInput,
+    length: &FfiLengthResolutionContext,
 ) -> crate::css::style::pipeline::Record {
     let store = CascadedPropertyStore::new();
     let environment = FfiStyleComputationEnvironment {
@@ -6367,8 +5160,7 @@ unsafe fn create_document_style_record(
             LONGHAND_DRIVE_PHASE_COLOR_SCHEME,
             LONGHAND_DRIVE_PHASE_REMAINING,
         ] {
-            let length_resolution_context =
-                (phase != LONGHAND_DRIVE_PHASE_COLOR_SCHEME).then_some(&input.length_resolution_context);
+            let length_resolution_context = (phase != LONGHAND_DRIVE_PHASE_COLOR_SCHEME).then_some(length);
             unsafe {
                 drive_property_computation(
                     &mut writer,
@@ -6428,10 +5220,14 @@ pub unsafe extern "C" fn rust_intern_document_style(
 ) -> u64 {
     crate::css::style::engine_calls::with_engine(read, host, |engine| {
         // SAFETY: Guaranteed by the caller.
-        let record = unsafe { create_document_style_record(engine.default_groups(), input) };
+        let length = FfiLengthResolutionContext::outside_an_element(FfiViewportSize {
+            width: input.viewport_width,
+            height: input.viewport_height,
+        });
+        let record = unsafe { create_document_style_record(engine.default_groups(), input, &length) };
         let node = crate::css::style::tree::StyleNodeID::from_raw(document_node)
             .expect("a document whose layout is updated has a style node");
-        crate::css::style::bridge::intern_document_style(engine, &record, node, &input.length_resolution_context)
+        crate::css::style::bridge::intern_document_style(engine, &record, node, &length)
     })
 }
 
@@ -6738,26 +5534,6 @@ impl FfiHostAnimationSampleResult {
     }
 }
 
-pub(crate) fn animation_length_resolution_context(
-    context: &FfiLengthResolutionContext,
-) -> crate::css::animation::FfiAnimationLengthResolutionContext {
-    let font_metrics = |metrics: &FfiFontMetrics| crate::css::animation::FfiAnimationFontMetrics {
-        font_size: metrics.font_size,
-        x_height: metrics.x_height,
-        cap_height: metrics.cap_height,
-        zero_advance: metrics.zero_advance,
-        line_height: metrics.line_height,
-    };
-    crate::css::animation::FfiAnimationLengthResolutionContext {
-        viewport_width: context.viewport_width,
-        viewport_height: context.viewport_height,
-        font_metrics: font_metrics(&context.font_metrics),
-        root_font_metrics: font_metrics(&context.root_font_metrics),
-        font_metrics_depend_on_viewport_metrics: context.font_metrics_depend_on_viewport_metrics,
-        root_font_metrics_depend_on_viewport_metrics: context.root_font_metrics_depend_on_viewport_metrics,
-    }
-}
-
 /// One effect the host samples: its description, and the timing the host samples it with, from which the engine
 /// computes how far along it is on the scale the host keys keyframes by.
 pub(crate) struct HostSampledEffect {
@@ -6822,10 +5598,7 @@ impl AnimationSampleInput<'_> {
                 None,
             ),
             current_color: Some(&self.current_color),
-            has_length_resolution_context: length_resolution_context.is_some(),
-            length_resolution_context: length_resolution_context
-                .map(animation_length_resolution_context)
-                .unwrap_or_default(),
+            length_resolution_context: length_resolution_context.copied(),
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -7057,6 +5830,7 @@ pub unsafe extern "C" fn rust_compute_css_keyframe_values(
         environment.sibling_index = sibling_position.map_or(0, |(_, index)| u64::from(index));
         environment.random_base_values = random_base_values.as_ptr();
         environment.random_base_value_count = random_base_values.len();
+        environment.root_effective_zoom = engine.root_effective_zoom();
         compute_animation_keyframe_longhands(
             sample.longhands,
             engine,
@@ -7721,6 +6495,7 @@ fn finish_animation_sample(
     environment.sibling_index = sibling_position.map_or(0, |(_, index)| u64::from(index));
     environment.random_base_values = random_base_values.as_ptr();
     environment.random_base_value_count = random_base_values.len();
+    environment.root_effective_zoom = engine.root_effective_zoom();
 
     let registry = engine.custom_property_registry();
     let finalization = crate::css::custom_properties::CustomPropertyFinalization {
@@ -8083,105 +6858,10 @@ fn property_affects_font_metrics(property_id: u16) -> bool {
         || property_id == crate::css::property_metadata::property_id::LINE_HEIGHT
 }
 
-pub(crate) fn value_is_css_wide_keyword(value: &StyleValueData) -> bool {
-    match value {
-        StyleValueData::Keyword { keyword } => matches!(
-            *keyword,
-            keyword::INHERIT
-                | keyword::INITIAL
-                | keyword::UNSET
-                | keyword::REVERT
-                | keyword::REVERT_LAYER
-                | keyword::REVERT_RULE
-        ),
-        _ => false,
-    }
-}
-
-/// The expansion recursion over shared Rust value data. `has_style_sheet_context`
-/// follows boundary values through CSS-wide propagation, while nested shorthand
-/// values have no facade-local resource context.
-pub(crate) fn expand_shorthands_with<Sink>(
-    property_id: u16,
-    data: &RetainedStyleValueData,
-    has_style_sheet_context: bool,
-    sink: &mut Sink,
-) where
-    Sink: FnMut(u16, &RetainedStyleValueData, bool),
-{
-    let value = data.data();
-    let is_shorthand = property_is_shorthand(property_id);
-
-    if is_shorthand
-        && matches!(
-            value,
-            StyleValueData::Unresolved { .. } | StyleValueData::PendingSubstitution { .. }
-        )
-    {
-        // If a shorthand property contains an arbitrary substitution function in its value, the
-        // longhand properties it's associated with must instead be filled in with a special,
-        // unobservable-to-authors pending-substitution value that indicates the shorthand
-        // contains an arbitrary substitution function, and thus the longhand's value can't be
-        // determined until after substituted.
-        // https://drafts.csswg.org/css-values-5/#pending-substitution-value
-        // Ensure we keep the longhand around until it can be resolved.
-        sink(property_id, data, has_style_sheet_context);
-        let pending = RetainedStyleValueData::from_arc(StyleValueArc::new(StyleValueData::PendingSubstitution {
-            original_shorthand: property_id,
-            original_shorthand_value: data.clone(),
-        }));
-        for &longhand in longhands_for_shorthand(property_id) {
-            expand_shorthands_with(longhand, &pending, has_style_sheet_context, sink);
-        }
-        return;
-    }
-
-    if let StyleValueData::Shorthand(shorthand_payload) = value {
-        let ShorthandPayload {
-            sub_properties, values, ..
-        } = &**shorthand_payload;
-        for (&sub_property, sub_value) in sub_properties.as_slice().iter().zip(values.as_slice()) {
-            expand_shorthands_with(sub_property, sub_value, false, sink);
-        }
-        return;
-    }
-
-    if is_shorthand {
-        // ShorthandStyleValue was handled already, as were unresolved shorthands. That means the
-        // only values we should see are the CSS-wide keywords, or the guaranteed-invalid value.
-        // Both should be applied to our longhand properties. We do not directly set the longhand
-        // because the longhands might have longhands of their own.
-        assert!(value_is_css_wide_keyword(value) || matches!(value, StyleValueData::GuaranteedInvalid));
-        for &longhand in longhands_for_shorthand(property_id) {
-            expand_shorthands_with(longhand, data, has_style_sheet_context, sink);
-        }
-        return;
-    }
-
-    sink(property_id, data, has_style_sheet_context);
-}
-
 mod adjustments;
 mod working_set;
 pub(crate) use adjustments::*;
 pub use working_set::AnimationWorkingSet;
-
-/// The value of `property` the element whose style is `record` reads, with what `overlay` composes over it where
-/// `with_animations` asks for that, and which source it is.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_record_effective_value(
-    record: &crate::css::style::pipeline::Record,
-    overlay: Option<&AnimatedOverlay>,
-    property: u16,
-    with_animations: bool,
-) -> crate::css::computed_longhand_table::FfiEffectiveLonghandValue {
-    let longhands = crate::css::style::ViewLonghands::of_record(record);
-    let (value, source) = longhands.effective_value_and_source(overlay, property, with_animations);
-    crate::css::computed_longhand_table::FfiEffectiveLonghandValue {
-        value: value.pointer().cast(),
-        source,
-    }
-}
 
 /// The computed value of `property` that the style `record` holds, or null, borrowed while the
 /// record lives.
@@ -8223,8 +6903,7 @@ pub extern "C" fn rust_style_record_importance_bits(record: &crate::css::style::
 }
 
 /// Computes the font-weight property from its absolutized value.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_compute_font_weight(
+pub(crate) fn rust_compute_font_weight(
     absolutized_value: &StyleValueData,
     inherited_font_weight: f64,
 ) -> FfiComputedNumber {

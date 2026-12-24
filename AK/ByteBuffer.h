@@ -20,7 +20,7 @@ namespace Detail {
 template<size_t inline_capacity>
 class ByteBuffer {
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     ByteBuffer() = default;
 
@@ -371,7 +371,7 @@ private:
         auto* new_buffer = static_cast<u8*>(kmalloc(HeapPartition::Buffer, new_capacity));
         if (!new_buffer)
             return Error::from_errno(ENOMEM);
-        new_capacity = kmalloc_usable_size(new_buffer);
+        new_capacity = kmalloc_usable_size(new_buffer, new_capacity);
 
         if (m_inline) {
             __builtin_memcpy(new_buffer, data(), m_size);

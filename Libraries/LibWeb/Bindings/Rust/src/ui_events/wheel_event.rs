@@ -7,7 +7,6 @@
 
 //! WheelEvent, https://w3c.github.io/uievents/#interface-wheelevent
 
-use core::ffi::c_void;
 use core::mem::offset_of;
 
 use ak::Utf16String;
@@ -15,12 +14,12 @@ use libjs_rust::api::{Trace, Vm};
 use libweb_rust::dom::direct_getters::{Field, FieldKind};
 use libweb_rust::dom::event::EventKind;
 
-use super::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
-use super::ui_event::{UIEvent, UIEventData};
+use super::mouse_event::{MouseEvent, MouseEventInit};
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInterface;
+use crate::dom::event::inherits_event;
 
 /// https://w3c.github.io/uievents/#dom-wheelevent-dom_delta_pixel
 const DOM_DELTA_PIXEL: u32 = 0;
@@ -55,13 +54,7 @@ pub(crate) struct WheelEvent {
     wheel_delta_y: i32,
 }
 
-impl Inherits<MouseEvent> for WheelEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, mouse_event) == 0;
-
-    fn parent(&self) -> &MouseEvent {
-        &self.mouse_event
-    }
-}
+inherits_event!(WheelEvent, MouseEvent, mouse_event);
 
 impl Wrappable for WheelEvent {}
 
@@ -126,6 +119,25 @@ impl WheelEvent {
         })
     }
 
+    /// A wheel event with deltas in pixels.
+    pub(super) fn create_for_pixel_deltas(
+        vm: &Vm,
+        mouse_event: MouseEvent,
+        (delta_x, delta_y): (f64, f64),
+        (wheel_tick_120ths_x, wheel_tick_120ths_y): (f64, f64),
+    ) -> Ref<Self> {
+        Self::create(
+            vm,
+            mouse_event,
+            delta_x,
+            delta_y,
+            0.0,
+            DOM_DELTA_PIXEL,
+            legacy_wheel_delta_from_wheel_tick_120ths(wheel_tick_120ths_x),
+            legacy_wheel_delta_from_wheel_tick_120ths(wheel_tick_120ths_y),
+        )
+    }
+
     pub(crate) fn construct(
         cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
@@ -177,32 +189,4 @@ impl WheelEvent {
             self.wheel_delta_x
         })
     }
-}
-
-/// The deltas are in pixels.
-///
-/// # Safety
-///
-/// The type and the view of `event` must be live.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_ui_events_create_wheel_event(
-    event: &UIEventData,
-    mouse_data: &MouseEventData,
-    delta_x: f64,
-    delta_y: f64,
-    wheel_tick_120ths_x: f64,
-    wheel_tick_120ths_y: f64,
-) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let ui_event = unsafe { UIEvent::from_data::<WheelEvent>(EventKind::MouseEvent, event) };
-    cell_into_abi(WheelEvent::create(
-        Vm::of_this_thread(),
-        MouseEvent::new(ui_event, *mouse_data),
-        delta_x,
-        delta_y,
-        0.0,
-        DOM_DELTA_PIXEL,
-        legacy_wheel_delta_from_wheel_tick_120ths(wheel_tick_120ths_x),
-        legacy_wheel_delta_from_wheel_tick_120ths(wheel_tick_120ths_y),
-    ))
 }

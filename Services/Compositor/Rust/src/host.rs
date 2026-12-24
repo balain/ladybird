@@ -79,9 +79,8 @@ pub enum ContextTimer {
     CaretBlink,
     BackingStoreShrink,
     SurplusStoreRetirement,
-    HiddenStoreRetirement,
-    HiddenLastStoreRetirement,
-    HiddenTileDrop,
+    HiddenSurfaceRelease,
+    HiddenPurgeableTileDrop,
     SpareTileEviction,
     TileRasterScratchSurfaceRelease,
     RasterScaleOfZoomSettles,
@@ -100,6 +99,10 @@ pub enum Timer {
     /// Has the remote layer show nothing where the context it was given to show has not presented a frame yet.
     RemoteLayerAwaitsFrame(u64),
     CanvasesComeToRest,
+    CanvasFrameIsDueForCapture,
+    UnpaintedVideoSinksAreDueForUpdate,
+    /// A still image is decoded that waited to be, or lets go of its pixels.
+    StillImagesAreDue,
 }
 
 // The host knows a timer by a number of its own, which stays the same for as long as the timer exists.
@@ -199,6 +202,17 @@ pub struct FfiCompositorCoreHost {
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiOverlayLabel<'_>),
     ),
+    /// Has the host look, on a later turn, for screenshots that no longer wait for what they draw.
+    pub screenshots_may_be_ready: unsafe extern "C" fn(*mut c_void),
+    /// Arguments: the client, the id of a still image it registered, and the reduction to decode the image at. The host tells
+    /// the core on a later turn how that went. It answers false if it has yet to get a channel to the client's image decoder,
+    /// and tells the core once it has one.
+    pub decode_still_image: unsafe extern "C" fn(*mut c_void, u64, u64, u8) -> bool,
+    /// Arguments: the client, and the id of a still image. The core hears nothing more of the decode it asked for.
+    pub cancel_decode_of_still_image: unsafe extern "C" fn(*mut c_void, u64, u64),
+    pub drop_pixels_of_still_image: unsafe extern "C" fn(*mut c_void, u64, u64),
+    /// Has the host look, on a later turn, for animated images that it can go on with, or that need more detail.
+    pub animated_images_came_into_view: unsafe extern "C" fn(*mut c_void),
 }
 
 type PostEncodedMessage = unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>);
@@ -331,6 +345,32 @@ impl Host {
 
     pub fn timer_of_number(&self, number: u64) -> Option<Timer> {
         self.timer_numbers.borrow().timer_of_number.get(&number).copied()
+    }
+
+    pub fn screenshots_may_be_ready(&self) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.screenshots_may_be_ready)(self.ffi.host) };
+    }
+
+    #[must_use]
+    pub fn decode_still_image(&self, client_id: WebContentClientId, id: u64, reduction_denominator: u8) -> bool {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.decode_still_image)(self.ffi.host, client_id.0, id, reduction_denominator) }
+    }
+
+    pub fn cancel_decode_of_still_image(&self, client_id: WebContentClientId, id: u64) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.cancel_decode_of_still_image)(self.ffi.host, client_id.0, id) };
+    }
+
+    pub fn drop_pixels_of_still_image(&self, client_id: WebContentClientId, id: u64) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.drop_pixels_of_still_image)(self.ffi.host, client_id.0, id) };
+    }
+
+    pub fn animated_images_came_into_view(&self) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.animated_images_came_into_view)(self.ffi.host) };
     }
 
     pub fn overlay_label_shaper(&self, context_id: CompositorContextId) -> ContextOverlayLabelShaper<'_> {

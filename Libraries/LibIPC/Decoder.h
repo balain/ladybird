@@ -151,6 +151,9 @@ template<>
 ErrorOr<URL::Origin> decode(Decoder&);
 
 template<>
+ErrorOr<URL::Origin::Tuple> decode(Decoder&);
+
+template<>
 ErrorOr<URL::Host> decode(Decoder&);
 
 template<>
@@ -242,6 +245,12 @@ ErrorOr<T> decode(Decoder& decoder)
     if (auto has_value = TRY(decoder.decode<bool>()); !has_value)
         return T {};
     return T { TRY(decoder.decode<typename T::ValueType>()) };
+}
+
+template<Concepts::ChannelEnd T>
+ErrorOr<T> decode(Decoder& decoder)
+{
+    return T { TRY(decoder.decode<typename T::Handle>()) };
 }
 
 namespace Detail {

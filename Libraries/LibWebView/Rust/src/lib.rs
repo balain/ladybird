@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -18,6 +22,7 @@ pub mod authenticator_ffi;
 pub mod cbor;
 pub mod ceremony;
 pub mod client_data;
+pub mod display_capture;
 pub mod ffi_bytes;
 pub mod flow;
 pub mod hybrid;

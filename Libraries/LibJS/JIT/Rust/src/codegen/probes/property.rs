@@ -133,7 +133,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Finds the cache entry for the object's shape and, for keyed accesses, the key.
-    /// Keyed loads and stores handle only own or missing properties here.
     pub(super) fn probe_cache_entry(
         &mut self,
         registers: &CacheRegisters,
@@ -144,7 +143,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     ) -> Result<(), CompileFailure> {
         let layout = self.runtime.layout;
         let scratch = self.pinned.scratch;
-        let CacheRegisters { object, shape, entry } = *registers;
+        let &CacheRegisters { object, shape, entry } = registers;
         let found = self.masm.new_label();
         self.property_cache_address(entry, executable, cache_index)?;
         self.masm.load64(entry, &Address::new(entry, 0));
@@ -189,15 +188,40 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_megamorphic_cache_lookup(shape, entry, key, found, miss);
         self.masm.bind(found);
         self.branch_unless_dictionary_generation_matches(shape, entry, miss);
-        if let MegamorphicKey::Keyed { .. } = key {
-            self.masm.branch64_memory_imm(
-                Condition::NotEqual,
-                &Address::new(entry, layout.property_lookup_cache_entry_prototype as i32),
-                0,
-                miss,
-            );
-        }
         Ok(())
+    }
+
+    /// Branches to `miss` if the cache entry in `entry` is for a property of
+    /// a prototype.
+    pub(super) fn branch_if_inherited_entry(&mut self, entry: Gpr, miss: Label) {
+        self.masm.branch64_memory_imm(
+            Condition::NotEqual,
+            &Address::new(entry, self.runtime.layout.property_lookup_cache_entry_prototype as i32),
+            0,
+            miss,
+        );
+    }
+
+    /// For a keyed get whose cache entry for the shape of the receiver is for
+    /// a property of a prototype: branches to `miss` unless the prototype
+    /// chain is unchanged (its validity is at `validity`), and puts the
+    /// prototype (at `prototype`) in `object`. The entry applies to every
+    /// object of the shape: objects that answer for some keys before their
+    /// prototype chain does, like typed arrays, share shapes only with
+    /// objects of their own class (see the NB at the root shapes of
+    /// `Intrinsics`). Clobbers `shape` and the scratch register.
+    pub(super) fn load_keyed_prototype_holder(
+        &mut self,
+        object: Gpr,
+        shape: Gpr,
+        validity: &Address,
+        prototype: &Address,
+        miss: Label,
+    ) {
+        self.masm.load64(shape, validity);
+        self.masm.branch_test64(Condition::Zero, shape, u64::MAX, miss);
+        self.branch_unless_prototype_chain_valid(shape, miss);
+        self.masm.load64(object, prototype);
     }
 
     /// Branches to `miss` unless the dictionary generation of the shape in
@@ -316,17 +340,61 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(cacheable);
     }
 
+    /// Checks the value a property probe found for the receiver in `base`,
+    /// in `output`: a data value is the result, and so is an accessor whose
+    /// getter is one of the raw native functions of `native_getters` (see
+    /// `Op::ProbePropertyCache`) where the receiver is an object. For a
+    /// direct getter the output then is the field it reads, and for the
+    /// others the accessor, whose calls the graph makes. Other accessors
+    /// jump to `fail`. Results jump to `done` or fall through. Clobbers the
+    /// cache registers.
+    pub(in crate::codegen) fn emit_native_getter_dispatch(
+        &mut self,
+        base: Gpr,
+        registers: &CacheRegisters,
+        output: Gpr,
+        native_getters: &[(CellId, Option<&DirectGetter>)],
+        done: Label,
+        fail: Label,
+    ) {
+        let &CacheRegisters { object, shape, entry } = registers;
+        let scratch = self.pinned.scratch;
+        if native_getters.is_empty() {
+            self.branch_on_tag(Condition::Equal, output, value::ACCESSOR_TAG, scratch, fail);
+            return;
+        }
+        self.branch_on_tag(Condition::NotEqual, output, value::ACCESSOR_TAG, scratch, done);
+        self.emit_unbox_cell(entry, output);
+        self.unbox_object_or_branch(object, base, fail);
+        let getter = Address::new(entry, self.runtime.offsets.accessor_getter as i32);
+        for (index, &(function, descriptor)) in native_getters.iter().enumerate() {
+            let last = index + 1 == native_getters.len();
+            let next = if last { fail } else { self.masm.new_label() };
+            self.masm
+                .branch32_memory_cell(Condition::NotEqual, &getter, function.compressed(), next);
+            // NB: The graph calls the other getters with the accessor in the output, which it checks again.
+            if let Some(descriptor) = descriptor {
+                self.emit_boxed_getter(object, descriptor, shape, output, fail);
+            }
+            if !last {
+                self.masm.jump(done);
+                self.masm.bind(next);
+            }
+        }
+    }
+
     /// A `ProbePropertyCache` node looks up the shape of the object (or the
     /// prototype of a string, number or boolean) and returns a data property,
-    /// a direct getter result or `undefined` for an absent property. The
-    /// runtime probes the entries out of line if the inline probe misses.
+    /// a direct getter result, the accessor of another native getter (which
+    /// the graph calls) or `undefined` for an absent property. The runtime
+    /// probes the entries out of line if the inline probe misses.
     pub(in crate::codegen) fn emit_probe_property_cache(
         &mut self,
         node: NodeId,
         executable: u32,
         cache_index: u32,
         property: u32,
-        direct_getters: &[(CellId, &DirectGetter)],
+        native_getters: &[(CellId, Option<&DirectGetter>)],
     ) -> Result<(), CompileFailure> {
         let output = self.output(node);
         let scratch = self.pinned.scratch;
@@ -402,14 +470,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm64(output, value::UNDEFINED);
         self.masm.jump(done);
 
-        // Properties found in a prototype need its chain to be unchanged.
+        // Properties found in a prototype need its chain to be unchanged. An
+        // entry of the chain without a prototype is for the value an accessor
+        // of the chain keeps on the object.
         self.masm.bind(present);
         let own = self.masm.new_label();
-        self.masm.load64(
-            scratch,
-            &Address::new(entry, layout.property_lookup_cache_entry_prototype as i32),
+        self.masm.branch32_memory_imm(
+            Condition::NotEqual,
+            &Address::new(entry, layout.property_lookup_cache_entry_type as i32),
+            layout.property_lookup_cache_entry_type_get_property_in_prototype_chain as i32,
+            own,
         );
-        self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, own);
         self.masm.load64(
             shape,
             &Address::new(
@@ -419,6 +490,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm.branch_test64(Condition::Zero, shape, u64::MAX, probe);
         self.branch_unless_prototype_chain_valid(shape, probe);
+        self.masm.load64(
+            scratch,
+            &Address::new(entry, layout.property_lookup_cache_entry_prototype as i32),
+        );
+        self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, own);
         self.masm.move64(object, scratch);
         self.masm.bind(own);
 
@@ -429,25 +505,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // Its holder may be a prototype, so check the getter on the original receiver.
         let loaded = self.masm.new_label();
         self.masm.bind(loaded);
-        if direct_getters.is_empty() {
-            self.branch_on_tag(Condition::Equal, output, value::ACCESSOR_TAG, scratch, fail);
-        } else {
-            self.branch_on_tag(Condition::NotEqual, output, value::ACCESSOR_TAG, scratch, done);
-            self.emit_unbox_cell(entry, output);
-            self.unbox_object_or_branch(object, base, fail);
-            let getter = Address::new(entry, self.runtime.offsets.accessor_getter as i32);
-            for (index, &(function, descriptor)) in direct_getters.iter().enumerate() {
-                let last = index + 1 == direct_getters.len();
-                let next = if last { fail } else { self.masm.new_label() };
-                self.masm
-                    .branch32_memory_cell(Condition::NotEqual, &getter, function.compressed(), next);
-                self.emit_boxed_getter(object, descriptor, shape, output, fail);
-                if !last {
-                    self.masm.jump(done);
-                    self.masm.bind(next);
-                }
-            }
-        }
+        self.emit_native_getter_dispatch(base, &registers, output, native_getters, done, fail);
         if let (Some(name), Some(vm_cache)) = (vm_cache_name, vm_cache) {
             self.deferred_vm_cache_probes.push(DeferredVmCacheProbe {
                 node,
@@ -497,7 +555,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         done: Label,
         miss: Label,
     ) {
-        let CacheRegisters { object, shape, entry } = *registers;
+        let &CacheRegisters { object, shape, entry } = registers;
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         if layout.keyed_lookup_cache_entries == 0
@@ -650,7 +708,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let property = self.cached_property_address(&registers, object);
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, probe);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(stored);
         self.masm.bind(no_data_write);
         self.masm.branch32_memory_imm(
@@ -721,7 +779,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let offsets = self.runtime.offsets;
-        let CacheRegisters { object, shape, entry } = *registers;
+        let &CacheRegisters { object, shape, entry } = registers;
 
         self.masm.branch32_memory_imm(
             Condition::NotEqual,
@@ -781,10 +839,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
 
         self.masm.bind(has_room);
-        self.emit_store_compressed_cell(&Address::new(object, offsets.object_shape as i32), shape, shape);
+        let shape_field = Address::new(object, offsets.object_shape as i32);
+        self.emit_store_compressed_cell(&shape_field, shape, shape);
+        self.dirty_card(&shape_field);
         self.masm.load32(scratch, &Address::new(entry, fields.property_offset));
-        self.masm
-            .store64(&Address::indexed(storage, scratch, Scale::Eight, 0), source);
+        self.store_value_in_cell(&Address::indexed(storage, scratch, Scale::Eight, 0), source);
     }
 
     /// Where an entry of a property lookup cache keeps the parts of an
@@ -880,7 +939,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         let arguments = M::ARGUMENT_GPRS;
         let saved = slow_path_saved_registers::<M>().iter().collect::<RegisterList<_>>();
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
         let base = self.input(node, 0);
         if base != arguments[1] {
             self.masm.move64(arguments[1], base);
@@ -889,7 +948,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm64(arguments[3], name);
         self.masm.move64(arguments[0], self.pinned.vm);
         self.masm.call_absolute(self.runtime.remember_vm_cache_get);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(done);
         Ok(())
     }
@@ -932,7 +991,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             saved = saved.without(output);
         }
         let saved = saved.iter().collect::<RegisterList<_>>();
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
 
         let hit = self.masm.new_label();
         let base = self.input(node, 0);
@@ -1000,10 +1059,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
 
         // A miss restores the registers and takes the slow path.
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(slow);
         self.masm.bind(hit);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(resume);
         Ok(())
     }

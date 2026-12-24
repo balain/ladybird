@@ -6,7 +6,10 @@
 
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
+#include <Hub/HubCalls.h>
+#include <Hub/HubRustFFI.h>
 #include <Hub/View.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 
@@ -31,7 +34,7 @@ private:
         TRY(check_installed_backing_stores(backing_stores));
         track_installed_backing_stores(bitmap_ids);
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_install_backing_stores(m_view.view_id(), m_view.page().id().value(), move(bitmap_ids), move(backing_stores));
+            ui->send<Messages::HubClient::ViewInstallBackingStores>(m_view.view_id(), m_view.page().id().value(), move(bitmap_ids), move(backing_stores));
         m_view.did_install_backing_stores_in_ui();
         return {};
     }
@@ -41,7 +44,7 @@ private:
         TRY(check_added_backing_stores(backing_stores));
         track_added_backing_stores(bitmap_ids);
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_add_backing_stores(m_view.view_id(), move(bitmap_ids), move(backing_stores));
+            ui->send<Messages::HubClient::ViewAddBackingStores>(m_view.view_id(), move(bitmap_ids), move(backing_stores));
         return {};
     }
 
@@ -53,7 +56,7 @@ private:
         if (auto* ui = ConnectionFromUI::the()) {
             Vector<i32> retired_bitmap_ids;
             retired_bitmap_ids.append(bitmap_ids.data(), bitmap_ids.size());
-            ui->async_view_retire_backing_stores(m_view.view_id(), move(retired_bitmap_ids));
+            ui->send<Messages::HubClient::ViewRetireBackingStores>(m_view.view_id(), move(retired_bitmap_ids));
         }
     }
 
@@ -67,7 +70,7 @@ private:
         }
         auto result = PageBackingStores::present(bitmap_id, size, device_pixel_ratio);
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_present_backing_store(m_view.view_id(), m_view.page().id().value(), bitmap_id, size, device_pixel_ratio);
+            ui->send<Messages::HubClient::ViewPresentBackingStore>(m_view.view_id(), m_view.page().id().value(), bitmap_id, size, device_pixel_ratio);
         return result;
     }
 
@@ -75,21 +78,21 @@ private:
     {
         PageBackingStores::keep_front_as_backup();
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_keep_front_backing_store_as_backup(m_view.view_id());
+            ui->send<Messages::HubClient::ViewKeepFrontBackingStoreAsBackup>(m_view.view_id());
     }
 
     virtual void clear_backup() override
     {
         PageBackingStores::clear_backup();
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_clear_backup_backing_store(m_view.view_id());
+            ui->send<Messages::HubClient::ViewClearBackupBackingStore>(m_view.view_id());
     }
 
     virtual void clear() override
     {
         PageBackingStores::clear();
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_clear_backing_stores(m_view.view_id());
+            ui->send<Messages::HubClient::ViewClearBackingStores>(m_view.view_id());
     }
 
     View& m_view;
@@ -179,35 +182,34 @@ void View::set_screen_rects(ScreenRects screen_rects)
     update_screen_rects();
 }
 
-void View::did_get_answer(u64 answer_id, bool answer)
+void View::did_unregister_view_id()
 {
-    if (auto on_answer = m_pending_answers.take(answer_id); on_answer.has_value())
-        (*on_answer)(answer);
-}
-
-void View::did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutcome outcome)
-{
-    if (auto on_answer = m_pending_permission_answers.take(answer_id); on_answer.has_value())
-        (*on_answer)(outcome);
-}
-
-void View::did_get_passkey_choice(u64 answer_id, Optional<u32> index)
-{
-    if (auto on_choice = m_pending_passkey_choices.take(answer_id); on_choice.has_value())
-        (*on_choice)(index);
-}
-
-void View::did_get_pin(u64 answer_id, Optional<String> pin)
-{
-    if (auto on_pin = m_pending_pins.take(answer_id); on_pin.has_value())
-        (*on_pin)(move(pin));
+    FFI::hub_did_close_browsing_context(&Application::the().browser(), view_id());
 }
 
 // NB: The UI may keep the tab, such as when the user sees it after all. It then stays as it is.
 void View::did_request_discard()
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_discard(view_id());
+        ui->send<Messages::HubClient::ViewDiscard>(view_id());
+}
+
+// A newer dialog or picker of the view took the place of the one that this is the reply for.
+template<typename T>
+static bool was_superseded(IPC::ReplyOr<T> const& reply)
+{
+    return reply.is_error() && reply.error() == IPC::ReplyError::Cancelled;
+}
+
+template<typename Event>
+static auto forward_event(View& view)
+{
+    return [&view](auto const&... arguments) {
+        if (auto* ui = ConnectionFromUI::the()) {
+            view.push_state_to_ui();
+            ui->send<Event>(view.view_id(), arguments...);
+        }
+    };
 }
 
 void View::forward_callbacks_to_ui(bool is_tab)
@@ -218,14 +220,14 @@ void View::forward_callbacks_to_ui(bool is_tab)
             Vector<URL::URL> redirect_sources;
             if (favicon.has_value())
                 redirect_sources = traversable().active_document().favicon_redirect_sources();
-            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url.copy(), move(redirect_sources));
+            ui->send<Messages::HubClient::ViewFaviconChange>(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url.copy(), move(redirect_sources));
         }
     };
 
 #if defined(AK_OS_MACOS)
     on_request_dictionary_lookup = [this](WebView::DictionaryLookup const& lookup, Gfx::IntPoint position) {
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_request_dictionary_lookup(view_id(), lookup, position);
+            ui->send<Messages::HubClient::ViewRequestDictionaryLookup>(view_id(), lookup, position);
     };
 #endif
 
@@ -233,12 +235,14 @@ void View::forward_callbacks_to_ui(bool is_tab)
         .on_load_start = [this](URL::URL const& url) {
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
-                ui->async_view_navigation_load_start(view_id(), url);
+                m_loading_navigation_id = traversable().tracked_load_navigation_id();
+                ui->send<Messages::HubClient::ViewNavigationLoadStart>(view_id(), url);
             } },
         .on_load_finish = [this](URL::URL const& url) {
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
-                ui->async_view_navigation_load_finish(view_id(), url);
+                m_loading_navigation_id.clear();
+                ui->send<Messages::HubClient::ViewNavigationLoadFinish>(view_id(), url);
             } },
     });
 
@@ -250,22 +254,12 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 on_complete(true);
                 return;
             }
-            auto answer_id = m_next_answer_id++;
-            m_pending_answers.set(answer_id, move(on_complete));
             push_state_to_ui();
-            ui->async_view_request_before_unload(view_id(), answer_id, source);
-        };
-
-        on_request_external_url_confirmation = [this](URL::URL const& url, URL::Origin const& initiator_origin, WebView::ExternalURLHandler const& handler, Function<void(bool)> on_complete) {
-            auto* ui = ConnectionFromUI::the();
-            if (!ui) {
-                on_complete(false);
-                return;
-            }
-            auto answer_id = m_next_answer_id++;
-            m_pending_answers.set(answer_id, move(on_complete));
-            push_state_to_ui();
-            ui->async_view_request_external_url_confirmation(view_id(), answer_id, url, initiator_origin, handler.application_name());
+            m_dialog_replies.cancel_all();
+            FFI::async_view_request_before_unload(ui->service(), view_id(), source, m_dialog_replies.track([this, on_complete = move(on_complete)](IPC::ReplyOr<bool> reply) {
+                if (has_traversable() && traversable().has_open_dialog() && !was_superseded(reply))
+                    on_complete(reply.value_or(true));
+            }));
         };
 
         on_request_permission = [this](WebView::PermissionPromptRequest const& request, WebView::PermissionPromptCallback on_outcome) {
@@ -274,11 +268,30 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 on_outcome(Web::Permissions::PromptOutcome::Dismissed);
                 return;
             }
-            auto answer_id = m_next_answer_id++;
-            m_pending_permission_answers.set(answer_id, move(on_outcome));
             push_state_to_ui();
-            ui->async_view_request_permission(view_id(), answer_id, request);
+            FFI::async_view_request_permission(ui->service(), view_id(), request, m_permission_replies.track([on_outcome = move(on_outcome)](IPC::ReplyOr<Web::Permissions::PromptOutcome> reply) {
+                if (!was_superseded(reply))
+                    on_outcome(reply.value_or(Web::Permissions::PromptOutcome::Dismissed));
+            }));
         };
+
+        on_cancel_permission_prompts = [this] { m_permission_replies.cancel_all(); };
+
+        on_request_display_capture_choice = [this](u64 choice_id, ScreenCapture::SelectionOptions options, URL::Origin const& origin_of_asking_document) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                answer_display_capture_choice(choice_id, {});
+                return;
+            }
+            push_state_to_ui();
+            FFI::async_view_request_display_capture_choice(ui->service(), view_id(), options, origin_of_asking_document, m_display_capture_choice.track([this, choice_id](IPC::ReplyOr<Optional<WebView::DisplayCaptureChoice>> reply) {
+                if (!was_superseded(reply))
+                    answer_display_capture_choice(choice_id, reply.value_or({}));
+            }));
+        };
+
+        // NB: The Hub asks for one choice at a time in the whole browser.
+        on_withdraw_display_capture_choice = [this](u64) { m_display_capture_choice.cancel_all(); };
 
         on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
             auto* ui = ConnectionFromUI::the();
@@ -286,27 +299,23 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 on_cancel();
                 return;
             }
-            // NB: The UI answers only when the user cancels the prompt. A prompt that is dismissed has no answer.
-            if (m_security_key_prompt_answer_id.has_value())
-                m_pending_answers.remove(*m_security_key_prompt_answer_id);
-            auto answer_id = m_next_answer_id++;
-            m_security_key_prompt_answer_id = answer_id;
-            m_pending_answers.set(answer_id, [on_cancel = move(on_cancel)](bool) { on_cancel(); });
+            m_security_key_prompt.cancel_all();
             push_state_to_ui();
-            ui->async_view_request_security_key_prompt(view_id(), answer_id, kind, rp_id, MUST(ByteBuffer::copy(qr_code)));
+            FFI::async_view_request_security_key_prompt(ui->service(), view_id(), kind, rp_id, qr_code, m_security_key_prompt.track([on_cancel = move(on_cancel)](IPC::ReplyOr<void> reply) {
+                if (!reply.is_error())
+                    on_cancel();
+            }));
         };
 
         on_update_phone_prompt = [this](WebView::PhonePromptState state) {
             if (auto* ui = ConnectionFromUI::the())
-                ui->async_view_update_phone_prompt(view_id(), state);
+                ui->send<Messages::HubClient::ViewUpdatePhonePrompt>(view_id(), state);
         };
 
         on_dismiss_passkey_prompt = [this] {
-            if (m_security_key_prompt_answer_id.has_value())
-                m_pending_answers.remove(*m_security_key_prompt_answer_id);
-            m_security_key_prompt_answer_id.clear();
+            m_security_key_prompt.cancel_all();
             if (auto* ui = ConnectionFromUI::the())
-                ui->async_view_dismiss_passkey_prompt(view_id());
+                ui->send<Messages::HubClient::ViewDismissPasskeyPrompt>(view_id());
         };
 
         on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
@@ -315,15 +324,15 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 on_pin({});
                 return;
             }
-            auto answer_id = m_next_answer_id++;
-            m_pending_pins.set(answer_id, move(on_pin));
             push_state_to_ui();
-            ui->async_view_request_pin(view_id(), answer_id, reason, rp_id);
+            FFI::async_view_request_pin(ui->service(), view_id(), reason, rp_id, m_replies.track([on_pin = move(on_pin)](IPC::ReplyOr<Optional<String>> reply) {
+                on_pin(reply.value_or({}));
+            }));
         };
 
         on_show_passkey_message = [this](WebView::PasskeyMessage message, String const& rp_id) {
             if (auto* ui = ConnectionFromUI::the())
-                ui->async_view_show_passkey_message(view_id(), message, rp_id);
+                ui->send<Messages::HubClient::ViewShowPasskeyMessage>(view_id(), message, rp_id);
         };
 
         on_request_passkey_choice = [this](WebView::PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options, WebView::PasskeyChoiceCallback on_choice) {
@@ -332,16 +341,34 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 on_choice({});
                 return;
             }
-            auto answer_id = m_next_answer_id++;
-            m_pending_passkey_choices.set(answer_id, move(on_choice));
             push_state_to_ui();
-            ui->async_view_request_passkey_choice(view_id(), answer_id, kind, rp_id, options);
+            FFI::async_view_request_passkey_choice(ui->service(), view_id(), kind, rp_id, options, m_replies.track([on_choice = move(on_choice)](IPC::ReplyOr<Optional<u32>> reply) {
+                on_choice(reply.value_or({}));
+            }));
+        };
+    }
+
+    if (is_tab || extension_sidebar_window().has_value() || is_extension_popup()) {
+        on_request_external_url_confirmation = [this](URL::URL const& url, URL::Origin const& initiator_origin, WebView::ExternalURLHandler const& handler, Function<void(bool)> on_complete) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                on_complete(false);
+                return;
+            }
+            push_state_to_ui();
+            FFI::async_view_request_external_url_confirmation(ui->service(), view_id(), url, initiator_origin, handler.application_name(), m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<bool> reply) {
+                on_complete(reply.value_or(false));
+            }));
         };
 
-        on_request_date_picker = [this](auto const&... arguments) {
+        on_request_date_picker = [this](auto const& input_type, auto const& value, auto const& minimum, auto const& maximum) {
+            m_date_picker_replies.cancel_all();
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
-                ui->async_view_request_date_picker(view_id(), arguments...);
+                FFI::async_view_request_date_picker(ui->service(), view_id(), input_type, value, minimum, maximum, m_date_picker_replies.track([this](IPC::ReplyOr<Optional<Utf16String>> reply) {
+                    if (!was_superseded(reply))
+                        date_picker_closed(reply.value_or({}));
+                }));
             }
         };
     }
@@ -351,7 +378,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
-                ui->async_view_open_new_view(view_id(), view.view_id(), view.current_state(), activate_tab, hints);
+                ui->send<Messages::HubClient::ViewOpenNewView>(view_id(), view.view_id(), view.current_state(), activate_tab, hints);
             }
             return view.handle();
         };
@@ -364,7 +391,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             if (!ui || !owner_view_id().has_value())
                 return {};
             auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
-            ui->async_view_open_new_view(*owner_view_id(), view.view_id(), view.current_state(), Web::HTML::ActivateTab::Yes, {});
+            ui->send<Messages::HubClient::ViewOpenNewView>(*owner_view_id(), view.view_id(), view.current_state(), Web::HTML::ActivateTab::Yes, Web::HTML::WebViewHints {});
             return view.handle();
         };
     }
@@ -376,7 +403,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_finish_handling_key_event(view_id(), *input_id, event.clone_without_browser_data());
+            ui->send<Messages::HubClient::ViewFinishHandlingKeyEvent>(view_id(), *input_id, event.clone_without_browser_data());
         }
     };
 
@@ -387,7 +414,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_finish_handling_mouse_event(view_id(), *input_id, event.clone_without_browser_data(), result);
+            ui->send<Messages::HubClient::ViewFinishHandlingMouseEvent>(view_id(), *input_id, event.clone_without_browser_data(), result);
         }
     };
 
@@ -398,282 +425,109 @@ void View::forward_callbacks_to_ui(bool is_tab)
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_finish_handling_drag_event(view_id(), *input_id, event.clone_without_browser_data());
+            ui->send<Messages::HubClient::ViewFinishHandlingDragEvent>(view_id(), *input_id, event.clone_without_browser_data());
         }
     };
 
-    on_load_start = [this] {
+    on_load_start = forward_event<Messages::HubClient::ViewLoadStart>(*this);
+    on_load_finish = forward_event<Messages::HubClient::ViewLoadFinish>(*this);
+    on_activate_tab = forward_event<Messages::HubClient::ViewActivateTab>(*this);
+    on_activate_tab_and_window = forward_event<Messages::HubClient::ViewActivateTabAndWindow>(*this);
+    on_close = forward_event<Messages::HubClient::ViewClose>(*this);
+    on_link_hover = forward_event<Messages::HubClient::ViewLinkHover>(*this);
+    on_link_unhover = forward_event<Messages::HubClient::ViewLinkUnhover>(*this);
+    on_title_change = forward_event<Messages::HubClient::ViewTitleChange>(*this);
+    on_url_change = forward_event<Messages::HubClient::ViewUrlChange>(*this);
+    on_loading_state_change = forward_event<Messages::HubClient::ViewLoadingStateChange>(*this);
+    on_top_level_navigation_commit = [this, forward = forward_event<Messages::HubClient::ViewTopLevelNavigationCommit>(*this)] {
+        auto commits_load = m_loading_navigation_id.has_value() && traversable().active_document_load().navigation_id == m_loading_navigation_id;
+        forward(commits_load);
+    };
+    on_browser_history_traversal_complete = forward_event<Messages::HubClient::ViewBrowserHistoryTraversalComplete>(*this);
+    on_cursor_change = forward_event<Messages::HubClient::ViewCursorChange>(*this);
+    on_input_method_state_change = forward_event<Messages::HubClient::ViewInputMethodStateChange>(*this);
+    on_enter_tooltip_area = forward_event<Messages::HubClient::ViewEnterTooltipArea>(*this);
+    on_leave_tooltip_area = forward_event<Messages::HubClient::ViewLeaveTooltipArea>(*this);
+    on_content_blocking_change = forward_event<Messages::HubClient::ViewContentBlockingChange>(*this);
+    on_request_alert = [this](auto const& origin, auto const& message) {
+        m_dialog_replies.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_load_start(view_id());
+            FFI::async_view_request_alert(ui->service(), view_id(), origin, message, m_dialog_replies.track([this](IPC::ReplyOr<void> reply) {
+                if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
+                    alert_closed();
+            }));
+        }
+    };
+    on_request_confirm = [this](auto const& origin, auto const& message) {
+        m_dialog_replies.cancel_all();
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            FFI::async_view_request_confirm(ui->service(), view_id(), origin, message, m_dialog_replies.track([this](IPC::ReplyOr<bool> reply) {
+                if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
+                    confirm_closed(reply.value_or(false));
+            }));
+        }
+    };
+    on_request_prompt = [this](auto const& origin, auto const& message, auto const& default_value) {
+        m_dialog_replies.cancel_all();
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            FFI::async_view_request_prompt(ui->service(), view_id(), origin, message, default_value, m_dialog_replies.track([this](IPC::ReplyOr<Optional<Utf16String>> reply) {
+                if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
+                    prompt_closed(reply.value_or({}));
+            }));
+        }
+    };
+    on_withdraw_dialog = [this] { m_dialog_replies.cancel_all(); };
+    on_withdraw_date_picker = [this] { m_date_picker_replies.cancel_all(); };
+    on_withdraw_file_picker = [this] { m_file_picker_replies.cancel_all(); };
+    on_request_set_prompt_text = forward_event<Messages::HubClient::ViewRequestSetPromptText>(*this);
+    on_before_browser_initiated_navigation = forward_event<Messages::HubClient::ViewBeforeBrowserInitiatedNavigation>(*this);
+    on_request_accept_dialog = forward_event<Messages::HubClient::ViewRequestAcceptDialog>(*this);
+    on_request_dismiss_dialog = forward_event<Messages::HubClient::ViewRequestDismissDialog>(*this);
+    on_request_website_issue_report = forward_event<Messages::HubClient::ViewRequestWebsiteIssueReport>(*this);
+    on_request_screenshot = forward_event<Messages::HubClient::ViewRequestScreenshot>(*this);
+    on_accessibility_tree_received = forward_event<Messages::HubClient::ViewAccessibilityTreeReceived>(*this);
+    on_accessibility_tree_changed = forward_event<Messages::HubClient::ViewAccessibilityTreeChanged>(*this);
+    on_accessibility_focus_changed = forward_event<Messages::HubClient::ViewAccessibilityFocusChanged>(*this);
+    on_restore_window = forward_event<Messages::HubClient::ViewRestoreWindow>(*this);
+    on_reposition_window = forward_event<Messages::HubClient::ViewRepositionWindow>(*this);
+    on_resize_window = forward_event<Messages::HubClient::ViewResizeWindow>(*this);
+    on_maximize_window = forward_event<Messages::HubClient::ViewMaximizeWindow>(*this);
+    on_minimize_window = forward_event<Messages::HubClient::ViewMinimizeWindow>(*this);
+    on_fullscreen_window = forward_event<Messages::HubClient::ViewFullscreenWindow>(*this);
+    on_exit_fullscreen_window = forward_event<Messages::HubClient::ViewExitFullscreenWindow>(*this);
+
+    on_request_authentication = [this](auto request_id, auto const& url, auto navigates_top_level_traversable) {
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            FFI::async_view_request_authentication(ui->service(), view_id(), url, navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes, m_authentication_reply.track([this, request_id](IPC::ReplyOr<Messages::HubClient::ViewRequestAuthenticationResponse> reply) {
+                if (reply.is_error() || !reply.value().username().has_value())
+                    return authentication_closed(request_id, {});
+                authentication_closed(request_id, WebView::AuthenticationStore::Credentials { reply.value().username()->to_byte_string(), reply.value().password().to_byte_string() });
+            }));
+        } else {
+            authentication_closed(request_id, {});
         }
     };
 
-    on_load_finish = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_load_finish(view_id(), arguments...);
-        }
-    };
+    // NB: The UI is asked for one authentication at a time.
+    on_cancel_authentication_request = [this](auto) { m_authentication_reply.cancel_all(); };
 
-    on_activate_tab = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_activate_tab(view_id());
-        }
-    };
-
-    on_activate_tab_and_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_activate_tab_and_window(view_id());
-        }
-    };
-
-    on_close = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_close(view_id());
-        }
-    };
-
-    on_link_hover = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_link_hover(view_id(), arguments...);
-        }
-    };
-
-    on_link_unhover = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_link_unhover(view_id());
-        }
-    };
-
-    on_title_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_title_change(view_id(), arguments...);
-        }
-    };
-
-    on_url_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_url_change(view_id(), arguments...);
-        }
-    };
-
-    on_loading_state_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_loading_state_change(view_id(), arguments...);
-        }
-    };
-
-    on_top_level_navigation_commit = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_top_level_navigation_commit(view_id());
-        }
-    };
-
-    on_browser_history_traversal_complete = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_browser_history_traversal_complete(view_id());
-        }
-    };
-
-    on_cursor_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_cursor_change(view_id(), arguments...);
-        }
-    };
-
-    on_input_method_state_change = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_input_method_state_change(view_id());
-        }
-    };
-
-    on_enter_tooltip_area = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_enter_tooltip_area(view_id(), arguments...);
-        }
-    };
-
-    on_leave_tooltip_area = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_leave_tooltip_area(view_id());
-        }
-    };
-
-    on_content_blocking_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_content_blocking_change(view_id(), arguments...);
-        }
-    };
-
-    on_request_alert = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_alert(view_id(), arguments...);
-        }
-    };
-
-    on_request_confirm = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_confirm(view_id(), arguments...);
-        }
-    };
-
-    on_request_prompt = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_prompt(view_id(), arguments...);
-        }
-    };
-
-    on_request_set_prompt_text = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_set_prompt_text(view_id(), arguments...);
-        }
-    };
-
-    on_before_browser_initiated_navigation = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_before_browser_initiated_navigation(view_id());
-        }
-    };
-
-    on_request_accept_dialog = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_accept_dialog(view_id());
-        }
-    };
-
-    on_request_dismiss_dialog = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_dismiss_dialog(view_id());
-        }
-    };
-
-    on_request_website_issue_report = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_website_issue_report(view_id());
-        }
-    };
-
-    on_request_screenshot = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_screenshot(view_id());
-        }
-    };
-
-    on_accessibility_tree_received = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_accessibility_tree_received(view_id(), arguments...);
-        }
-    };
-
-    on_accessibility_tree_changed = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_accessibility_tree_changed(view_id(), arguments...);
-        }
-    };
-
-    on_accessibility_focus_changed = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_accessibility_focus_changed(view_id(), arguments...);
-        }
-    };
-
-    on_restore_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_restore_window(view_id());
-        }
-    };
-
-    on_reposition_window = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_reposition_window(view_id(), arguments...);
-        }
-    };
-
-    on_resize_window = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_resize_window(view_id(), arguments...);
-        }
-    };
-
-    on_maximize_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_maximize_window(view_id());
-        }
-    };
-
-    on_minimize_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_minimize_window(view_id());
-        }
-    };
-
-    on_fullscreen_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_fullscreen_window(view_id());
-        }
-    };
-
-    on_exit_fullscreen_window = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_exit_fullscreen_window(view_id());
-        }
+    on_page_cover_change = [this](bool is_covered) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::ViewPageCoverChange>(view_id(), is_covered);
     };
 
     on_pointer_lock_change = [this](bool locked, String const& host) {
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_pointer_lock_change(view_id(), locked, host);
+            ui->send<Messages::HubClient::ViewPointerLockChange>(view_id(), locked, host);
         else if (locked)
             did_capture_pointer();
     };
 
-    on_request_color_picker = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_color_picker(view_id(), arguments...);
-        }
-    };
-
-    on_cancel_permission_prompt = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_cancel_permission_prompt(view_id(), arguments...);
-        }
-    };
+    on_request_color_picker = forward_event<Messages::HubClient::ViewRequestColorPicker>(*this);
 
     on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
         auto* ui = ConnectionFromUI::the();
@@ -681,107 +535,56 @@ void View::forward_callbacks_to_ui(bool is_tab)
             on_answer(false);
             return;
         }
-        auto answer_id = m_next_answer_id++;
-        m_pending_answers.set(answer_id, move(on_answer));
         push_state_to_ui();
-        ui->async_view_request_paste_confirmation(view_id(), answer_id);
+        FFI::async_view_request_paste_confirmation(ui->service(), view_id(), m_paste_confirmation.track([on_answer = move(on_answer)](IPC::ReplyOr<bool> reply) {
+            if (!was_superseded(reply))
+                on_answer(reply.value_or(false));
+        }));
     };
 
-    on_cancel_paste_confirmation = [this] {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_cancel_paste_confirmation(view_id());
-    };
+    on_cancel_paste_confirmation = [this] { m_paste_confirmation.cancel_all(); };
 
-    on_tab_indicator_change = [this](auto const&... arguments) {
+    on_tab_indicator_change = forward_event<Messages::HubClient::ViewTabIndicatorChange>(*this);
+    on_request_file_picker = [this](auto const& accepted_file_types, auto const& allow_multiple_files) {
+        m_file_picker_replies.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_tab_indicator_change(view_id(), arguments...);
-        }
-    };
-
-    on_request_file_picker = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_request_file_picker(view_id(), arguments...);
+            FFI::async_view_request_file_picker(ui->service(), view_id(), accepted_file_types, allow_multiple_files, m_file_picker_replies.track([this](IPC::ReplyOr<Vector<Web::HTML::SelectedFile>> reply) {
+                if (!was_superseded(reply))
+                    file_picker_closed(reply.value_or({}));
+            }));
         }
     };
 
     on_show_validation_message = [this](auto position, auto const& message) {
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_show_validation_message(view_id(), position, message);
+            ui->send<Messages::HubClient::ViewShowValidationMessage>(view_id(), position, message);
     };
 
-    on_close_select_dropdown = [this] {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_close_select_dropdown(view_id());
-    };
-
-    on_request_select_dropdown = [this](auto const&... arguments) {
+    on_request_select_dropdown = [this](auto const& select_rect, auto const& item_font_size, auto const& items) {
+        m_select_dropdown.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_request_select_dropdown(view_id(), arguments...);
+            FFI::async_view_request_select_dropdown(ui->service(), view_id(), select_rect, item_font_size, items, m_select_dropdown.track([this](IPC::ReplyOr<Optional<u32>> reply) {
+                if (!was_superseded(reply))
+                    select_dropdown_closed(reply.value_or({}));
+            }));
         }
     };
-
-    on_picture_in_picture_control_activated = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_picture_in_picture_control_activated(view_id(), arguments...);
-        }
-    };
-
-    on_find_in_page = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_find_in_page(view_id(), arguments...);
-        }
-    };
-
-    on_page_background_color_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_page_background_color_change(view_id(), arguments...);
-        }
-    };
-
-    on_screen_wake_lock_state_changed = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_screen_wake_lock_state_changed(view_id(), arguments...);
-        }
-    };
-
-    on_web_content_crashed = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_web_content_crashed(view_id(), arguments...);
-        }
-    };
-
-    on_crash_overlay_state_change = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_crash_overlay_state_change(view_id(), arguments...);
-        }
-    };
-
-    on_crash_report_saved = [this] {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_crash_report_saved(view_id());
-        }
-    };
-
-    on_performance_stats = [this](auto const&... arguments) {
-        if (auto* ui = ConnectionFromUI::the()) {
-            push_state_to_ui();
-            ui->async_view_performance_stats(view_id(), arguments...);
-        }
-    };
+    on_update_select_dropdown = forward_event<Messages::HubClient::ViewUpdateSelectDropdown>(*this);
+    on_close_select_dropdown = [this] { m_select_dropdown.cancel_all(); };
+    on_picture_in_picture_control_activated = forward_event<Messages::HubClient::ViewPictureInPictureControlActivated>(*this);
+    on_find_in_page = forward_event<Messages::HubClient::ViewFindInPage>(*this);
+    on_page_background_color_change = forward_event<Messages::HubClient::ViewPageBackgroundColorChange>(*this);
+    on_screen_wake_lock_state_changed = forward_event<Messages::HubClient::ViewScreenWakeLockStateChanged>(*this);
+    on_web_content_crashed = forward_event<Messages::HubClient::ViewWebContentCrashed>(*this);
+    on_crash_overlay_state_change = forward_event<Messages::HubClient::ViewCrashOverlayStateChange>(*this);
+    on_crash_report_saved = forward_event<Messages::HubClient::ViewCrashReportSaved>(*this);
+    on_performance_stats = forward_event<Messages::HubClient::ViewPerformanceStats>(*this);
 
     on_compositor_layers_change = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_compositor_layers_change(view_id(), arguments...);
+            ui->send<Messages::HubClient::ViewCompositorLayersChange>(view_id(), arguments...);
     };
 }
 
@@ -816,10 +619,8 @@ ViewState View::current_state() const
     }
     state.input_method_state = input_method_state();
     state.page_mute_state = page_mute_state();
-    state.plays_audio_indicator_visible = tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
-    state.uses_location_indicator_visible = tab_indicator_visible(WebView::TabIndicator::UsingLocation);
-    state.uses_microphone_indicator_visible = tab_indicator_visible(WebView::TabIndicator::UsingMicrophone);
-    state.uses_camera_indicator_visible = tab_indicator_visible(WebView::TabIndicator::UsingCamera);
+    state.visible_tab_indicators = visible_tab_indicators();
+    state.shared_display_sources = shared_display_sources();
     state.page_background_color = page_background_color();
     state.crash_overlay_active = crash_overlay_active();
     state.crash_report_name = crash_report_name();
@@ -847,46 +648,37 @@ void View::push_state_to_ui()
     if (!ui || !has_traversable())
         return;
 
-    auto state = current_state();
-
-    // Most of what a view reports changes nothing about the state, so only say something if it changed.
-    IPC::MessageBuffer buffer;
-    IPC::Encoder encoder { buffer };
-    MUST(encoder.encode(state));
-    auto encoded_state = MUST(ByteBuffer::copy(buffer.data().span()));
-    if (encoded_state == m_last_state_pushed_to_ui)
-        return;
-    m_last_state_pushed_to_ui = move(encoded_state);
-
-    ui->async_view_state_changed(view_id(), move(state));
+    auto event = MUST(Messages::HubClient::ViewStateChanged::static_encode(view_id(), current_state()));
+    auto attachments = IPC::release_raw_attachments(event.take_attachments());
+    FFI::hub_send_view_state(&ui->service(), view_id(), event.data().span(), attachments);
 }
 
 void View::did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_accept_presented_backing_store(view_id(), bitmap_id, damage_rect);
+        ui->send<Messages::HubClient::ViewAcceptPresentedBackingStore>(view_id(), bitmap_id, damage_rect);
 }
 
 // The UI goes on showing what it has of the view, its backing stores or the frame of the view shown before, until it
 // hears of a frame of the view shown in the remote layer.
 void View::did_change_how_page_host_shows_view()
 {
-    m_ui_awaits_first_frame_in_remote_layer = page_host() && page_host()->shows_in_remote_layer(*this);
+    if (auto* ui = ConnectionFromUI::the())
+        FFI::hub_await_first_frame(&ui->service(), view_id(), page_host() && page_host()->shows_in_remote_layer(*this));
 }
 
 // The UI shows the backing stores it was given, as when a page from another process comes to display the tab, until it
 // hears of a frame shown in the remote layer again.
 void View::did_install_backing_stores_in_ui()
 {
-    m_ui_awaits_first_frame_in_remote_layer = page_host() && page_host()->shows_in_remote_layer(*this);
+    if (auto* ui = ConnectionFromUI::the())
+        FFI::hub_await_first_frame(&ui->service(), view_id(), page_host() && page_host()->shows_in_remote_layer(*this));
 }
 
 void View::did_present_frame_in_remote_layer(Gfx::IntSize size, double device_pixel_ratio)
 {
-    if (!exchange(m_ui_awaits_first_frame_in_remote_layer, false) && !m_wants_frame_notifications)
-        return;
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_did_present_frame_in_remote_layer(view_id(), size, device_pixel_ratio);
+    if (auto* ui = ConnectionFromUI::the(); ui && FFI::hub_did_present_frame(&ui->service(), view_id()))
+        ui->send<Messages::HubClient::ViewDidPresentFrameInRemoteLayer>(view_id(), size, device_pixel_ratio);
 }
 
 void View::prepare_page_for_navigable(WebView::WebContentPage& page)
@@ -901,7 +693,7 @@ void View::update_zoom()
     ViewImplementation::update_zoom();
     push_state_to_ui();
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_update_zoom(view_id());
+        ui->send<Messages::HubClient::ViewUpdateZoom>(view_id());
 }
 
 void View::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const
@@ -913,32 +705,32 @@ void View::did_request_context_menu(WebView::ContextMenuRequest request)
 {
     if (auto* ui = ConnectionFromUI::the()) {
         push_state_to_ui();
-        ui->async_view_request_context_menu(view_id(), move(request));
+        ui->send<Messages::HubClient::ViewRequestContextMenu>(view_id(), move(request));
     }
 }
 
 void View::did_make_link_to_highlight(Optional<URL::URL> url)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_did_make_link_to_highlight(view_id(), move(url));
+        ui->send<Messages::HubClient::ViewDidMakeLinkToHighlight>(view_id(), move(url));
 }
 
 void View::did_change_session_history(WebView::SessionHistorySnapshot const& history, URL::URL const& url)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_session_history_changed(view_id(), history, url);
+        ui->send<Messages::HubClient::ViewSessionHistoryChanged>(view_id(), history, url);
 }
 
 void View::did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_visited_page(view_id(), url, title, transition);
+        ui->send<Messages::HubClient::ViewVisitedPage>(view_id(), url, title, transition);
 }
 
 void View::did_change_visited_page_title(URL::URL const& url, String const& title)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_visited_page_title_change(view_id(), url, title);
+        ui->send<Messages::HubClient::ViewVisitedPageTitleChange>(view_id(), url, title);
 }
 
 }

@@ -4,14 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::painting::host::{FfiImageContent, FfiImageContentKind};
+use crate::painting::drawn_image::DrawnImage;
 use libgfx_rust::image_frame::ImageFrameHandle;
+use std::ffi::c_void;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ImageContent {
     #[default]
     None,
-    Raster(Option<ImageFrameHandle>),
+    Raster(DrawnImage),
     Vector {
         content_identity: u64,
         has_active_view_box: bool,
@@ -19,19 +20,16 @@ pub(crate) enum ImageContent {
 }
 
 impl ImageContent {
+    /// A raster image that is drawn with `frame`, or nothing where that is null.
+    ///
     /// # Safety
     ///
-    /// `content.frame` must be null or point to a live `Gfx::DecodedImageFrame`.
-    pub(crate) unsafe fn from_ffi(content: &FfiImageContent) -> Self {
-        match content.kind {
-            FfiImageContentKind::None => Self::None,
-            FfiImageContentKind::Raster => {
-                Self::Raster((!content.frame.is_null()).then(|| unsafe { ImageFrameHandle::retain(content.frame) }))
-            }
-            FfiImageContentKind::Vector => Self::Vector {
-                content_identity: content.vector_content_identity,
-                has_active_view_box: content.vector_has_active_view_box,
-            },
+    /// `frame` must be null or point to a live `Gfx::DecodedImageFrame`.
+    pub(crate) unsafe fn of_frame(frame: *const c_void) -> Self {
+        if frame.is_null() {
+            return Self::None;
         }
+        // SAFETY: Guaranteed by the caller.
+        Self::Raster(DrawnImage::Frame(unsafe { ImageFrameHandle::retain(frame) }))
     }
 }

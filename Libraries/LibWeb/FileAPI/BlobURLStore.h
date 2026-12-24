@@ -30,13 +30,13 @@ struct BlobURLEntry {
     void visit_edges(GC::Cell::Visitor&) const;
 };
 
-Utf16String generate_new_blob_url();
 ErrorOr<Utf16String> add_entry_to_blob_url_store(BlobURLEntry::Object);
 bool check_for_same_partition_blob_url_usage(URL::Origin const& blob_url_entry_origin, GC::Ref<HTML::Environment>);
 WEB_API void remove_entry_from_blob_url_store(URL::URL const& url);
 Optional<URL::BlobURLEntry> resolve_a_blob_url(URL::URL const&);
 WEB_API Optional<SerializedBlobURLEntry> blob_url_entry_in_the_user_agent_store(Page&, URL::URL const&);
 Optional<BlobURLEntry const&> local_blob_url_entry(URL::URL const&);
+Optional<Utf16String> add_url_for_blob_of_revoked_url(DOM::Document&, URL::URL const&);
 
 void run_unloading_cleanup_steps(GC::Ref<DOM::Document>);
 

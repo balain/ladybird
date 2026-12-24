@@ -630,6 +630,8 @@ pub(crate) fn image_rendering_smooths(image_rendering: u8) -> bool {
     )
 }
 
+/// How to scale an image, or the part of it, that is `source` of its own pixels large to `target`. The rasterizer goes
+/// without mipmaps where the frame it draws the image with holds no more pixels than the target.
 pub(crate) fn to_gfx_scaling_mode(image_rendering: u8, source: (i32, i32), target: (i32, i32)) -> ScalingMode {
     if !image_rendering_smooths(image_rendering) {
         return ScalingMode::NearestNeighbor;
@@ -641,27 +643,27 @@ pub(crate) fn to_gfx_scaling_mode(image_rendering: u8, source: (i32, i32), targe
     }
 }
 
-pub(crate) fn paint_decoded_image_frame<O: Observer>(
+pub(crate) fn paint_drawn_image<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
-    frame: &libgfx_rust::image_frame::ImageFrameHandle,
+    image: &crate::painting::drawn_image::DrawnImage,
     dest_rect: FloatRect,
     image_rendering: u8,
     blend: ImageBlend,
     force_dark_role: ForceDarkRole,
 ) {
-    let frame_id = recorder.register_image_frame(frame);
-    let frame_size = (frame.width(), frame.height());
+    let frame_id = recorder.register_image(image);
+    let natural_size = image.natural_size();
     let target = (
         dest_rect.width.round_ties_even() as i32,
         dest_rect.height.round_ties_even() as i32,
     );
-    let scaling_mode = to_gfx_scaling_mode(image_rendering, frame_size, target);
+    let scaling_mode = to_gfx_scaling_mode(image_rendering, natural_size, target);
     let force_dark_role = crate::painting::force_dark::role_for_image(
         force_dark_role,
         dest_rect.width,
         dest_rect.height,
         recorder.inputs.device_pixels_per_css_pixel,
-        frame.natural_size(),
+        natural_size,
     );
     recorder
         .recorder
@@ -681,15 +683,8 @@ pub(crate) fn paint_image_content<O: Observer>(
 ) {
     use crate::painting::image_content::ImageContent;
     match content {
-        ImageContent::Raster(Some(frame)) => {
-            let natural_size = frame.natural_size();
-            recorder.note_image_draw(
-                frame,
-                (natural_size.0 as f32, natural_size.1 as f32),
-                (dest_rect.width, dest_rect.height),
-                image_rendering,
-            );
-            paint_decoded_image_frame(recorder, frame, dest_rect, image_rendering, blend, force_dark_role);
+        ImageContent::Raster(image) => {
+            paint_drawn_image(recorder, image, dest_rect, image_rendering, blend, force_dark_role);
         }
         ImageContent::Vector {
             content_identity,
@@ -702,7 +697,7 @@ pub(crate) fn paint_image_content<O: Observer>(
             object_size,
             blend,
         ),
-        ImageContent::None | ImageContent::Raster(None) => {}
+        ImageContent::None => {}
     }
 }
 
@@ -1137,25 +1132,16 @@ fn paint_image_layer<O: Observer>(
                 },
             );
         } else {
-            let crate::painting::image_content::ImageContent::Raster(Some(frame)) = &facts.content else {
+            let crate::painting::image_content::ImageContent::Raster(image) = &facts.content else {
                 return;
             };
-            let frame_id = recorder.register_image_frame(frame);
-            let frame_size = (frame.width(), frame.height());
-            let natural_size = frame.natural_size();
+            let natural_size = image.natural_size();
             let tile_device_rect = dest_rect;
             let clip_device_rect = clip_rect;
             let visible_rect = tile_device_rect.intersected(clip_device_rect);
-            if tile_count >= 1.0 {
-                recorder.note_image_draw(
-                    frame,
-                    (natural_size.0 as f32, natural_size.1 as f32),
-                    (tile_device_rect.width as f32, tile_device_rect.height as f32),
-                    image_rendering,
-                );
-            }
+            let frame_id = recorder.register_image(image);
             if tile_count == 1.0 {
-                let source_rect = source_rect_for_visible_image_part(visible_rect, tile_device_rect, frame_size);
+                let source_rect = source_rect_for_visible_image_part(visible_rect, tile_device_rect, natural_size);
                 let scaling_mode = to_gfx_scaling_mode(
                     image_rendering,
                     (
@@ -1184,7 +1170,7 @@ fn paint_image_layer<O: Observer>(
             } else if tile_count > 1.0 {
                 let scaling_mode = to_gfx_scaling_mode(
                     image_rendering,
-                    frame_size,
+                    natural_size,
                     (tile_device_rect.width, tile_device_rect.height),
                 );
                 let force_dark_role = crate::painting::force_dark::role_for_image(
@@ -1295,14 +1281,14 @@ fn paint_image_layer<O: Observer>(
     } else {
         // Tiles spaced apart are judged like the gapless repetition of the same image.
         let tile_role = match &facts.content {
-            crate::painting::image_content::ImageContent::Raster(Some(frame)) if repeat_x || repeat_y => {
+            crate::painting::image_content::ImageContent::Raster(image) if repeat_x || repeat_y => {
                 let tile = converter.rounded_device_rect(image_rect);
                 crate::painting::force_dark::role_for_repeated_background(
                     ForceDarkRole::Background,
                     if repeat_x { clip_rect.width } else { tile.width } as f32,
                     if repeat_y { clip_rect.height } else { tile.height } as f32,
                     recorder.inputs.device_pixels_per_css_pixel,
-                    frame.natural_size(),
+                    image.natural_size(),
                 )
             }
             _ => ForceDarkRole::Background,
@@ -1464,6 +1450,7 @@ fn append_text_clip_paths<O: Observer>(recorder: &mut PaintRecorder<'_, O>, frag
                         .inherited_text()
                         .font_smoothing,
                     font_id: crate::painting::display_list::commands::FontResourceId(font_id),
+                    horizontal_scale: run.horizontal_scale,
                     glyphs: run
                         .glyphs
                         .placed()
@@ -1473,6 +1460,28 @@ fn append_text_clip_paths<O: Observer>(recorder: &mut PaintRecorder<'_, O>, frag
                 libgfx_rust::Color::from_rgb(0, 0, 0),
                 width,
                 fragment_absolute_device_rect,
+                scale,
+                emission.orientation,
+                emission.glyph_bounding_rect,
+                ForceDarkRole::None,
+            );
+        }
+
+        if let Some(marks) = crate::painting::record::paint::text_emphasis::EmphasisMarkRun::of(
+            recorder.source,
+            owner,
+            fragment_index as u32,
+            0..fragment.length_in_code_units(),
+            None,
+        ) {
+            let font_id = recorder.register_font(&marks.font);
+            let (emission, device_rect) = marks.emission(converter, scale);
+            recorder.recorder.draw_glyph_run(
+                emission.baseline_start,
+                marks.for_recording(font_id),
+                libgfx_rust::Color::from_rgb(0, 0, 0),
+                0.0,
+                device_rect,
                 scale,
                 emission.orientation,
                 emission.glyph_bounding_rect,

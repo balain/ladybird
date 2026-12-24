@@ -6,13 +6,9 @@
 
 #pragma once
 
-#include <AK/Optional.h>
-#include <AK/Utf16View.h>
-#include <AK/Vector.h>
+#include <LibGfx/Size.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/SVGLength.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/SVG/SVGLengthValue.h>
 
 namespace Web::SVG {
 
@@ -20,15 +16,9 @@ namespace Web::SVG {
 // SVGLength is implemented in Bindings/Rust/src/svg/svg_length.rs.
 class SVGLength final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(SVGLength, svg_length)
-
-public:
-    // An SVGLength object can be associated with a particular element, as well as being designated with a
-    // directionality: horizontal, vertical or unspecified.
-    enum class Directionality : u8 {
-        Horizontal,
-        Vertical,
-        Unspecified,
-    };
 };
+
+// The size of the SVG viewport that the percentages of the lengths of the element resolve against.
+Gfx::Size<double> viewport_size_for_percentage_resolution(Layout::BegunRead const&, SVGElement const&);
 
 }

@@ -140,7 +140,11 @@ void ExtensionWindow::connect_view()
     m_view->on_tab_indicator_change = [this](auto, auto) {
         update_in_use_label();
     };
-    m_view->on_top_level_navigation_commit = [this] {
+    // What the page shares can change while it goes on sharing.
+    m_view->on_state_change = [this](auto const&) {
+        update_in_use_label();
+    };
+    m_view->on_top_level_navigation_commit = [this](bool) {
         m_page_dialogs->did_commit_navigation();
         // The answer of a page whether the window may close does not hold for the next one.
         if (m_close_preflight_on_complete)
@@ -210,10 +214,20 @@ void ExtensionWindow::update_in_use_label()
     QStringList in_use;
     if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingLocation))
         in_use.append("Using your location");
-    if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingMicrophone))
-        in_use.append("Using your microphone");
-    if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingCamera))
-        in_use.append("Using your camera");
+    for (auto device : WebView::CAPTURE_DEVICES) {
+        if (!m_view->tab_indicator_visible(WebView::tab_indicator_of(device)))
+            continue;
+        switch (device) {
+        case WebView::CaptureDevice::Microphone:
+            in_use.append("Using your microphone");
+            break;
+        case WebView::CaptureDevice::Camera:
+            in_use.append("Using your camera");
+            break;
+        }
+    }
+    if (m_view->tab_indicator_visible(WebView::TabIndicator::SharingDisplay))
+        in_use.append(m_view->display_sharing_text());
     m_in_use_label->setText(in_use.join(QStringLiteral(" \u00B7 ")));
     m_in_use_label->setVisible(!in_use.isEmpty());
 }

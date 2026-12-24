@@ -21,7 +21,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
-use crate::dom::hooks;
+use crate::dom::hooks::{self, GeometryRead};
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::{NodeMember, NodeType};
 use crate::dom::node_ref::NodeRef;
@@ -31,6 +31,7 @@ use crate::dom::range::{
     range_boundary_points, start_and_end_after_setting,
 };
 use crate::dom::trace::WrappableMember;
+use crate::html::text_control::selected_text_of_active_text_control;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -49,11 +50,9 @@ pub enum SelectionDirection {
     Directionless,
 }
 
-/// An exception that a method of a selection throws, which SelectionOutcome carries to the C++ callers.
-#[repr(u8)]
+/// An exception that a method of a selection throws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionException {
-    None,
     CollapseDocumentType,
     CollapseOffsetOutOfRange,
     CollapseToStartOfEmpty,
@@ -62,14 +61,13 @@ pub enum SelectionException {
     AnchorOffsetOutOfRange,
     FocusOffsetOutOfRange,
     SelectAllChildrenDocumentType,
-    /// A range method threw, the RangeException of the outcome, with its argument.
-    Range,
 }
 
 /// The exception of a method of a selection.
 #[derive(Clone, Copy)]
 pub enum SelectionError {
     Selection(SelectionException),
+    /// A method of a range threw, with its argument.
     Range(RangeException, u32),
 }
 
@@ -604,8 +602,7 @@ impl SelectionCore {
 // Each unsafe one must be called with the core of a live selection and live nodes and ranges.
 
 fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
-    // SAFETY: The caller passes a live node.
-    unsafe { NodeRef::from_cell(node, main_thread) }
+    NodeRef::from_cell(node, main_thread)
 }
 
 /// The anchor of the selection, https://w3c.github.io/selection-api/#dfn-anchor
@@ -630,11 +627,27 @@ pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&Nod
         .map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
-/// The text the stringifier of a selection whose range is `range` returns, where the range is not collapsed, the
-/// selection is not within a text control, and the layout is up to date.
-pub fn stringify_range(cx: impl OnMainThread, range: &RangeCell) -> ak::Utf16String {
-    let mut main_thread = MainThread::of(cx);
-    crate::editing::clipboard::serialize_selection_as_plain_text(&mut main_thread, range)
+/// https://w3c.github.io/selection-api/#dom-selection-stringifier
+pub fn stringify(cx: impl OnMainThread, core: &SelectionCore) -> ak::Utf16String {
+    selected_string(&mut MainThread::of(cx), core)
+}
+
+/// See [`stringify`].
+pub(crate) fn selected_string(main_thread: &mut MainThread<'_>, core: &SelectionCore) -> ak::Utf16String {
+    let document = core.document();
+    // If the selection is within a textarea or input element, it must return the selected substring in its value.
+    if let Some(text) = selected_text_of_active_text_control(main_thread, document) {
+        return text;
+    }
+    // SAFETY: The selection keeps the range alive.
+    let Some(range) = core.range().map(|range| unsafe { range.as_ref() }) else {
+        return ak::Utf16String::default();
+    };
+    if core.is_collapsed_steps(main_thread) {
+        return ak::Utf16String::default();
+    }
+    hooks::prepare_geometry_read(main_thread, document, GeometryRead::SelectedText);
+    crate::editing::clipboard::serialize_selection_as_plain_text(main_thread, range)
 }
 
 /// The document of the selection's cell, as the bindings hold it.

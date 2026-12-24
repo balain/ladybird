@@ -17,11 +17,12 @@
 #include <AK/Vector.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Header.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Forward.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
+#include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/Fetch/Infrastructure/ConnectionTimingInfo.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
@@ -39,6 +40,8 @@
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerDescriptor.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
+
+class ServiceWorkerResponseBodySinkEndpoint;
 
 namespace Web::HTML {
 
@@ -64,7 +67,7 @@ struct NavigationResponseBodyStream {
     // The bytes of the body that the Hub read from the channel.
     ByteBuffer bytes_read;
     // The channel the rest of the body arrives through.
-    IPC::TransportHandle channel;
+    IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint> channel;
 };
 
 // The body of the response that the process creating a navigation's document gets, which can be a stream.
@@ -147,6 +150,8 @@ struct DocumentInitialization {
     SandboxingFlagSet sandboxing_flags {};
     OpenerPolicy opener_policy;
     PermissionsPolicy::PermissionsPolicy permissions_policy;
+    Vector<URL::Origin> internal_ancestor_origin_objects_list {};
+    Optional<DOM::ContainerDocumentOrigins> container_document_origins {};
 
     Variant<ReusedWindow, NewWindow> window;
     EnvironmentId environment_id;

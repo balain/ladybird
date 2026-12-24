@@ -81,8 +81,8 @@ pub enum ZoneInstruction<'z> {
     /// Save current input position to register `reg`.
     Save(u32),
 
-    /// Clear register `reg` to -1 (no match).
-    ClearRegister(u32),
+    /// Clear `count` registers from register `first` on to -1 (no match).
+    ClearRegisters { first: u32, count: u32 },
 
     /// Assert start of input (or line if multiline).
     AssertStart { multiline: bool },
@@ -111,9 +111,11 @@ pub enum ZoneInstruction<'z> {
     /// Begin a repetition counter at register `counter_reg`.
     RepeatStart { counter_reg: u32 },
 
-    /// Check repetition: if counter < max, increment and jump to `body`.
+    /// End a repetition: count it, then jump to `body` for another one or fall through.
     RepeatCheck {
         counter_reg: u32,
+        /// Holds where the repetition started, if it can be empty.
+        progress_reg: Option<u32>,
         min: u32,
         max: Option<u32>,
         body: u32,
@@ -146,7 +148,7 @@ pub enum ZoneInstruction<'z> {
     },
 
     /// Progress check: save position at `reg`, fail if no progress since last visit.
-    ProgressCheck { reg: u32, clear_captures: &'z [u32] },
+    ProgressCheck(u32),
 
     /// Greedy loop for simple character matchers.
     GreedyLoop {

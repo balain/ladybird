@@ -14,11 +14,6 @@
 
 namespace Compositor {
 
-ContextRasterTargets::ContextRasterTargets(OwnedCanvasSurfaces canvas_surfaces)
-    : m_canvas_surfaces(canvas_surfaces)
-{
-}
-
 bool ContextRasterTargets::describe_display_list_fonts(ReadonlySpan<Compositing::DisplayListFontDescription> descriptions, Compositing::RegisteredTypefaces const& registered_typefaces)
 {
     if (!m_fonts.add_described_fonts_made_of_registered_typefaces(descriptions, registered_typefaces))
@@ -49,24 +44,29 @@ void ContextRasterTargets::retain_only_image_frames(ReadonlySpan<u64> image_fram
     m_raster_cache.forget_image_frames(m_image_frames.retain_only(image_frame_ids));
 }
 
+void ContextRasterTargets::forget_images()
+{
+    m_raster_cache.forget_images();
+    m_overlay_raster_cache.forget_images();
+}
+
 static RefPtr<Gfx::Font> fallback_font_of_overlay_labels(float font_size_in_points)
 {
     static Optional<Utf16FlyString> s_system_sans_serif_family;
-    auto& font_database = Gfx::FontDatabase::the();
     if (!s_system_sans_serif_family.has_value())
-        s_system_sans_serif_family = font_database.resolve_family("sans-serif"sv, 400, 0);
+        s_system_sans_serif_family = Gfx::FontDatabase::resolve_family("sans-serif"_utf16_fly_string, 400, 0);
     if (s_system_sans_serif_family.has_value()) {
-        if (auto font = font_database.get(*s_system_sans_serif_family, font_size_in_points, 400, Gfx::FontWidth::Normal, 0))
+        if (auto font = Gfx::FontDatabase::get(*s_system_sans_serif_family, font_size_in_points, 400, Gfx::FontWidth::Normal, 0))
             return font;
     }
-    return font_database.get("SerenitySans"_utf16_fly_string, font_size_in_points, 400, Gfx::FontWidth::Normal, 0);
+    return Gfx::FontDatabase::get("SerenitySans"_utf16_fly_string, font_size_in_points, 400, Gfx::FontWidth::Normal, 0);
 }
 
 void ContextRasterTargets::shape_overlay_label(Optional<StringView> font_family, float font_size_in_points, double device_pixel_ratio, StringView text, void* receiver, void (*receive)(void*, RustFFI::FfiOverlayLabel const*))
 {
     RefPtr<Gfx::Font> font;
     if (font_family.has_value())
-        font = Gfx::FontDatabase::the().get(Utf16FlyString::from_utf8(*font_family), font_size_in_points, 400, Gfx::FontWidth::Normal, 0);
+        font = Gfx::FontDatabase::get(Utf16FlyString::from_utf8(*font_family), font_size_in_points, 400, Gfx::FontWidth::Normal, 0);
     if (!font)
         font = fallback_font_of_overlay_labels(font_size_in_points);
     if (!font)
@@ -98,27 +98,6 @@ void ContextRasterTargets::shape_overlay_label(Optional<StringView> font_family,
         .font_ascent = font->pixel_metrics().ascent,
     };
     receive(receiver, &label);
-}
-
-bool ContextRasterTargets::set_drawn_video_sinks(ReadonlySpan<u64> scene_handles, ReadonlySpan<u64> previous_handles)
-{
-    m_scene_video_sinks.clear();
-    for (auto handle : scene_handles)
-        m_scene_video_sinks.set(Media::VideoSinkHandle { handle });
-    auto drawn_video_sinks = m_scene_video_sinks;
-    for (auto handle : previous_handles)
-        drawn_video_sinks.set(Media::VideoSinkHandle { handle });
-    bool changed = drawn_video_sinks.size() != m_drawn_video_sinks.size();
-    for (auto handle : m_drawn_video_sinks) {
-        if (drawn_video_sinks.contains(handle))
-            continue;
-        m_raster_cache.forget_video_sink(handle);
-        changed = true;
-    }
-    if (!changed)
-        return false;
-    m_drawn_video_sinks = move(drawn_video_sinks);
-    return true;
 }
 
 }

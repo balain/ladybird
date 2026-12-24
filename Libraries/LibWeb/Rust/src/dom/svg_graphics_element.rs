@@ -8,6 +8,7 @@
 //! map their coordinate systems.
 //! https://svgwg.org/svg2-draft/types.html#InterfaceSVGGraphicsElement
 
+use crate::dom::entry_node::EntryNode;
 use crate::stage::OnMainThread;
 use libgfx_rust::{AffineTransform, FloatRect, multiply_affine, scale_matrix};
 
@@ -17,7 +18,6 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeKind;
-use crate::layout::svg_formatting_context::FfiAffineTransform;
 pub use crate::layout::svg_formatting_context::FfiSvgTextCharacterCell;
 use crate::painting::paint_read::GeometryRead as _;
 use crate::painting::paintable_geometry::{
@@ -26,8 +26,6 @@ use crate::painting::paintable_geometry::{
 };
 use crate::painting::viewport_mapping::{ViewportSpace, resolved_viewport_mapping};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The element of the parent of `node`, or the host of the shadow root that is its parent.
 fn parent_or_shadow_host_element(node: NodeRef) -> Option<NodeRef> {
@@ -76,9 +74,8 @@ pub(crate) fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
 ///
 /// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_owner_svg_element(element: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_svg_owner_svg_element(element: EntryNode<'_>) -> Option<&NodeCell> {
+    let (_, element) = element.enter();
     // SAFETY: The ancestor is live as long as the element is.
     owner_svg_element(element).map(|owner| unsafe { &*core::ptr::from_ref(owner.cell()) })
 }
@@ -239,7 +236,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM
-fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
+pub(crate) fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
     // 1. If the current element is not in the document, then return null.
     if !element.is_connected() {
         return None;
@@ -355,21 +352,4 @@ pub fn svg_text_content_element_character_cells(
             .flatten()
             .map_or_else(Vec::new, |cells| cells.to_vec())
     })
-}
-
-/// Writes the matrix that getCTM() answers for `element` to `out`, for C++, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_graphics_element_get_ctm(element: &NodeCell, out: &mut FfiAffineTransform) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let Some(ctm) =
-        (unsafe { svg_graphics_element_get_ctm(crate::dom::bindings::OnMainThreadByContract::new(), element) })
-    else {
-        return false;
-    };
-    *out = ctm.into();
-    true
 }

@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::convolver_kernel::{AudioBufferContents, ConvolverDelayLine, ConvolverKernel};
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetConvolverKernel};
-use libweb_rust::web_audio::rendering::render_nodes::create_convolver_render_node;
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::convolver_kernel::{AudioBufferContents, ConvolverDelayLine, ConvolverKernel};
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetConvolverKernel};
+use libweb_webaudio::rendering::render_nodes::create_convolver_render_node;
 
 use super::audio_buffer::AudioBuffer;
 use super::audio_node::{
@@ -25,12 +25,13 @@ use super::audio_node::{
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#ConvolverNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ConvolverNode {
     node: AudioNode,
 
@@ -41,11 +42,7 @@ pub(crate) struct ConvolverNode {
     normalize: Cell<bool>,
 }
 
-impl Inherits<AudioNode> for ConvolverNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(ConvolverNode, AudioNode, node);
 
 impl Wrappable for ConvolverNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {

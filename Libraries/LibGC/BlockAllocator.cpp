@@ -10,7 +10,6 @@
 #include <AK/Mutex.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Platform.h>
-#include <AK/Time.h>
 #include <AK/Try.h>
 #include <LibCore/System.h>
 #include <LibGC/BlockAllocator.h>
@@ -37,7 +36,41 @@ public:
 
     HeapRegion()
     {
+        m_base = reserve();
+        VERIFY(m_base % size == 0);
+        // NB: The guards at either end of the region are never committed.
+        FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), HEAP_REGION_LOW_GUARD_SIZE, size - HEAP_REGION_HIGH_GUARD_SIZE - FFI::CHUNK_SIZE);
+        publish_base(m_base);
+    }
+
+    static void register_base_copy(HeapRegionBaseCopyRegistration& registration)
+    {
+        MutexLocker locker(base_copies_mutex());
+        registration.m_next = exchange(s_base_copies, &registration);
+        if (js_heap_region_base)
+            *registration.m_copy = js_heap_region_base;
+    }
+
+    FlatPtr start() const { return m_base; }
+    FlatPtr end() const { return start() + size; }
+
+private:
+    static FlatPtr reserve()
+    {
         static_assert(sizeof(FlatPtr) >= sizeof(u64));
+
+#if defined(AK_OS_MACOS) && ARCH(AARCH64)
+        // OPTIMIZATION: JIT code decodes a cell pointer with a bitwise OR of the base. AArch64 can do that in a single
+        //               instruction if the base is a power of two, and otherwise has to load the base first. macOS maps
+        //               regions of this size in order of reservation, so the base is not random without this either.
+        for (FlatPtr base = 1 * TiB; base <= 4 * TiB; base *= 2) {
+            auto* reservation = MUST(Core::System::reserve_address_space(size, Core::System::MemoryTag::GarbageCollector, base));
+            if (reinterpret_cast<FlatPtr>(reservation) == base)
+                return base;
+            MUST(Core::System::release_address_space(reservation, size));
+        }
+#endif
+
         Checked<size_t> reservation_size = size;
         reservation_size += size;
         VERIFY(!reservation_size.has_overflow());
@@ -61,25 +94,9 @@ public:
         (void)tail_size;
 #endif
 
-        m_base = aligned_start;
-        VERIFY(m_base % size == 0);
-        // NB: The guards at either end of the region are never committed.
-        FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), HEAP_REGION_LOW_GUARD_SIZE, size - HEAP_REGION_HIGH_GUARD_SIZE - FFI::CHUNK_SIZE);
-        publish_base(m_base);
+        return aligned_start;
     }
 
-    static void register_base_copy(HeapRegionBaseCopyRegistration& registration)
-    {
-        MutexLocker locker(base_copies_mutex());
-        registration.m_next = exchange(s_base_copies, &registration);
-        if (js_heap_region_base)
-            *registration.m_copy = js_heap_region_base;
-    }
-
-    FlatPtr start() const { return m_base; }
-    FlatPtr end() const { return start() + size; }
-
-private:
     static void publish_base(FlatPtr base)
     {
         MutexLocker locker(base_copies_mutex());
@@ -107,16 +124,6 @@ static HeapRegion& heap_region()
     return *region;
 }
 
-void BlockAllocator::wake_decommit_worker_async()
-{
-    FFI::rust_gc_wake_decommit_worker();
-}
-
-AK::Duration BlockAllocator::set_cold_block_age_for_testing(AK::Duration age)
-{
-    return AK::Duration::from_milliseconds(static_cast<i64>(FFI::rust_gc_set_cold_block_age_in_milliseconds(static_cast<u64>(age.to_milliseconds()))));
-}
-
 BlockAllocator::BlockAllocator()
     : m_pool(FFI::rust_gc_block_pool_create())
 {
@@ -137,11 +144,6 @@ void BlockAllocator::return_freed_blocks_to_system()
 size_t BlockAllocator::block_count()
 {
     return FFI::rust_gc_block_pool_block_count(m_pool);
-}
-
-size_t BlockAllocator::returned_block_count_for_testing()
-{
-    return FFI::rust_gc_block_pool_returned_block_count(m_pool);
 }
 
 HeapRegionBaseCopyRegistration::HeapRegionBaseCopyRegistration(FlatPtr& copy)

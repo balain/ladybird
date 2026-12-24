@@ -10,8 +10,6 @@
 
 use core::cell::Cell;
 
-use super::cell::{CellHeader, Gc};
-
 /// Every executable has a tier-up budget that the interpreter counts down: entering the executable costs
 /// `FUNCTION_ENTRY` and every loop back edge costs `LOOP_ITERATION`. A threshold of N therefore means N invocations,
 /// with every FUNCTION_ENTRY / LOOP_ITERATION loop iterations counting as one more invocation.
@@ -101,11 +99,10 @@ pub mod value_feedback {
     }
 }
 
-/// The callees seen by a call site.
+/// The callees seen by a call site. The first ones themselves are in the site's `CallCache`: the feedback is in primitive
+/// storage, which holds no pointers.
 #[repr(C)]
 pub struct CallFeedback {
-    /// The first callee seen at this site. Weak: cleared when the callee dies.
-    pub target: Cell<Option<Gc<CellHeader>>>,
     /// `call_feedback_flags` bits.
     pub flags: Cell<u8>,
     /// How the first callee forwarded the call to another function, a `CallFeedbackForwarding`.
@@ -117,8 +114,6 @@ pub struct CallFeedback {
     pub value_bucket: Cell<u16>,
     /// The `value_feedback` bits of the values the calls returned, which the value bucket is folded into.
     pub value: Cell<u16>,
-    /// The function the first callee forwarded the first call through it to. Weak: cleared when it dies.
-    pub forwarded_target: Cell<Option<Gc<CellHeader>>>,
 }
 
 pub mod call_feedback_flags {
@@ -153,29 +148,29 @@ pub enum CallFeedbackForwarding {
     Bound,
     /// A builtin written in JavaScript that calls its first argument back, like Array.prototype.forEach.
     Callback,
+    /// Reflect.construct with an array-like argument list, constructing an ECMAScript function with itself as the new
+    /// target.
+    Construct,
 }
 
 impl Default for CallFeedback {
     fn default() -> Self {
         Self {
-            target: Cell::new(None),
             flags: Cell::new(call_feedback_flags::NONE),
             forwarding: Cell::new(CallFeedbackForwarding::None as u8),
             forwarded_argument_count: Cell::new(0),
             value_bucket: Cell::new(value_feedback::EMPTY_VALUE_BUCKET_TAG),
             value: Cell::new(value_feedback::NONE),
-            forwarded_target: Cell::new(None),
         }
     }
 }
 
-/// The keys and receivers seen by a property access.
+/// The keys and receivers seen by a property access. The last key itself is in `ExecutableFeedback::last_keys`: the
+/// feedback is in primitive storage, which holds no pointers.
 #[repr(C)]
 pub struct KeyedFeedback {
     /// `keyed_feedback_bits` bits.
     pub bits: Cell<u32>,
-    /// The last string or symbol key seen at this site. Weak: cleared when the key dies.
-    pub last_key: Cell<Option<Gc<CellHeader>>>,
 }
 
 pub mod keyed_feedback_bits {
@@ -204,6 +199,20 @@ pub mod keyed_feedback_bits {
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
     pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
 
+    // The kinds of iterators that GetIterator got, in the keyed feedback slot it shares with the IteratorStep and
+    // IteratorNextUnpack instructions that step them, and arrays it iterates in fast array mode without an iterator.
+    pub const ARRAY_ITERATOR: u32 = 1 << 26;
+    pub const MAP_ITERATOR: u32 = 1 << 27;
+    pub const SET_ITERATOR: u32 = 1 << 28;
+    pub const STRING_ITERATOR: u32 = 1 << 29;
+    pub const OTHER_ITERATOR: u32 = 1 << 30;
+    pub const FAST_ARRAY_MODE: u32 = 1 << 31;
+    pub const ITERATOR_KINDS_MASK: u32 =
+        ARRAY_ITERATOR | MAP_ITERATOR | SET_ITERATOR | STRING_ITERATOR | OTHER_ITERATOR | FAST_ARRAY_MODE;
+    /// GetIterator got an iterator that was the iterable itself, like an array iterator that a for-of loop iterates.
+    /// GetIterator records no keys, so this shares its bit with INT32_INDEX.
+    pub const ITERATED_ITERATOR: u32 = 1 << 0;
+
     pub const fn typed_array_bit(kind: u8) -> u32 {
         1 << (TYPED_ARRAY_SHIFT + kind as u32)
     }
@@ -213,7 +222,6 @@ impl Default for KeyedFeedback {
     fn default() -> Self {
         Self {
             bits: Cell::new(keyed_feedback_bits::NONE),
-            last_key: Cell::new(None),
         }
     }
 }

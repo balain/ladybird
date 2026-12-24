@@ -22,22 +22,21 @@ use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, DirectGetter, DirectGetterFunction, ErrorKind, ErrorType, FunctionObject, Gc, GcRefCell, HostFunction,
     HostObject, HostObjectAllocator, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR,
-    JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_OBJECT, JSCompletion, JSHostClass, JSHostFunctionHooks, JSObject,
-    JSVM, NativeIntrinsicAccessor, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
-    RawNativeFunctionPointer, RawNativeFunctionResult, Realm, Shape, Trace, Value, Visitor, Vm, completion_into_abi,
-    host_class_of, object_from_abi, vm_from_abi,
+    JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_OBJECT, JSCompletion, JSHostClass,
+    JSHostFunctionHooks, JSObject, JSVM, NativeIntrinsicAccessor, Object, PrimitiveString, PropertyAttributes,
+    PropertyKey, RawNativeFunction, RawNativeFunctionPointer, RawNativeFunctionResult, Realm, Shape, Trace, Value,
+    Visitor, Vm, completion_into_abi, host_class_of, object_from_abi, vm_from_abi,
 };
 
 use crate::bindings::cpp_cell::vm_of_cell;
+#[cfg(web_idl_bindings)]
+use crate::bindings::global_object::interface_name_of_global_object;
 use crate::bindings::interface::{
     NavigatorCompatibilityMode, interface_prototype_object, navigator_compatibility_mode,
     realm_exposes_experimental_member, realm_is_secure_context,
 };
 use crate::bindings::realm_data::{RealmData, realm_data, wrapper_world_of};
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
-use crate::html::location_internal_methods::initialize_location_object;
-#[cfg(web_idl_bindings)]
-use crate::html::structured_serialize::cpp::is_exposed;
 
 type IntrinsicMap<K> = HashMap<K, Gc<Object>, BuildHasherDefault<FastHasher>>;
 
@@ -362,11 +361,18 @@ pub(crate) struct ExposureConditions {
     pub(crate) navigator_compatibility_mode: Option<NavigatorCompatibilityMode>,
 }
 
+/// Where an interface or a namespace is exposed.
+pub(crate) struct InterfaceExposure {
+    /// The values of Web::Bindings::InterfaceName of the globals in its exposure set.
+    pub(crate) globals: &'static [u16],
+    pub(crate) conditions: ExposureConditions,
+}
+
 /// A property of a global object that holds an interface object, a legacy factory function or a namespace object.
 pub(crate) struct ExposedInterface {
     pub(crate) name: &'static str,
     pub(crate) accessor: NativeIntrinsicAccessor,
-    pub(crate) conditions: ExposureConditions,
+    pub(crate) conditions: &'static ExposureConditions,
 }
 
 #[cfg(web_idl_bindings)]
@@ -379,7 +385,7 @@ fn iterator_prototype_definition(interface_name: u16) -> &'static IteratorProtot
     crate::bindings::generated::interface_objects::iterator_prototype_definition(interface_name)
 }
 
-/// Sets up the global object of the realm, a wrapper of the global whose interface the value of
+/// Sets up the global object of the realm, a wrapper of the global other than a window whose interface the value of
 /// Web::Bindings::InterfaceName names: the interfaces exposed on it, and the members of that interface.
 #[cfg(web_idl_bindings)]
 pub(crate) fn initialize_global_object(vm: &Vm, realm: Gc<Realm>, interface_name: u16) {
@@ -387,14 +393,67 @@ pub(crate) fn initialize_global_object(vm: &Vm, realm: Gc<Realm>, interface_name
     crate::bindings::generated::interface_objects::initialize_global_object(vm, realm, global, interface_name);
 }
 
-/// Sets up the global object of the realm, a wrapper of a window.
+/// Sets up the global object of the realm, a wrapper of a window, except for the interfaces exposed on it.
 #[cfg(web_idl_bindings)]
 pub(crate) fn initialize_window_global_object(vm: &Vm, realm: Gc<Realm>) {
-    initialize_global_object(
+    let global = realm.global_object();
+    crate::bindings::generated::interface_objects::initialize_window_global_object(vm, realm, global);
+}
+
+/// Defines the interfaces exposed on a window on the global object of the realm, a wrapper of a window.
+#[cfg(web_idl_bindings)]
+pub(crate) fn define_interfaces_exposed_on_window(vm: &Vm, realm: Gc<Realm>) {
+    define_exposed_interfaces(
         vm,
         realm,
-        crate::bindings::generated::interface_objects::WINDOW_INTERFACE_NAME,
+        realm.global_object(),
+        &crate::bindings::generated::interface_objects::WINDOW_EXPOSED_INTERFACES,
     );
+}
+
+/// https://webidl.spec.whatwg.org/#dfn-exposed
+#[cfg(web_idl_bindings)]
+pub(crate) fn is_exposed(interface_name: u16, realm: Gc<Realm>) -> bool {
+    let InterfaceExposure { globals, conditions } =
+        &crate::bindings::generated::interface_objects::INTERFACE_EXPOSURES[usize::from(interface_name)];
+
+    // 1. If construct’s exposure set is not *, and realm.[[GlobalObject]] does not implement an interface that is in
+    //    construct’s exposure set, then return false.
+    if !globals.contains(&interface_name_of_global_object(realm.global_object())) {
+        return false;
+    }
+
+    // 2. If realm’s settings object is not a secure context, and construct is conditionally exposed on
+    //    [SecureContext], then return false.
+    if conditions.secure_context && !realm_is_secure_context(realm) {
+        return false;
+    }
+
+    // AD-HOC: Do not expose experimental interfaces unless the global switch or a site-compatibility rule says so.
+    if let Some(name) = conditions.experimental_name
+        && !realm_exposes_experimental_member(realm, name)
+    {
+        return false;
+    }
+
+    // AD-HOC: An interface only one engine has exists only while the navigator claims to be that engine.
+    if conditions
+        .navigator_compatibility_mode
+        .is_some_and(|mode| mode != navigator_compatibility_mode())
+    {
+        return false;
+    }
+
+    // FIXME: 3. If realm’s settings object’s cross-origin isolated capability is false, and construct is
+    //           conditionally exposed on [CrossOriginIsolated], then return false.
+
+    // 4. Return true.
+    true
+}
+
+#[cfg(not(web_idl_bindings))]
+pub(crate) fn is_exposed(_: u16, _: Gc<Realm>) -> bool {
+    unreachable!("an interface is not exposed without its bindings")
 }
 
 /// Whether the CSSStyleSheet interface is exposed in the realm.
@@ -414,6 +473,11 @@ pub(crate) fn css_style_sheet_is_exposed(_: Gc<Realm>) -> bool {
 #[cfg(not(web_idl_bindings))]
 pub(crate) fn initialize_global_object(_: &Vm, _: Gc<Realm>, _: u16) {
     unreachable!("a global has no interfaces without its bindings")
+}
+
+#[cfg(not(web_idl_bindings))]
+pub(crate) fn define_interfaces_exposed_on_window(_: &Vm, _: Gc<Realm>) {
+    unreachable!("a window has no interfaces without its bindings")
 }
 
 #[cfg(not(web_idl_bindings))]
@@ -552,7 +616,7 @@ pub(crate) fn define_exposed_interfaces(
     let is_secure_context = realm_is_secure_context(realm);
     let navigator_compatibility_mode = navigator_compatibility_mode();
     for interface in interfaces {
-        let conditions = &interface.conditions;
+        let conditions = interface.conditions;
         if conditions.secure_context && !is_secure_context {
             continue;
         }
@@ -671,48 +735,26 @@ pub(crate) fn define_unforgeable_members(vm: &Vm, realm: Gc<Realm>, wrapper: Gc<
     }
 }
 
-/// How the bindings create a new wrapper of an interface implemented in C++.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WrapperCreation {
-    /// With the shape that the realm keeps for the new wrappers of the interface.
-    WithKeptShape,
-    /// With a shape of its own, as the wrappers of a class that is not cacheable across realms get.
-    WithOwnShape,
-    /// As the wrapper of a [Global] interface, which is created once per realm, with a shape of its own.
-    Global,
-    /// As the wrapper of a Location object, with a shape of its own, which the steps that set up a new Location object
-    /// then run on.
-    Location,
-}
-
-/// The host class of the wrappers of an interface implemented in C++, and how the bindings create them.
-pub(crate) struct CppWrapperClass {
-    pub(crate) host_class: &'static JSHostClass,
-    pub(crate) creation: WrapperCreation,
-}
-
 #[cfg(web_idl_bindings)]
-fn cpp_wrapper_class(interface_name: u16) -> &'static CppWrapperClass {
+fn cpp_wrapper_class(interface_name: u16) -> &'static JSHostClass {
     crate::bindings::generated::wrapper_classes::CPP_WRAPPER_CLASSES[usize::from(interface_name)]
-        .as_ref()
         .expect("the interface is implemented in C++ and has wrappers")
 }
 
 #[cfg(not(web_idl_bindings))]
-fn cpp_wrapper_class(_: u16) -> &'static CppWrapperClass {
+fn cpp_wrapper_class(_: u16) -> &'static JSHostClass {
     unreachable!("an interface has no wrappers without its bindings")
 }
 
 /// A new wrapper of the wrappable in the realm, of the host class of the wrappers of the interface implemented in C++
 /// that the Web::Bindings::InterfaceName `interface_name` names. Its prototype is the interface prototype object of the
 /// interface, which the table of interfaces of the realm has, or which the bindings create, and which goes in the table
-/// then. Unless the class is not cacheable across realms, or the interface is [Global], the wrapper gets the shape that
-/// new wrappers of the interface share in the realm, which the table keeps from the first of them on. The unforgeable
-/// members of the interface are then defined on the wrapper.
+/// then. Unless the interface is [Global], the wrapper gets the shape that new wrappers of the interface share in the
+/// realm, which the table keeps from the first of them on. The unforgeable members of the interface are then defined
+/// on the wrapper.
 /// OPTIMIZATION: A new wrapper does not go through the transition from the empty object shape of the realm to the
 ///               interface prototype object, which leads to the same shape for every wrapper of the interface.
-/// NB: The objects of a host class with JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS each get a shape of their own, which
-///     no realm keeps, so their wrappers do not keep a shape. A [Global] wrapper is created once per realm.
+/// NB: A [Global] wrapper is created once per realm.
 ///
 /// # Safety
 ///
@@ -724,39 +766,26 @@ pub(crate) unsafe fn create_wrapper_of_cpp_interface(
     interface_name: u16,
     wrappable: NonNull<c_void>,
 ) -> Gc<HostObject> {
-    let CppWrapperClass { host_class, creation } = *cpp_wrapper_class(interface_name);
-    // NB: The realm of a [Global] wrapper gets its host-defined data after the wrapper is created, and only then does
-    //     setting up the realm's interfaces give the wrapper its prototype.
-    if creation == WrapperCreation::Global && realm.host_defined().is_none() {
-        // SAFETY: Guaranteed by the caller.
-        return unsafe { HostObject::create(vm, realm, host_class, None, Some(wrappable), None) };
-    }
-
-    let keeps_shape = creation == WrapperCreation::WithKeptShape;
-    if keeps_shape {
-        // SAFETY: Guaranteed by the caller.
-        if let Some(wrapper) =
-            unsafe { create_wrapper_with_shape_kept_in_realm(vm, realm, interface_name, host_class, Some(wrappable)) }
-        {
-            define_unforgeable_members(vm, realm, wrapper.upcast(), interface_name);
-            return wrapper;
-        }
-    }
-
-    let prototype = interface_prototype_object(realm, interface_name);
-    // SAFETY: Guaranteed by the caller.
+    let host_class = cpp_wrapper_class(interface_name);
+    // SAFETY: The caller supplies a live realm and a wrappable of the given interface.
     let wrapper = unsafe {
-        if keeps_shape {
-            create_wrapper_with_kept_shape(vm, realm, interface_name, host_class, prototype, Some(wrappable), None)
-        } else {
+        if host_class.has_flag(JS_HOST_CLASS_IS_GLOBAL_OBJECT) {
+            // NB: A new realm sets up its global object's prototype after installing the host-defined data.
+            if realm.host_defined().is_none() {
+                return HostObject::create(vm, realm, host_class, None, Some(wrappable), None);
+            }
+            let prototype = interface_prototype_object(realm, interface_name);
             HostObject::create(vm, realm, host_class, Some(prototype), Some(wrappable), None)
+        } else if let Some(wrapper) =
+            create_wrapper_with_shape_kept_in_realm(vm, realm, interface_name, host_class, Some(wrappable))
+        {
+            wrapper
+        } else {
+            let prototype = interface_prototype_object(realm, interface_name);
+            create_wrapper_with_kept_shape(vm, realm, interface_name, host_class, prototype, Some(wrappable), None)
         }
     };
     define_unforgeable_members(vm, realm, wrapper.upcast(), interface_name);
-    if creation == WrapperCreation::Location {
-        // SAFETY: The wrapper is the live wrapper of a Location object that was just created.
-        unsafe { initialize_location_object(wrapper.as_ptr().cast()) };
-    }
     wrapper
 }
 

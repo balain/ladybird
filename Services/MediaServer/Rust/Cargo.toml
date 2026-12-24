@@ -18,7 +18,7 @@ libaudio_rust = { path = "../../../Libraries/LibAudio/Rust" }
 libcore_rust = { path = "../../../Libraries/LibCore/Rust" }
 libipc_rust = { path = "../../../Libraries/LibIPC/Rust" }
 libmedia_rust = { path = "../../../Libraries/LibMedia/Rust" }
-libmediadecoders_rust = { path = "../../../Libraries/LibMediaCodecs/Rust" }
+libmediadecoders_rust = { path = "../../../Libraries/LibMediaCodecs/Rust", features = ["audio-encoder"] }
 rustc-demangle = "0.1"
 
 [dev-dependencies]
@@ -29,6 +29,8 @@ videodecoderserver_service = { path = "../../VideoDecoderServer/Rust" }
 
 [features]
 default = []
+# The unit tests that call into the C++ the crate calls into, which link it; see the build script.
+test-support = []
 allocator = ["dep:ladybird_allocator"]
 
 [build-dependencies]

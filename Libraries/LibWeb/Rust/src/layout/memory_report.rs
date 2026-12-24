@@ -55,7 +55,7 @@ memory_owners! {
     // Each box's visual context record and node handles.
     VisualContexts => "visualContexts",
     // What the layout stage keeps of one pass for the next: the results of runs and of in-flow blocks, the intrinsic
-    // sizes it measured, and the text it chunked and prepared.
+    // sizes it measured, and the inline content it prepared.
     Memos => "memos",
     // The table of the layout nodes the host made for rows.
     LayoutNodeTable => "layoutNodeTable",
@@ -96,10 +96,7 @@ impl LayoutMemoryReport {
             }
             let mut placements = 0;
             for link in &fragment.children {
-                placements += link.placement.heap_bytes();
-                if let Some(inputs) = link.placement.abspos_layout_inputs() {
-                    placements += self.sizer.arc_shallow(inputs);
-                }
+                placements += link.placement.heap_bytes(&mut self.sizer);
             }
             // NB: A payload counts as its own allocation. What its kind holds beyond that is not walked.
             let payload = fragment

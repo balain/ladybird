@@ -687,9 +687,13 @@ impl ChildImpact {
             }
             impact => impact,
         };
+        impact.including_custom_properties(new, old)
+    }
+
+    fn including_custom_properties(self, new: &Record, old: &Record) -> Self {
         let stores_moved = !same_arc(new.custom_properties(), old.custom_properties())
             || !same_arc(new.inheritable_custom_properties(), old.inheritable_custom_properties());
-        match (impact, stores_moved) {
+        match (self, stores_moved) {
             (ChildImpact::None, true) => ChildImpact::CustomProperties,
             (ChildImpact::ResetReaders, true) => ChildImpact::ResetReadersAndCustomProperties,
             (impact, _) => impact,
@@ -1224,6 +1228,15 @@ impl RetainedState {
         Some(self.custom_property_environments.store(held.identity))
     }
 
+    /// Whether the descendants of `node`, which holds `record`, have styles. See [`Records::displays_descendants`].
+    pub(super) fn displays_descendants(&self, node: StyleNodeID, record: &Arc<Record>) -> bool {
+        record.is_displayed()
+            || self
+                .computed_group_sets
+                .composition_over_record(node, record)
+                .is_some_and(|composition| are_displayed(composition.payloads))
+    }
+
     /// Install the record of a style the host made holding `payloads`, whose computed values are
     /// the initial ones, and answer its identity. Nothing holds
     /// the record yet: the next sweep frees it unless a holder pins it first.
@@ -1238,7 +1251,7 @@ impl RetainedState {
             .map(|live| live.initial.clone())
             .expect("a style the host made inherits from one a pass styled");
         let record = Record::of_initial(&initial, payloads, counter_style_environment_identity);
-        self.install_new_record(Arc::new(record), 0)
+        self.install_new_record(Arc::new(record), derived_record_key_salt(payloads))
     }
 
     /// Install the record of a style derived from that of the record `source` is or composes
@@ -1269,7 +1282,7 @@ impl RetainedState {
                 rare.counter_style_environment_identity = identity;
             }
         }));
-        self.install_new_record(record, 0)
+        self.install_new_record(record, derived_record_key_salt(payloads))
     }
 
     /// Install the record of a sample composed over `source`, holding `payloads`, found by `overlay_hash`, the hash of
@@ -1289,6 +1302,26 @@ impl RetainedState {
             computed::record_dependency_flags(&record.facts(), &record.payloads)
         })
     }
+}
+
+/// The salt of the key a derived record holding `payloads` is found under: a hash of the color, font size, display and
+/// list marker image its groups hold. The key reads only longhands, which a derived record takes from its source, so
+/// records derived from one source, or from the initial style, that inherit different values would otherwise all be
+/// found past one key.
+fn derived_record_key_salt(payloads: &crate::css::computed_values::StyleGroups) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let view = crate::css::computed_value_views::ComputedValuesView::of(payloads);
+    let mut hasher = crate::fast_hash::fast_hasher();
+    view.current_color().hash(&mut hasher);
+    view.font_size().raw_value().hash(&mut hasher);
+    pack_display(view.display()).hash(&mut hasher);
+    // NB: The image is hashed by its address, as hashing its value would read all of a `data:` URL for every record.
+    //     Equal images at different addresses only cost their records a slot each.
+    if view.list_style_image_is_set() {
+        let image = view.inherited_list().list_style_image.data();
+        image.map(std::ptr::from_ref).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Record {
@@ -1661,10 +1694,10 @@ impl RetainedRecords {
     /// emptying their cells for the next pass, and note in `changed` the elements whose records,
     /// or pseudo-element records, are not the ones they held. The records replaced go to
     /// `replaced`, to drop wherever is convenient.
-    pub(super) fn absorb(
+    pub(super) fn absorb<'a>(
         &mut self,
         cells: &mut RecordCells,
-        styled: &[StyleNodeID],
+        styled: impl IntoIterator<Item = &'a StyleNodeID, IntoIter: Clone>,
         mut changed: Option<&mut Vec<StyleNodeID>>,
         replaced: &mut Replaced,
     ) {
@@ -1673,9 +1706,11 @@ impl RetainedRecords {
         // elements do, one per record and set of pseudo-elements, which elements sharing a style
         // share.
         let mut with_pseudo_element_styles: HashMap<(usize, PseudoElementStyles), Arc<Record>> = HashMap::default();
-        for (index, node) in styled.iter().enumerate() {
-            if let Some(ahead) = styled.get(index + RECORDS_AHEAD) {
-                cells.prefetch_record(*ahead);
+        let styled = styled.into_iter();
+        let mut ahead = styled.clone().skip(RECORDS_AHEAD);
+        for node in styled {
+            if let Some(next) = ahead.next() {
+                cells.prefetch_record(*next);
             }
             let slot = node.element_slot();
             let Some(page) = cells.pages[slot / CELL_PAGE_SIZE].get_mut() else {
@@ -2023,6 +2058,13 @@ pub(super) struct Records<'a> {
     inherits_after_change_styles: bool,
 }
 
+/// Whether the computed values `payloads` hold generate boxes, or have descendants that do.
+pub(in super::super) fn are_displayed(payloads: &crate::css::computed_values::StyleGroups) -> bool {
+    !crate::css::computed_value_views::ComputedValuesView::of(payloads)
+        .display()
+        .is_none()
+}
+
 impl<'a> Records<'a> {
     /// The root font inputs the last pass that styled the document element `node` resolved
     /// against, where one did.
@@ -2080,6 +2122,17 @@ impl<'a> Records<'a> {
             return None;
         }
         Some(composition)
+    }
+
+    /// Whether the descendants of `node` have styles: whether its record is displayed, or the animations the host
+    /// composes over that record display it, as a transition does while an element goes to `display: none`.
+    pub(super) fn displays_descendants(&self, node: StyleNodeID) -> bool {
+        self.get(node).is_some_and(|record| {
+            record.is_displayed()
+                || self
+                    .composition_with_transitions(node)
+                    .is_some_and(|composition| are_displayed(composition.payloads))
+        })
     }
 
     fn composition_with_transitions(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
@@ -2236,6 +2289,27 @@ impl<'a> Records<'a> {
         self.state.child_impact_of_records(node, &new.record, old)
     }
 
+    /// Moving custom properties preserves the longhands and excludes pseudo-elements and sampled custom
+    /// properties. Children may still have inherited a composition over the previous record.
+    pub(super) fn child_impact_after_custom_property_move(&self, node: StyleNodeID) -> ChildImpact {
+        let old = self
+            .previous
+            .and_then(|previous| previous.get(node))
+            .expect("a move has a previous record");
+        if self
+            .state
+            .computed_group_sets
+            .composition_over_record(node, old)
+            .is_some()
+        {
+            return self.child_impact(node);
+        }
+        let new = self.get(node).expect("a move kept a record");
+        let impact = ChildImpact::None.including_custom_properties(new, old);
+        debug_assert!(impact == self.child_impact(node));
+        impact
+    }
+
     /// Whether the records this pass computed for the highlight pseudo-elements of `node` hold
     /// other styles than the ones it held before.
     fn highlights_moved(&self, node: StyleNodeID) -> bool {
@@ -2254,13 +2328,19 @@ impl<'a> Records<'a> {
 
     /// The records of the pseudo-elements of `node` that generate a box, by target.
     pub(super) fn pseudo_element_records(&self, node: StyleNodeID) -> &'a [(PseudoElementTarget, Arc<Record>)] {
-        match self.cells.pseudo_element_records(node.element_slot()) {
-            Some(records) => records.as_slice(),
-            None if self.computed(node) => &[],
-            None => self
-                .previous
-                .map_or(&[], |previous| previous.pseudo_element_records(node)),
+        let slot = node.element_slot();
+        if let Some(page) = self.cells.page(slot) {
+            let cell = slot % CELL_PAGE_SIZE;
+            if let Some(records) = page.pseudo_element_records[cell].get() {
+                return records.as_slice();
+            }
+            // An element styled in this pass supersedes its previous pseudo-elements too.
+            if page.held[cell].get().is_some() {
+                return &[];
+            }
         }
+        self.previous
+            .map_or(&[], |previous| previous.pseudo_element_records(node))
     }
 
     pub(super) fn insert_pseudo_element_records(&self, node: StyleNodeID, records: PseudoElementRecords) {
@@ -2575,13 +2655,12 @@ impl<'a> Records<'a> {
     pub(super) fn insert_shared(
         &self,
         node: StyleNodeID,
-        record: Arc<Record>,
         identity: StyleNodeID,
-    ) -> Option<&'a MatchList> {
+    ) -> (&'a Record, Option<&'a MatchList>) {
         let shared = self.held(identity).expect("a shared style has a record");
         self.insert_with_reads(
             node,
-            record,
+            shared.record.clone(),
             identity,
             shared.matches.clone(),
             shared.boxless_pseudo_reads.clone(),
@@ -2597,7 +2676,7 @@ impl<'a> Records<'a> {
         {
             self.insert_pseudo_element_records(node, pseudos.into());
         }
-        shared.matches.as_ref()
+        (&shared.record, shared.matches.as_ref())
     }
 
     fn insert_with_reads(

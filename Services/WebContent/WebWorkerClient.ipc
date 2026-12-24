@@ -2,8 +2,8 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
+#include <LibHTTP/Header.h>
 #include <LibIPC/File.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
@@ -16,54 +16,50 @@
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 
 endpoint WebWorkerClient {
-    did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) => (URL::BlobURLEntry::Token token)
+    did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Web::FileAPI::SerializedBlobURLEntry entry) => (Optional<Utf16String> url, URL::BlobURLEntry::Token token)
     did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) => ()
     did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) => (Web::FileSystem::Response response)
     did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) => (Optional<Web::FileAPI::SerializedBlobURLEntry> entry)
 
     did_close_worker() =|
     did_close_shared_worker() => ()
-    did_finish_loading_worker_script(bool worker_is_secure_context, Optional<URL::URL> creation_url) =|
+    did_set_execution_ready_flag(Optional<URL::URL> creation_url) =|
+    did_finish_loading_worker_script() =|
     did_fail_loading_worker_script() =|
     did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) =|
     did_request_cookie(URL::URL url, HTTP::Cookie::Source source) => (HTTP::Cookie::VersionedCookie cookie)
     did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId environment_id, URL::URL url) => (Vector<HTTP::Cookie::Cookie> cookies)
     did_set_cookie(Web::HTML::EnvironmentId environment_id, URL::URL url, HTTP::Cookie::ParsedCookie cookie) => ()
-    did_request_file(ByteString path, i32 request_id) =|
-    did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) =|
-    did_request_permission_snapshot(URL::Origin top_level_origin) => (Web::Permissions::PermissionSnapshot snapshot)
-    // Answered with media_server_connection_ready() once the Browser knows what the system lets a MediaServer use.
-    request_media_server_connection() =|
-    request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
-    request_compositor_connection() => (Optional<IPC::TransportHandle> handle, u64 compositor_generation)
+    did_request_file(ByteString path) => async (i32 error, Optional<IPC::File> file)
+    did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type) => async (Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
+    did_request_permission_snapshot() => (Web::Permissions::PermissionSnapshot snapshot)
+    request_media_server_connection(IPC::ChannelEnd<MediaServerEndpoint> client) =|
+    request_image_decoder_connection(IPC::ChannelEnd<ImageDecoderServerEndpoint> client) =|
+    request_compositor_connection(IPC::ChannelEnd<CompositorWebContentServerEndpoint> client) => async (u64 compositor_generation)
     did_release_image_decoder() =|
     did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) =|
-    register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) =|
+    register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) =|
     connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) => (Optional<u64> client_id)
     indexed_db_request(u64 client_id, ByteBuffer request) =|
     disconnect_from_indexed_db(u64 client_id) =|
-    did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request) =|
-    did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url) =|
-    did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, u64 request_id) =|
-    did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL creation_url) =|
+    did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request) => async (Web::ServiceWorker::ServiceWorkerJobResult result)
+    did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, URL::URL client_url) => async (Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)
+    did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id) => async (Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)
+    did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, URL::URL creation_url) => async (Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration)
     did_import_service_worker_script(Web::ServiceWorker::ServiceWorkerScriptResource script) =|
     did_use_service_worker_script(URL::URL url) =|
     did_fetch_imported_service_worker_script_from_network() =|
-    did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult result, Vector<String> event_types_to_handle) =|
-    did_finish_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, bool succeeded) =|
-    did_call_service_worker_skip_waiting(u64 request_id) =|
+    did_call_service_worker_skip_waiting() => async ()
     did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message) =|
     did_post_message_to_service_worker_client(String client_id, Web::HTML::SerializedTransferRecord message) =|
     did_change_service_worker_pending_events(bool has_pending_events) =|
-    did_respond_to_service_worker_heartbeat(u64 heartbeat_id) =|
-    did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) =|
-    did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request) =|
+    did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value) => async (Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
+    did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, Web::ServiceWorker::CacheStorageRequest request) => async (Web::ServiceWorker::CacheStorageResult result)
     did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids) =|
-    did_request_service_worker_clients(u64 request_id, String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type) =|
-    did_provide_service_worker_client_snapshots(u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots) =|
-    did_request_service_worker_match(u64 request_id, Web::HTML::EnvironmentId reserved_client, URL::URL url) =|
-    did_request_service_worker_claim(u64 request_id) =|
-    did_request_service_worker_client_navigation(u64 request_id, String client_id, URL::URL url) =|
-    did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
+    did_request_service_worker_clients(String client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type) => async (Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> clients)
+    did_request_service_worker_match(Web::HTML::EnvironmentId reserved_client, URL::URL url) => async (Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match)
+    did_request_service_worker_claim() => async (bool succeeded)
+    did_request_service_worker_client_navigation(String client_id, URL::URL url) => async (Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> client)
+    did_request_service_worker_fetch_channel(Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>> handle)
     did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
 }

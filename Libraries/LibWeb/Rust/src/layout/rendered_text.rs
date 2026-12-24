@@ -6,7 +6,9 @@
 
 use super::LayoutNodeArena;
 use super::node_data::NodeSlotId;
+use super::text_chunker::TextChunkStyle;
 use super::text_transform::{TextFeatures, TextRenderingOptions, render_text};
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::text_transform;
 use ak::character_types::is_ascii_space;
 use std::sync::Arc;
@@ -35,17 +37,36 @@ pub struct RenderedTextEdit {
 /// It is immutable once built, so a publication shares it.
 #[derive(Default)]
 pub(crate) struct RenderedText {
-    pub(crate) text: Vec<u16>,
+    pub(crate) text: Box<[u16]>,
     pub(crate) untransformed_text_is_ascii_whitespace: bool,
     pub(super) features: TextFeatures,
     // NB: UTF-16 offsets into a text node, whose length is a u32; every text node keeps one of these.
     dom_start_offset: u32,
     dom_length_in_code_units: u32,
-    edits: Vec<RenderedTextEdit>,
+    extra: Option<Box<RenderedTextExtras>>,
+}
+
+const _: () = assert!(size_of::<RenderedText>() == 40);
+
+/// Most text has a one-to-one offset mapping and needs no copy of its source.
+#[derive(PartialEq, Eq)]
+struct RenderedTextExtras {
+    edits: Box<[RenderedTextEdit]>,
     /// The DOM text as it was written, kept only under an SVG box: SVG text shapes the element's
     /// raw character data, not the white-space-collapsed rendering every other box uses. Text on a
     /// path also reads text whose parent is not a text box, such as an <a> inside a <textPath>.
-    pub(crate) svg_source_text: Option<Box<[u16]>>,
+    svg_source_text: Option<Box<[u16]>>,
+}
+
+impl RenderedTextExtras {
+    fn if_needed(edits: Vec<RenderedTextEdit>, svg_source_text: Option<Box<[u16]>>) -> Option<Box<Self>> {
+        (!edits.is_empty() || svg_source_text.is_some()).then(|| {
+            Box::new(Self {
+                edits: edits.into_boxed_slice(),
+                svg_source_text,
+            })
+        })
+    }
 }
 
 /// What a text row publishes for the paint side: its rendered text, and the first-letter row that
@@ -168,115 +189,6 @@ pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, roo
     has_text
 }
 
-#[derive(Clone, PartialEq)]
-pub(crate) struct TextChunkCacheKey {
-    pub(crate) should_wrap_lines: bool,
-    pub(crate) should_respect_linebreaks: bool,
-    pub(crate) white_space_collapse: u8,
-    pub(crate) word_break: u8,
-    pub(crate) line_break: u8,
-    pub(crate) line_break_language: super::text_chunker::LineBreakLanguage,
-    pub(crate) case_language: libgfx_rust::font::CaseLanguage,
-    pub(crate) breaks_after_soft_hyphen: bool,
-    pub(crate) font_variant_emoji: u8,
-    /// A frozen cascade only moves when a load fills one of its faces in. The chunks made against it hold it.
-    pub(crate) frozen_font_list: crate::css::style::pointer_key::PointerLookup,
-    /// How many times loads had filled faces of the frozen cascade in, each of which can move the
-    /// font of a chunk.
-    pub(crate) frozen_font_list_fill_generation: u32,
-    pub(crate) splits_at_orientation_changes: bool,
-    /// Whether shaping keeps chunks independent of each other depends on the language they're shaped in.
-    pub(crate) shaping_language: libgfx_rust::text_layout::ShapingLanguage,
-}
-
-pub(crate) struct CachedTextChunks {
-    pub(super) key: TextChunkCacheKey,
-    chunks: CachedChunks,
-    /// The letter and word spacing, as their bits, for which horizontal LTR preparation kept every original chunk
-    /// separate, or `NO_SPACING_NOTED`. The first spacing noted stays.
-    independent_chunks_for_spacing: std::sync::atomic::AtomicU64,
-}
-
-// OPTIMIZATION: Every text node has one of these, which this size fits in an allocation of 96 bytes with its counts.
-const _: () = assert!(size_of::<CachedTextChunks>() <= 80);
-
-enum CachedChunks {
-    Plain(super::text_chunker::ChunkedText),
-    Bidi(Box<BidiChunks>),
-}
-
-struct BidiChunks {
-    chunks: super::text_chunker::ChunkedText,
-    levels: Box<[u8]>,
-}
-
-impl CachedChunks {
-    fn chunks(&self) -> &super::text_chunker::ChunkedText {
-        match self {
-            Self::Plain(chunks) => chunks,
-            Self::Bidi(bidi) => &bidi.chunks,
-        }
-    }
-
-    fn bidi_levels(&self) -> Option<&[u8]> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Bidi(bidi) => Some(&bidi.levels),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        let chunks = self.chunks();
-        size_of_val(&*chunks.chunks)
-            + size_of_val(&*chunks.fonts)
-            + match self {
-                Self::Plain(_) => 0,
-                Self::Bidi(bidi) => size_of::<BidiChunks>() + size_of_val(&*bidi.levels),
-            }
-    }
-}
-
-impl CachedTextChunks {
-    /// What no spacing reads as: both are NaNs with every bit set, and a spacing that did read so would only go
-    /// unnoted.
-    const NO_SPACING_NOTED: u64 = u64::MAX;
-
-    fn spacing_bits(letter_spacing: f32, word_spacing: f32) -> u64 {
-        u64::from(letter_spacing.to_bits()) << 32 | u64::from(word_spacing.to_bits())
-    }
-
-    /// Whether horizontal LTR preparation kept every original chunk separate for this spacing.
-    pub(super) fn has_independent_chunks_for_spacing(&self, letter_spacing: f32, word_spacing: f32) -> bool {
-        let noted = self
-            .independent_chunks_for_spacing
-            .load(std::sync::atomic::Ordering::Relaxed);
-        noted != Self::NO_SPACING_NOTED && noted == Self::spacing_bits(letter_spacing, word_spacing)
-    }
-
-    /// Notes that horizontal LTR preparation kept every original chunk separate for this spacing.
-    pub(super) fn note_independent_chunks_for_spacing(&self, letter_spacing: f32, word_spacing: f32) {
-        use std::sync::atomic::Ordering;
-        let _ = self.independent_chunks_for_spacing.compare_exchange(
-            Self::NO_SPACING_NOTED,
-            Self::spacing_bits(letter_spacing, word_spacing),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-    }
-
-    pub(crate) fn font_of(&self, chunk: &super::text_chunker::TextChunk) -> &libgfx_rust::font::FontHandle {
-        self.chunks.chunks().font_of(chunk)
-    }
-}
-
-impl std::ops::Deref for CachedTextChunks {
-    type Target = [super::text_chunker::TextChunk];
-
-    fn deref(&self) -> &Self::Target {
-        self.chunks.chunks()
-    }
-}
-
 impl TextContent {
     #[cfg(test)]
     pub(crate) fn for_test(text: &str, dom_start: usize, dom_length: usize, edits: Vec<RenderedTextEdit>) -> Self {
@@ -289,7 +201,7 @@ impl TextContent {
                 },
                 dom_start_offset: super::line_box_fragment::code_units_u32(dom_start),
                 dom_length_in_code_units: super::line_box_fragment::code_units_u32(dom_length),
-                edits,
+                extra: RenderedTextExtras::if_needed(edits, None),
                 ..RenderedText::default()
             }),
             ..Self::default()
@@ -301,10 +213,6 @@ impl TextContent {
         &self.rendered
     }
 
-    pub(super) fn rendered_text_edits(&self) -> &[RenderedTextEdit] {
-        &self.edits
-    }
-
     pub(super) fn is_password_input(&self) -> bool {
         self.rendering_key
             .as_ref()
@@ -312,21 +220,19 @@ impl TextContent {
     }
 }
 
-/// What layout keeps beside the rendered text of the text rows it lays out: the chunks the last run that chunked a row
-/// made, and the row's grapheme segmenter. Each keeps the rendered text it was made for, which tells whether the row's
-/// text is still that text. They are indexed by the row's text state in the arena, so boxes without text take no room.
+/// Per-text-row results that can be reused even when the paragraph has to be prepared again.
 pub(crate) struct TextMemos {
-    /// Written in place, while a fork of the arena reads them as they were when it was made.
-    chunks: super::pass_column::ForkSharedRows<Option<ChunksOfText>>,
+    independent_chunks: super::pass_column::ForkSharedRows<Option<Box<IndependentChunks>>>,
     grapheme_segmenters:
         super::pass_column::PassColumn<super::pass_column::ExclusiveRow<Option<GraphemeSegmenterOfText>>>,
 }
 
-/// The chunks a run made of a row's rendered text, and that text.
+/// For horizontal LTR text, shaping across soft wraps can prove that every chunk shapes independently.
+/// Keep the inputs to that decision only where it saves shaping a combined run on the next preparation.
 #[derive(Clone)]
-struct ChunksOfText {
+struct IndependentChunks {
     rendered: Arc<RenderedText>,
-    chunks: Arc<CachedTextChunks>,
+    style: TextChunkStyle,
 }
 
 /// A grapheme segmenter and the rendered text it segments, which it points into, and so drops before.
@@ -338,81 +244,45 @@ struct GraphemeSegmenterOfText {
 impl Default for TextMemos {
     fn default() -> Self {
         Self {
-            chunks: super::pass_column::ForkSharedRows::with_rows_of_no_slot(),
+            independent_chunks: super::pass_column::ForkSharedRows::with_rows_of_no_slot(),
             grapheme_segmenters: super::pass_column::PassColumn::with_rows_of_no_slot(),
         }
     }
 }
 
 impl TextMemos {
-    /// The bytes of the rows and of the chunks they hold.
-    pub(crate) fn heap_size(&self, sizer: &mut crate::heap_size::HeapSizer) -> usize {
-        self.chunks.heap_size(|row| {
-            row.as_ref().map_or(0, |row| {
-                let chunks = sizer.arc_shallow(&row.chunks);
-                if chunks == 0 {
-                    return 0;
-                }
-                chunks + row.chunks.chunks.heap_bytes()
-            })
-        }) + self.grapheme_segmenters.heap_size(|_| 0)
+    pub(crate) fn heap_size(&self) -> usize {
+        self.independent_chunks
+            .heap_size(|memo| memo.as_deref().map_or(0, size_of_val))
+            + self.grapheme_segmenters.heap_size(|_| 0)
     }
 
-    /// The memos of a fork of the arena, which keeps the chunks and makes grapheme segmenters anew.
     pub(crate) fn fork(&self) -> Self {
         Self {
-            chunks: self.chunks.fork(),
+            independent_chunks: self.independent_chunks.fork(),
             grapheme_segmenters: super::pass_column::PassColumn::with_rows_of_no_slot(),
         }
     }
 
-    /// The chunks of this rendered text row for the current style and bidi levels. Surrounding text can change the
-    /// levels without changing the rendered text snapshot.
-    pub(crate) fn text_chunks(
+    pub(super) fn has_independent_chunks(
         &self,
         text_state: u32,
         rendered: &Arc<RenderedText>,
-        key: &TextChunkCacheKey,
-        bidi_levels: Option<&[u8]>,
-        compute: impl FnOnce() -> super::text_chunker::ChunkedText,
-    ) -> Arc<CachedTextChunks> {
-        let index = text_state as usize;
-        let memoized = self.chunks.with_row(index, |memo| match memo {
-            Some(Some(memo))
-                if Arc::ptr_eq(&memo.rendered, rendered)
-                    && memo.chunks.key == *key
-                    && memo.chunks.chunks.bidi_levels() == bidi_levels =>
-            {
-                Some(memo.chunks.clone())
-            }
-            _ => None,
-        });
-        if let Some(memoized) = memoized {
-            return memoized;
-        }
+        style: &TextChunkStyle,
+    ) -> bool {
+        self.independent_chunks.with_row(text_state as usize, |row| {
+            row.and_then(Option::as_deref)
+                .is_some_and(|memo| Arc::ptr_eq(&memo.rendered, rendered) && memo.style == *style)
+        })
+    }
 
-        // A nested measurement can request a different key while an iterator
-        // still uses the previous chunks. Keep the chunks and their fonts alive
-        // until that iterator finishes, even if this snapshot is replaced.
-        let chunks = compute();
-        let entry = Arc::new(CachedTextChunks {
-            key: key.clone(),
-            chunks: match bidi_levels {
-                Some(levels) => CachedChunks::Bidi(Box::new(BidiChunks {
-                    chunks,
-                    levels: levels.into(),
-                })),
-                None => CachedChunks::Plain(chunks),
-            },
-            independent_chunks_for_spacing: std::sync::atomic::AtomicU64::new(CachedTextChunks::NO_SPACING_NOTED),
-        });
-        self.chunks.with_row_mut(index, |memo| {
-            *memo = Some(ChunksOfText {
+    pub(super) fn note_independent_chunks(&self, text_state: u32, rendered: &Arc<RenderedText>, style: TextChunkStyle) {
+        self.independent_chunks.with_row_mut(text_state as usize, |row| {
+            *row = Some(Box::new(IndependentChunks {
                 rendered: rendered.clone(),
-                chunks: entry.clone(),
-            });
+                style,
+            }));
         });
-        entry
     }
 
     /// Runs `read` with the grapheme segmenter of the text row `node`, whose rendered text is `rendered`.
@@ -435,14 +305,14 @@ impl TextMemos {
     }
 
     pub(super) fn cover_text_states(&mut self, text_state_count: usize) {
-        self.chunks.cover_slots(text_state_count);
+        self.independent_chunks.cover_slots(text_state_count);
         self.grapheme_segmenters.cover_slots(text_state_count);
     }
 
     /// Lets go of what the memos keep for the row in `slot`, which the arena freed.
     pub(crate) fn forget(&mut self, text_state: u32) {
         let index = text_state as usize;
-        self.chunks.reset_row_where(index, Option::is_some);
+        self.independent_chunks.reset_row_where(index, Option::is_some);
         if let Some(segmenter) = self.grapheme_segmenters.row_mut(index) {
             *segmenter.get_mut() = None;
         }
@@ -452,9 +322,20 @@ impl TextMemos {
 impl RenderedText {
     /// The bytes the text holds on the heap.
     pub(crate) fn heap_bytes(&self) -> usize {
-        crate::heap_size::vec_bytes(&self.text)
-            + crate::heap_size::vec_bytes(&self.edits)
-            + self.svg_source_text.as_deref().map_or(0, size_of_val)
+        size_of_val(&*self.text)
+            + self.extra.as_deref().map_or(0, |extra| {
+                size_of_val(extra)
+                    + size_of_val(&*extra.edits)
+                    + extra.svg_source_text.as_deref().map_or(0, size_of_val)
+            })
+    }
+
+    pub(super) fn rendered_text_edits(&self) -> &[RenderedTextEdit] {
+        self.extra.as_deref().map_or(&[], |extra| &extra.edits)
+    }
+
+    pub(crate) fn svg_source_text(&self) -> Option<&[u16]> {
+        self.extra.as_ref()?.svg_source_text.as_deref()
     }
 
     fn dom_start(&self) -> usize {
@@ -475,15 +356,14 @@ impl RenderedText {
             && self.features == other.features
             && self.dom_start_offset == other.dom_start_offset
             && self.dom_length_in_code_units == other.dom_length_in_code_units
-            && self.edits == other.edits
-            && self.svg_source_text == other.svg_source_text
+            && self.extra == other.extra
     }
 
     pub(crate) fn dom_offset_for_rendered_text_offset(&self, offset: usize, boundary: RenderedTextBoundary) -> usize {
         let offset = offset.min(self.text.len());
         let mut previous_dom_end = self.dom_start();
         let mut previous_rendered_end = 0;
-        for edit in &self.edits {
+        for edit in self.rendered_text_edits() {
             if offset < edit.rendered_start_offset {
                 return previous_dom_end + offset - previous_rendered_end;
             }
@@ -511,7 +391,8 @@ impl RenderedText {
 
     pub(crate) fn rendered_text_offset_for_dom_offset(&self, offset: usize, boundary: RenderedTextBoundary) -> usize {
         let offset = offset.clamp(self.dom_start(), self.dom_end());
-        rendered_text_offset_for_dom_offset(&self.edits, self.dom_start(), offset, boundary).min(self.text.len())
+        rendered_text_offset_for_dom_offset(self.rendered_text_edits(), self.dom_start(), offset, boundary)
+            .min(self.text.len())
     }
 
     /// Calls `callback` with each DOM offset from `start` through `end`, in order, and the rendered offset that
@@ -527,12 +408,12 @@ impl RenderedText {
         // Start past the edits that end before the first offset, since offsets only grow and the loop below would
         // just step over them; so a range late in a text with many edits doesn't walk them all again.
         let first = start.clamp(self.dom_start(), self.dom_end());
-        let mut edit_index = self
-            .edits
-            .partition_point(|edit| edit.dom_start_offset + edit.dom_length_in_code_units < first);
+        let edits = self.rendered_text_edits();
+        let mut edit_index =
+            edits.partition_point(|edit| edit.dom_start_offset + edit.dom_length_in_code_units < first);
         let (mut previous_dom_end, mut previous_rendered_end) = match edit_index.checked_sub(1) {
             Some(index) => {
-                let edit = &self.edits[index];
+                let edit = &edits[index];
                 (
                     edit.dom_start_offset + edit.dom_length_in_code_units,
                     edit.rendered_start_offset + edit.rendered_length_in_code_units,
@@ -543,7 +424,7 @@ impl RenderedText {
         for dom_offset in start..=end {
             let offset = dom_offset.clamp(self.dom_start(), self.dom_end());
             let rendered_offset = loop {
-                let Some(edit) = self.edits.get(edit_index) else {
+                let Some(edit) = edits.get(edit_index) else {
                     break previous_rendered_end + offset - previous_dom_end;
                 };
                 if offset < edit.dom_start_offset {
@@ -634,6 +515,13 @@ pub(super) fn length_in_code_units(text: &ak::Utf16String) -> usize {
     }
 }
 
+/// Changes to the source text, its range or the language queue their own updates.
+pub(super) fn same_text_rendering_inputs(before: ComputedValuesView<'_>, after: ComputedValuesView<'_>) -> bool {
+    before.inherited_text().text_transform == after.inherited_text().text_transform
+        && before.inherited_text().text_security == after.inherited_text().text_security
+        && before.white_space_collapse() == after.white_space_collapse()
+}
+
 /// Publishes the rendered text of `id`, a live text node with a styled parent, where what it renders changed.
 pub(super) fn ensure_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId) {
     if arena.text_content_needs_sync(id) {
@@ -672,20 +560,16 @@ fn sync_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId) {
         let untransformed_text_is_ascii_whitespace = !masks_text && source.iter().all(|&unit| is_ascii_space(unit));
         let is_svg = super::node_facts::kind_is_svg_box(arena.data(parent).kind.get());
         let svg_source_text = (is_svg && !masks_text).then(|| Box::from(&source[..]));
-        let mut rendered = render_text(source, key.locale.as_deref(), key.options);
-        // OPTIMIZATION: Slicing off a first letter or a transform that changes the length leaves room in the text
-        //               that the row would otherwise keep for as long as the text is unchanged.
-        rendered.text.shrink_to_fit();
+        let rendered = render_text(source, key.locale.as_deref(), key.options);
         let svg_source_text = svg_source_text.or_else(|| is_svg.then(|| Box::from(&rendered.text[..])));
         let content = TextContent {
             rendered: Arc::new(RenderedText {
-                svg_source_text,
                 features: TextFeatures::of(&rendered.text),
-                text: rendered.text,
+                text: rendered.text.into_boxed_slice(),
                 untransformed_text_is_ascii_whitespace,
                 dom_start_offset: options.dom_start_offset,
                 dom_length_in_code_units: options.dom_length_in_code_units,
-                edits: rendered.edits,
+                extra: RenderedTextExtras::if_needed(rendered.edits, svg_source_text),
             }),
             rendering_key: Some(key),
         };
@@ -715,153 +599,90 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_chunk_cache_tracks_line_break_language_changes() {
-        use crate::layout::text_chunker::{ChunkedText, LineBreakLanguage};
-        let content = content("文・", 0, 2, Vec::new());
-        let frozen_font_list =
-            libgfx_rust::font::FrozenFontListRef::new(std::sync::Arc::new(libgfx_rust::font::FrozenFontList::empty()));
-        let mut key = TextChunkCacheKey {
+    fn chunk_style() -> TextChunkStyle {
+        TextChunkStyle {
             should_wrap_lines: true,
             should_respect_linebreaks: false,
             white_space_collapse: 0,
             word_break: 0,
             line_break: crate::css::css_enums::line_break::LOOSE,
-            line_break_language: LineBreakLanguage::Japanese,
+            line_break_language: crate::layout::text_chunker::LineBreakLanguage::Japanese,
             case_language: libgfx_rust::font::CaseLanguage::Default,
             breaks_after_soft_hyphen: true,
             font_variant_emoji: 0,
-            frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(&frozen_font_list, ()),
+            frozen_font_list: libgfx_rust::font::FrozenFontListRef::new(Arc::new(
+                libgfx_rust::font::FrozenFontList::empty(),
+            )),
             frozen_font_list_fill_generation: 0,
             splits_at_orientation_changes: false,
-            shaping_language: Default::default(),
-        };
-        let mut memos = TextMemos::default();
-        memos.cover_text_states(1);
-        let text_state = 0;
-        let mut previous = memos.text_chunks(text_state, content.rendered(), &key, None, ChunkedText::default);
-        for language in [
-            LineBreakLanguage::Other,
-            LineBreakLanguage::Chinese,
-            LineBreakLanguage::Japanese,
-        ] {
-            key.line_break_language = language;
-            let chunks = memos.text_chunks(text_state, content.rendered(), &key, None, ChunkedText::default);
-            assert!(!std::sync::Arc::ptr_eq(&previous, &chunks));
-            let hit = memos.text_chunks(text_state, content.rendered(), &key, None, || {
-                panic!("unchanged language should reuse chunks")
-            });
-            assert!(std::sync::Arc::ptr_eq(&chunks, &hit));
-            previous = chunks;
+            autospace: 0,
+            shaping_language: libgfx_rust::text_layout::ShapingLanguage::from_tag(
+                &"tr".encode_utf16().collect::<Vec<_>>(),
+            ),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
         }
     }
 
     #[test]
-    fn text_chunk_cache_keeps_independent_chunks_apart_by_shaping_language() {
-        use crate::layout::text_chunker::{ChunkedText, LineBreakLanguage};
+    fn independent_chunks_depend_on_text_and_shaping_inputs() {
+        use crate::layout::text_chunker::LineBreakLanguage;
         use libgfx_rust::text_layout::ShapingLanguage;
-        let content = content("fi", 0, 2, Vec::new());
-        let frozen_font_list =
-            libgfx_rust::font::FrozenFontListRef::new(std::sync::Arc::new(libgfx_rust::font::FrozenFontList::empty()));
-        let mut key = TextChunkCacheKey {
-            should_wrap_lines: true,
-            should_respect_linebreaks: false,
-            white_space_collapse: 0,
-            word_break: 0,
-            line_break: crate::css::css_enums::line_break::AUTO,
-            line_break_language: LineBreakLanguage::Other,
-            case_language: libgfx_rust::font::CaseLanguage::Default,
-            breaks_after_soft_hyphen: true,
-            font_variant_emoji: 0,
-            frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(&frozen_font_list, ()),
-            frozen_font_list_fill_generation: 0,
-            splits_at_orientation_changes: false,
-            shaping_language: ShapingLanguage::from_tag(&"tr".encode_utf16().collect::<Vec<_>>()),
-        };
         let mut memos = TextMemos::default();
         memos.cover_text_states(1);
-        let turkish = memos.text_chunks(0, content.rendered(), &key, None, ChunkedText::default);
-        turkish.note_independent_chunks_for_spacing(0.0, 0.0);
-        key.shaping_language = ShapingLanguage::from_tag(&"en".encode_utf16().collect::<Vec<_>>());
-        let english = memos.text_chunks(0, content.rendered(), &key, None, ChunkedText::default);
-        assert!(!std::sync::Arc::ptr_eq(&turkish, &english));
-        assert!(!english.has_independent_chunks_for_spacing(0.0, 0.0));
+        let text = content("fi", 0, 2, Vec::new());
+        let style = chunk_style();
+        let has = |style: &TextChunkStyle| memos.has_independent_chunks(0, text.rendered(), style);
+        assert!(!has(&style));
+        memos.note_independent_chunks(0, text.rendered(), style.clone());
+        assert!(has(&style));
+        assert!(!memos.has_independent_chunks(0, content("fl", 0, 2, Vec::new()).rendered(), &style));
+        assert!(!has(&chunk_style())); // A different font cascade.
+        for language in [LineBreakLanguage::Other, LineBreakLanguage::Chinese] {
+            assert!(!has(&TextChunkStyle {
+                line_break_language: language,
+                ..style.clone()
+            }));
+        }
+        let english = TextChunkStyle {
+            shaping_language: ShapingLanguage::from_tag(&"en".encode_utf16().collect::<Vec<_>>()),
+            ..style.clone()
+        };
+        assert!(!has(&english));
+        assert!(!has(&TextChunkStyle {
+            letter_spacing: 1.0,
+            ..style.clone()
+        }));
+        assert!(!has(&TextChunkStyle {
+            word_spacing: 1.0,
+            ..style.clone()
+        }));
+        assert!(!has(&TextChunkStyle {
+            frozen_font_list_fill_generation: 1,
+            ..style.clone()
+        }));
+
+        let fork = memos.fork();
+        memos.note_independent_chunks(0, text.rendered(), english.clone());
+        assert!(has(&english));
+        assert!(!has(&style));
+        assert!(fork.has_independent_chunks(0, text.rendered(), &style));
     }
 
     #[test]
-    fn text_chunk_users_survive_cache_and_snapshot_replacement() {
-        use super::TextChunkCacheKey;
-        use crate::layout::text_chunker::{ChunkedText, GraphemeContinuation, TextChunk};
-        use std::sync::Arc;
-
+    fn text_memos_and_publications_follow_rendered_text_replacement() {
         let mut arena = LayoutNodeArena::new();
         let mut scratch = crate::layout::run_state::LayoutScratch::default();
         let node = arena.allocate_for_test().slot;
         arena.set_text_content(node, content("hello", 0, 5, Vec::new()));
         scratch.apply_memo_invalidations(&mut arena);
-        let text_chunks = |scratch: &crate::layout::run_state::LayoutScratch,
-                           arena: &LayoutNodeArena,
-                           key: &TextChunkCacheKey,
-                           bidi_levels: Option<&[u8]>,
-                           compute: &dyn Fn() -> ChunkedText| {
-            scratch.text_memos().text_chunks(
-                arena.text_state_index(node).unwrap(),
-                arena.text_content(node).unwrap().rendered(),
-                key,
-                bidi_levels,
-                compute,
-            )
-        };
-        let frozen_font_list =
-            libgfx_rust::font::FrozenFontListRef::new(std::sync::Arc::new(libgfx_rust::font::FrozenFontList::empty()));
-        let key = TextChunkCacheKey {
-            should_wrap_lines: true,
-            should_respect_linebreaks: false,
-            white_space_collapse: 0,
-            word_break: 0,
-            line_break: crate::css::css_enums::line_break::AUTO,
-            line_break_language: crate::layout::text_chunker::LineBreakLanguage::Other,
-            case_language: libgfx_rust::font::CaseLanguage::Default,
-            breaks_after_soft_hyphen: true,
-            font_variant_emoji: 0,
-            frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(&frozen_font_list, ()),
-            frozen_font_list_fill_generation: 0,
-            splits_at_orientation_changes: false,
-            shaping_language: Default::default(),
-        };
-        let chunk = TextChunk {
-            start: 0,
-            length: 5,
-            font_index: 0,
-            has_breaking_newline: false,
-            has_breaking_tab: false,
-            is_all_whitespace: false,
-            can_break_after: true,
-            grapheme_continuation: GraphemeContinuation::None,
-            bidi_level: 0,
-        };
-        let font = unsafe { libgfx_rust::font::FontHandle::intern(std::ptr::dangling()) };
-        let chunked_hello = || ChunkedText {
-            chunks: Box::new([chunk]),
-            fonts: Box::new([font.clone()]),
-            frozen_font_list_held_for_memo_key: None,
-        };
-        let levels = [1; 5];
-        let original = text_chunks(&scratch, &arena, &key, Some(&levels), &chunked_hello);
-        let hit = text_chunks(&scratch, &arena, &key, Some(&[1; 5]), &|| {
-            panic!("matching bidi levels should reuse chunks")
-        });
-        assert!(Arc::ptr_eq(&original, &hit));
-        drop(hit);
-        let original_weak = Arc::downgrade(&original);
-        let replacement = text_chunks(&scratch, &arena, &key, Some(&[0; 5]), &ChunkedText::default);
-        assert!(replacement.is_empty());
-        assert_eq!(&**original, std::slice::from_ref(&chunk));
-        assert_eq!(Arc::strong_count(&original), 1);
-        drop(original);
-        assert!(original_weak.upgrade().is_none());
-
-        let replacement_weak = Arc::downgrade(&replacement);
+        let state = arena.text_state_index(node).unwrap();
+        let style = chunk_style();
+        scratch.text_memos().note_independent_chunks(
+            state,
+            arena.text_content(node).unwrap().rendered(),
+            style.clone(),
+        );
         let published = arena.publish_paint_facts().text;
         let published_text = |published: &crate::cow_column::ColumnSnapshot<PublishedTextSlot, SLOTS_PER_CHUNK>| {
             published
@@ -874,7 +695,11 @@ mod tests {
         let published_hello = published_text(&published);
         arena.set_text_content(node, content("hello", 0, 5, Vec::new()));
         scratch.apply_memo_invalidations(&mut arena);
-        assert_eq!(Arc::strong_count(&replacement), 2);
+        assert!(
+            scratch
+                .text_memos()
+                .has_independent_chunks(state, &published_hello, &style)
+        );
         // The same content keeps the rendered text the publication shares.
         assert!(std::sync::Arc::ptr_eq(
             &published_hello,
@@ -882,23 +707,27 @@ mod tests {
         ));
         arena.set_text_content(node, content("goodbye", 0, 7, Vec::new()));
         scratch.apply_memo_invalidations(&mut arena);
-        assert_eq!(Arc::strong_count(&replacement), 1);
+        assert!(
+            !scratch
+                .text_memos()
+                .has_independent_chunks(state, &published_hello, &style)
+        );
         // A publication keeps the rendered text it was made with.
         assert_eq!(
             published_text(&published).text,
-            "hello".encode_utf16().collect::<Vec<_>>()
+            "hello".encode_utf16().collect::<Box<[_]>>()
         );
         assert_eq!(
             published_text(&arena.publish_paint_facts().text).text,
-            "goodbye".encode_utf16().collect::<Vec<_>>()
+            "goodbye".encode_utf16().collect::<Box<[_]>>()
         );
-        let new_chunks = text_chunks(&scratch, &arena, &key, None, &chunked_hello);
-        assert_eq!(&**new_chunks, std::slice::from_ref(&chunk));
-        drop(replacement);
-        assert!(replacement_weak.upgrade().is_none());
+        let goodbye = arena.text_content(node).unwrap().rendered().clone();
+        scratch
+            .text_memos()
+            .note_independent_chunks(state, &goodbye, style.clone());
         let _ = arena.free_subtree(node);
         scratch.apply_memo_invalidations(&mut arena);
-        assert_eq!(Arc::strong_count(&new_chunks), 1);
+        assert!(!scratch.text_memos().has_independent_chunks(state, &goodbye, &style));
     }
 
     #[test]
@@ -1020,7 +849,7 @@ mod tests {
         arena.set_text_content(node, content("SSS", 0, 2, vec![edit(1, 1, 1, 2)]));
         assert_ne!(arena.data(parent).fragment_cache_epoch, epoch);
         assert_eq!(arena.rendered_text_offset_for_dom_offset(node, 1, Start), 1);
-        assert_eq!(arena.dom_offset_for_rendered_text_offset(node, 2, End), 2);
+        assert_eq!(arena.dom_offset_mapper(node)(2, End), 2);
     }
 
     fn rendering_key_for_three_digits() -> TextRenderingKey {
@@ -1105,7 +934,7 @@ mod tests {
             arena.write_shape(node).set_kind(NodeKind::TextNode);
             node
         });
-        arena.enroll_built_text_rows_for_content_sync([detached, read, removed].into_iter());
+        arena.enroll_built_text_rows_for_content_sync(&[detached, read, removed]);
         let mut rendered = content("123", 0, 3, Vec::new());
         rendered.rendering_key = Some(rendering_key_for_three_digits());
         arena.set_text_content(read, rendered);

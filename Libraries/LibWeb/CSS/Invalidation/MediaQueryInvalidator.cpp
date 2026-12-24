@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/RootHashTable.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/Invalidation/MediaQueryInvalidator.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -39,7 +38,7 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
         if (!style_sheet.evaluate_media_queries(document, result))
             return;
         if (result.font_rule_inputs_changed)
-            style_sheet.reload_fonts_after_media_query_change();
+            StyleEngineFFI::rust_sheet_fonts_changed(style_sheet.native_sheet().handle(), nullptr, StyleEngineFFI::FfiSheetFontsChange::MediaQueries);
         // The evaluation recorded the changed rule conditions already; publish the sheet gate too.
         StyleEngineFFI::rust_sheet_record_conditions_for_owners(style_sheet.native_sheet().handle());
         style_sheet.for_each_owning_style_scope([&](StyleScope const& style_scope) {
@@ -60,12 +59,12 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
                 return;
             document.style_scope().invalidate_style_cache();
             document.style_scope().invalidate_counter_style_cache();
-            style_sheet.reload_fonts_after_media_query_change();
+            StyleEngineFFI::rust_sheet_fonts_changed(style_sheet.native_sheet().handle(), nullptr, StyleEngineFFI::FfiSheetFontsChange::MediaQueries);
         });
     }
 
     document.for_each_shadow_root([&](auto& shadow_root) {
-        shadow_root.style_scope().for_each_active_css_style_sheet(evaluate_author_sheet);
+        StyleScope { shadow_root }.for_each_active_css_style_sheet(evaluate_author_sheet);
     });
 
     Parser::ValueParserFFI::rust_style_sheets_evaluate_shared_compiled_media(document.style_computer().style_engine().host(), &document,
@@ -79,7 +78,7 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
     for (auto scope : scopes_with_changed_layer_order)
         StyleEngineFFI::rust_style_scope_publish_cascade_layer_order(scope.ptr());
     if (scopes_with_changed_layer_order.contains(document))
-        document.fonts()->synchronize_css_connected_font_order();
+        StyleEngineFFI::rust_sheet_fonts_changed(nullptr, &document, StyleEngineFFI::FfiSheetFontsChange::ConnectedFontOrder);
 }
 
 }

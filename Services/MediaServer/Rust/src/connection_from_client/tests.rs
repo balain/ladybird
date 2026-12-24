@@ -7,13 +7,14 @@
 use super::*;
 use crate::connection_from_controller::{CONTROLLER, ConnectionFromController};
 use crate::decoders::decoder_registrations::audio_decoders;
-use crate::decoders::registry::install_audio_decoders;
 use crate::decoders::registry::tests::lock_installed_decoders_for_test;
+use crate::decoders::registry::{install_audio_decoders, install_video_decoders};
 use crate::ipc_types::media_client::Message as ClientMessage;
 use crate::ipc_types::media_server_control::{self, messages as control_messages};
-use crate::ipc_types::media_server_control_client::{self, Message as ControlClientMessage};
+use crate::ipc_types::media_server_control_client::{self, Message as ControlClientMessage, messages as broker};
 use crate::tests::{TimeLimit, read_test_file};
 use ak::time::Duration;
+use libaudio_rust::client_connection::AudioServerEnd;
 use libaudio_rust::playback_group_id::PlaybackGroupId;
 use libcore_rust::core_event_loop::OwnedCoreEventLoop;
 use libipc_rust::wire::{Endpoint, EndpointMessage, SyncMessage, Utf8String};
@@ -22,8 +23,10 @@ use libmedia_rust::media_source_extensions::MAXIMUM_SOURCE_BUFFERS_PER_PLAYBACK_
 use libmedia_rust::media_support::MediaSupport;
 use libmedia_rust::playback_mode::PlaybackMode;
 use libmedia_rust::playback_states::playback_state::PlaybackState;
-use libmedia_rust::seek_mode::SeekMode;
+use libmedia_rust::seek_mode::{SeekDecision, SeekMode};
+use libmedia_rust::video_decoder_registry::VideoDecoderSet;
 use libmedia_rust::video_sink_handle::VideoSinkHandle;
+use libmediadecoders_rust::decoder_registrations::ffmpeg_video_decoders;
 use libmediadecoders_rust::ffi::load_bundled_ffmpeg;
 use std::sync::MutexGuard;
 
@@ -45,6 +48,43 @@ impl<Local: Endpoint, Remote: Endpoint> Peer<Local, Remote> {
 
     fn post<Message: EndpointMessage<Endpoint = Remote>>(&self, message: Message) {
         self.connection.post(message).unwrap();
+    }
+
+    fn reply<Response: EndpointMessage<Endpoint = Local>>(&self, request_id: u64, response: Response) {
+        let poster: Arc<dyn libipc_rust::ReplyPoster> = self.connection.clone();
+        libipc_rust::Reply::new(libipc_rust::ReplyTo::new(Arc::downgrade(&poster), request_id)).send(response);
+    }
+
+    // Lets go of a request without a reply.
+    fn abandon<Response: EndpointMessage<Endpoint = Local>>(&self, request_id: u64) {
+        let poster: Arc<dyn libipc_rust::ReplyPoster> = self.connection.clone();
+        let reply_to = libipc_rust::ReplyTo::new(Arc::downgrade(&poster), request_id);
+        drop(libipc_rust::Reply::<Response>::new(reply_to));
+    }
+
+    fn call<Request>(&self, request: Request) -> std::sync::mpsc::Receiver<Request::Response>
+    where
+        Request: libipc_rust::wire::AsyncMessage<Endpoint = Remote>,
+        Request::Response: Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.connection
+            .call(request, move |response| sender.send(response.unwrap()).unwrap())
+            .unwrap();
+        receiver
+    }
+
+    fn answer<T>(&mut self, server: &Server, receiver: std::sync::mpsc::Receiver<T>) -> T {
+        let limit = TimeLimit::start();
+        loop {
+            self.dispatcher.next_message().unwrap();
+            if let Ok(response) = receiver.try_recv() {
+                return response;
+            }
+            assert!(!limit.has_passed());
+            server.pump();
+            std::thread::yield_now();
+        }
     }
 
     // Blocks another thread on the request while the server's event loop runs here.
@@ -144,12 +184,9 @@ impl Server {
     }
 
     fn connect_renderer(&self, controller: &ControllerPeer) -> (i32, RendererPeer) {
-        let response = controller.request(&self.event_loop, control_messages::ConnectNewClient);
-        let handle = response.handle.expect("The server connected no renderer");
-        (
-            response.client_id,
-            Peer::connect(Transport::from_handle(handle.0).unwrap()),
-        )
+        let (renderer, client) = ChannelEnd::with_transport_of_peer().unwrap();
+        controller.request(&self.event_loop, control_messages::ConnectNewClient { client });
+        (newest_connection().unwrap().client_id(), Peer::connect(renderer))
     }
 
     fn pump(&self) {
@@ -171,6 +208,7 @@ fn install_decoders() -> MutexGuard<'static, ()> {
     let installed_decoders = lock_installed_decoders_for_test();
     load_bundled_ffmpeg().unwrap();
     install_audio_decoders(vec![audio_decoders()]);
+    install_video_decoders(vec![VideoDecoderSet::Registrations(ffmpeg_video_decoders())]);
     installed_decoders
 }
 
@@ -187,10 +225,7 @@ fn a_misbehaving_controller_is_disconnected_and_ends_the_server() {
     let server = Server::create();
     let (_, mut controller_peer) = server.connect_controller();
 
-    controller_peer.post(control_messages::AudioServerConnectionReady {
-        request_id: 1,
-        handle: None,
-    });
+    controller_peer.reply(1, broker::RequestVideoDecoderServerConnectionResponse);
     controller_peer.wait_until_closed(&server.event_loop);
     assert!(CONTROLLER.with_borrow(Option::is_none));
     assert_eq!(take_termination_status(), Some(0));
@@ -213,8 +248,7 @@ fn a_misbehaving_renderer_is_disconnected() {
     assert_eq!(take_termination_status(), None);
 
     controller_peer.post(control_messages::ConnectVideoPresentationChannel {
-        client_id: first_renderer_id,
-        handle: TransportHandle(Transport::create_paired().unwrap().1),
+        client: ChannelEnd::with_transport_of_peer().unwrap().1,
     });
     server.pump();
     assert_eq!(take_termination_status(), None);
@@ -341,23 +375,22 @@ fn a_media_stream_plays_to_its_end_with_reports_carrying_seek_request_ids() {
         _ => None,
     });
 
-    renderer.post(messages::Seek {
+    let decision = renderer.call(messages::Seek {
         session_id: 1,
         seek_request_id: 3,
         timestamp: Duration::from_milliseconds(900),
         mode: SeekMode::Accurate,
     });
-    // Every report sent once the seek is applied carries its ID, the first of them being the decision.
+    // The decision precedes every state report that carries the new seek ID.
     let mut seek_was_decided = false;
     let mut reports_after_the_seek = Vec::new();
     renderer.wait_for(&server.event_loop, |message| match message {
-        ClientMessage::PlaybackSessionSeekDecided(decided) => {
-            assert_eq!(decided.seek_request_id, 3);
-            assert!(reports_after_the_seek.is_empty());
-            seek_was_decided = true;
-            None
-        }
         ClientMessage::PlaybackSessionStateChanged(changed) => {
+            if let Ok(response) = decision.try_recv() {
+                assert!(reports_after_the_seek.is_empty());
+                assert_eq!(response.decision, SeekDecision::Seek);
+                seek_was_decided = true;
+            }
             if !seek_was_decided {
                 assert_eq!(changed.applied_seek_request_id, 2);
                 return None;
@@ -675,30 +708,17 @@ fn audio_data_is_decoded_to_shared_planar_samples() {
     let (_, controller_peer) = server.connect_controller();
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
-    renderer.post(messages::DecodeAudioData {
-        request_id: 4,
+    let decoded = renderer.call(messages::DecodeAudioData {
         data: shared_buffer_holding(&read_test_file("WAV/tone_8000_stereo.wav")),
         output_sample_rate: 8000,
     });
-    renderer.post(messages::DecodeAudioData {
-        request_id: 5,
+    let failed = renderer.call(messages::DecodeAudioData {
         data: shared_buffer_holding(b"This is not audio."),
         output_sample_rate: 8000,
     });
 
-    let mut decoded = None;
-    let mut failed = None;
-    renderer.wait_for(&server.event_loop, |message| {
-        match message {
-            ClientMessage::AudioDataDecoded(audio_data) => decoded = Some(audio_data),
-            ClientMessage::AudioDataDecodeFailed(failure) => failed = Some(failure),
-            _ => {}
-        }
-        (decoded.is_some() && failed.is_some()).then_some(())
-    });
-
-    let decoded = decoded.unwrap();
-    assert_eq!(decoded.request_id, 4);
+    let decoded = renderer.answer(&server, decoded);
+    assert!(decoded.error.is_none());
     assert_eq!(decoded.sample_rate, 8000);
     assert_eq!(decoded.channel_count, 2);
     assert_eq!(decoded.frame_count, 40000);
@@ -715,11 +735,10 @@ fn audio_data_is_decoded_to_shared_planar_samples() {
     assert!(samples.iter().any(|sample| sample.abs() > 0.1));
     assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
 
-    assert_eq!(failed.unwrap().request_id, 5);
+    assert!(renderer.answer(&server, failed).error.is_some());
 
     // A request that can't be answered is misbehavior.
     renderer.post(messages::DecodeAudioData {
-        request_id: 6,
         data: shared_buffer_holding(&read_test_file("WAV/tone_8000_stereo.wav")),
         output_sample_rate: 0,
     });
@@ -733,17 +752,12 @@ fn audio_data_larger_than_any_array_buffer_fails_to_decode() {
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
     let byte_count = usize::try_from(MAXIMUM_MEDIA_DATA_BYTES + 1).unwrap();
-    renderer.post(messages::DecodeAudioData {
-        request_id: 7,
+    let failure = renderer.call(messages::DecodeAudioData {
         data: AnonymousBuffer::create(byte_count).unwrap(),
         output_sample_rate: 8000,
     });
-    let failure = renderer.wait_for(&server.event_loop, |message| match message {
-        ClientMessage::AudioDataDecodeFailed(failure) => Some(failure),
-        _ => None,
-    });
-    assert_eq!(failure.request_id, 7);
-    assert_eq!(failure.error.category(), DecoderErrorCategory::Memory);
+    let failure = renderer.answer(&server, failure).error.unwrap();
+    assert_eq!(failure.category(), DecoderErrorCategory::Memory);
 }
 
 #[test]
@@ -755,17 +769,12 @@ fn empty_audio_data_fails_to_decode() {
     let Ok(empty) = AnonymousBuffer::create(0) else {
         return;
     };
-    renderer.post(messages::DecodeAudioData {
-        request_id: 8,
+    let failure = renderer.call(messages::DecodeAudioData {
         data: empty,
         output_sample_rate: 8000,
     });
-    let failure = renderer.wait_for(&server.event_loop, |message| match message {
-        ClientMessage::AudioDataDecodeFailed(failure) => Some(failure),
-        _ => None,
-    });
-    assert_eq!(failure.request_id, 8);
-    assert_eq!(failure.error.category(), DecoderErrorCategory::Corrupted);
+    let failure = renderer.answer(&server, failure).error.unwrap();
+    assert_eq!(failure.category(), DecoderErrorCategory::Corrupted);
     assert!(renderer.connection.is_open());
 }
 
@@ -802,14 +811,9 @@ fn a_media_stream_chunk_ending_past_the_largest_byte_offset_is_misbehavior() {
 fn demux_video_frames(
     server: &Server,
     renderer: &mut RendererPeer,
-    request_id: u64,
     media: AnonymousBuffer,
-) -> client_messages::VideoFramesDemuxed {
-    renderer.post(messages::DemuxVideoFrames { request_id, media });
-    renderer.wait_for(&server.event_loop, |message| match message {
-        ClientMessage::VideoFramesDemuxed(reply) => Some(reply),
-        _ => None,
-    })
+) -> messages::DemuxVideoFramesResponse {
+    renderer.request(&server.event_loop, messages::DemuxVideoFrames { media })
 }
 
 #[test]
@@ -819,8 +823,7 @@ fn video_frames_are_demuxed_into_shared_memory() {
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
     let media = read_test_file("vp9_in_webm.webm");
-    let reply = demux_video_frames(&server, &mut renderer, 8, shared_buffer_holding(&media));
-    assert_eq!(reply.request_id, 8);
+    let reply = demux_video_frames(&server, &mut renderer, shared_buffer_holding(&media));
     assert_eq!(reply.codec_id, CodecID::VP9);
     assert_eq!(reply.frame_sizes.len(), 25);
     assert_eq!(reply.frame_durations.len(), 25);
@@ -863,9 +866,8 @@ fn media_without_a_readable_video_track_is_demuxed_to_no_frames() {
     if let Ok(empty) = AnonymousBuffer::create(0) {
         unreadable.push(empty);
     }
-    for (request_id, media) in (20..).zip(unreadable) {
-        let reply = demux_video_frames(&server, &mut renderer, request_id, media);
-        assert_eq!(reply.request_id, request_id);
+    for media in unreadable {
+        let reply = demux_video_frames(&server, &mut renderer, media);
         assert!(reply.frame_sizes.is_empty());
         assert!(reply.frame_durations.is_empty());
         assert!(reply.frame_keyframe_flags.is_empty());
@@ -881,7 +883,6 @@ fn a_video_frame_demux_request_without_media_is_misbehavior() {
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
     renderer.post(messages::DemuxVideoFrames {
-        request_id: 9,
         media: AnonymousBuffer::empty(),
     });
     renderer.wait_until_closed(&server.event_loop);
@@ -928,35 +929,26 @@ fn requests_beyond_the_thread_pool_work_limit_fail() {
     }
     drop(connection);
 
-    renderer.post(messages::DecodeAudioData {
-        request_id: 10,
+    let failure = renderer.call(messages::DecodeAudioData {
         data: shared_buffer_holding(&read_test_file("WAV/tone_8000_stereo.wav")),
         output_sample_rate: 8000,
     });
-    let failure = renderer.wait_for(&server.event_loop, |message| match message {
-        ClientMessage::AudioDataDecodeFailed(failure) => Some(failure),
-        _ => None,
-    });
-    assert_eq!(failure.request_id, 10);
+    assert!(renderer.answer(&server, failure).error.is_some());
 
     let media = read_test_file("vp9_in_webm.webm");
-    let reply = demux_video_frames(&server, &mut renderer, 11, shared_buffer_holding(&media));
-    assert_eq!(reply.request_id, 11);
+    let reply = demux_video_frames(&server, &mut renderer, shared_buffer_holding(&media));
     assert_eq!(reply.codec_id, CodecID::Unknown);
     assert!(reply.frame_sizes.is_empty());
     assert!(reply.frame_data.shared_memory.is_none());
 
     drop(release_sender);
     let time_limit = TimeLimit::start();
-    let mut request_id = 12;
     loop {
-        let reply = demux_video_frames(&server, &mut renderer, request_id, shared_buffer_holding(&media));
-        assert_eq!(reply.request_id, request_id);
+        let reply = demux_video_frames(&server, &mut renderer, shared_buffer_holding(&media));
         if reply.frame_sizes.len() == 25 {
             break;
         }
         assert!(!time_limit.has_passed(), "The pool's work never finished");
-        request_id += 1;
     }
     assert!(renderer.connection.is_open());
 }
@@ -968,91 +960,47 @@ fn capabilities_and_media_support_are_reported_by_request_id() {
     let (_, controller_peer) = server.connect_controller();
     let (_, mut renderer) = server.connect_renderer(&controller_peer);
 
-    renderer.post(messages::RequestDecoderCapabilities {
-        request_id: 1,
+    let supported = renderer.call(messages::RequestDecoderCapabilities {
         codecs_parameter: Utf8String::from("opus, flac"),
     });
-    renderer.post(messages::RequestDecoderCapabilities {
-        request_id: 2,
+    let unknown = renderer.call(messages::RequestDecoderCapabilities {
         codecs_parameter: Utf8String::from("opus,unknown"),
     });
-    renderer.post(messages::RequestFileMediaSupport {
-        request_id: 3,
+    let ogg = renderer.call(messages::RequestFileMediaSupport {
         r#type: Utf8String::from("audio"),
         subtype: Utf8String::from("ogg"),
         codecs_parameter: Some(Utf8String::from("opus")),
     });
-    renderer.post(messages::RequestFileMediaSupport {
-        request_id: 4,
+    let other = renderer.call(messages::RequestFileMediaSupport {
         r#type: Utf8String::from("audio"),
         subtype: Utf8String::from("x-unknown"),
         codecs_parameter: None,
     });
 
-    let mut capabilities = HashMap::new();
-    let mut support = HashMap::new();
-    renderer.wait_for(&server.event_loop, |message| {
-        match message {
-            ClientMessage::DecoderCapabilitiesReported(reported) => {
-                capabilities.insert(reported.request_id, reported.capabilities);
-            }
-            ClientMessage::FileMediaSupportReported(reported) => {
-                support.insert(reported.request_id, reported.info.support);
-            }
-            _ => {}
-        }
-        (capabilities.len() == 2 && support.len() == 2).then_some(())
-    });
-    assert!(capabilities[&1].is_some());
-    assert!(capabilities[&2].is_none());
-    assert_eq!(support[&3], MediaSupport::Probably);
-    assert_eq!(support[&4], MediaSupport::NotSupported);
+    assert!(renderer.answer(&server, supported).capabilities.is_some());
+    assert!(renderer.answer(&server, unknown).capabilities.is_none());
+    assert_eq!(renderer.answer(&server, ogg).info.support, MediaSupport::Probably);
+    assert_eq!(renderer.answer(&server, other).info.support, MediaSupport::NotSupported);
 }
 
 #[test]
-fn audio_server_transports_are_answered_by_request_id() {
+fn a_client_for_the_audio_server_goes_to_the_browser() {
     let server = Server::create();
     let (controller, mut controller_peer) = server.connect_controller();
 
-    let answers: Arc<std::sync::Mutex<Vec<(u64, bool)>>> = Arc::default();
-    for request in [1, 2] {
-        let answers = answers.clone();
-        controller.request_audio_server_transport(Box::new(move |handle| {
-            answers.lock().unwrap().push((request, handle.is_ok()));
-        }));
-    }
-    let mut request_ids = Vec::new();
-    controller_peer.wait_for(&server.event_loop, |message| {
-        if let ControlClientMessage::RequestAudioServerConnection(request) = message {
-            request_ids.push(request.request_id);
-        }
-        (request_ids.len() == 2).then_some(())
+    let (transport, client) = AudioServerEnd::with_transport_of_peer().unwrap();
+    controller.connect_to_audio_server(client);
+    let client = controller_peer.wait_for(&server.event_loop, |message| match message {
+        ControlClientMessage::RequestAudioServerConnection(request) => Some(request.client),
+        _ => None,
     });
-    assert_eq!(request_ids, [1, 2]);
-
-    let (_audio_server_end, handle) = Transport::create_paired().unwrap();
-    controller_peer.post(control_messages::AudioServerConnectionReady {
-        request_id: 2,
-        handle: Some(TransportHandle(handle)),
-    });
-    controller_peer.post(control_messages::AudioServerConnectionReady {
-        request_id: 1,
-        handle: None,
-    });
+    assert!(transport.is_open());
+    drop(client);
     let time_limit = TimeLimit::start();
-    while answers.lock().unwrap().len() < 2 {
-        assert!(!time_limit.has_passed());
-        server.pump();
+    while transport.is_open() {
+        assert!(!time_limit.has_passed(), "The client did not notice the loss");
+        std::thread::yield_now();
     }
-    assert_eq!(*answers.lock().unwrap(), [(2, true), (1, false)]);
-
-    // Each request is answered once.
-    controller_peer.post(control_messages::AudioServerConnectionReady {
-        request_id: 1,
-        handle: None,
-    });
-    controller_peer.wait_until_closed(&server.event_loop);
-    assert_eq!(take_termination_status(), Some(0));
 }
 
 #[test]
@@ -1068,26 +1016,19 @@ fn video_decoder_server_transports_are_answered_by_request_id() {
         }));
     }
     controller.report_unresponsive_video_decoder_server();
-    let mut request_ids = Vec::new();
+    let mut requests = 0;
     controller_peer.wait_for(&server.event_loop, |message| {
         match message {
-            ControlClientMessage::RequestVideoDecoderServerConnection(request) => request_ids.push(request.request_id),
+            ControlClientMessage::RequestVideoDecoderServerConnection(_) => requests += 1,
             ControlClientMessage::VideoDecoderServerUnresponsive(_) => return Some(()),
             _ => {}
         }
         None
     });
-    assert_eq!(request_ids, [1, 2]);
+    assert_eq!(requests, 2);
 
-    controller_peer.post(control_messages::VideoDecoderServerConnectionReady {
-        request_id: 1,
-        handle: None,
-    });
-    let (_video_decoder_server_end, handle) = Transport::create_paired().unwrap();
-    controller_peer.post(control_messages::VideoDecoderServerConnectionReady {
-        request_id: 2,
-        handle: Some(TransportHandle(handle)),
-    });
+    controller_peer.abandon::<broker::RequestVideoDecoderServerConnectionResponse>(1);
+    controller_peer.reply(2, broker::RequestVideoDecoderServerConnectionResponse);
     let time_limit = TimeLimit::start();
     while answers.lock().unwrap().len() < 2 {
         assert!(!time_limit.has_passed());
@@ -1095,10 +1036,7 @@ fn video_decoder_server_transports_are_answered_by_request_id() {
     }
     assert_eq!(*answers.lock().unwrap(), [(1, false), (2, true)]);
 
-    controller_peer.post(control_messages::VideoDecoderServerConnectionReady {
-        request_id: 3,
-        handle: None,
-    });
+    controller_peer.reply(3, broker::RequestVideoDecoderServerConnectionResponse);
     controller_peer.wait_until_closed(&server.event_loop);
 }
 

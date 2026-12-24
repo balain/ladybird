@@ -18,6 +18,8 @@
 //! is typing and of the paragraphs it still has to check as traced members. Nothing borrows the state across a call
 //! into C++.
 
+use crate::dom::character_data::word_segmenter;
+use crate::dom::entry_node::EntryNode;
 use core::cell::RefCell;
 use std::collections::VecDeque;
 
@@ -25,25 +27,27 @@ use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
 
 use crate::dom::cssom_view::{next_after_subtree, next_in_pre_order};
+use crate::dom::document_highlights::spelling_markers_changed;
 use crate::dom::editability;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_EMAIL, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TEXT, INPUT_TYPE_STATE_URL,
 };
-use crate::dom::hooks::{self, TextSegmenterGranularity};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::{units_equal, units_slice};
 use crate::editing::algorithms::{
     child_at_index, is_character_data, is_html_element, is_text, paragraph_bounds_containing,
 };
+use crate::editing::composition::is_composing;
 use crate::editing::document_editing::{
-    CaretTextPosition, EDITING_SERVICE_INPUT_METHOD_COMPOSING, EDITING_SERVICE_SPELL_CHECKING,
-    EDITING_SERVICE_TRANSIENT_ACTIVATION, EDITING_TASK_SPELL_EXEMPT_WORD_CHECK, EDITING_TASK_SPELL_TYPING_CHECK,
-    WeakNode, caret_text_position, editing_of, ensure_editing, host_outside_user_agent_shadow_trees, schedule_task,
+    CaretTextPosition, EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_TRANSIENT_ACTIVATION,
+    EDITING_TASK_SPELL_EXEMPT_WORD_CHECK, EDITING_TASK_SPELL_TYPING_CHECK, WeakNode, caret_text_position, editing_of,
+    ensure_editing, host_outside_user_agent_shadow_trees, schedule_task,
 };
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history::HeldNode;
@@ -52,10 +56,7 @@ use crate::html::focus::focused_area;
 use crate::html::html_element;
 use crate::html::input_state;
 use crate::html::text_control;
-use crate::selection::caret_navigation::CachedSegmenter;
-use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
+use crate::stage::{MainThread, OnMainThread};
 
 const TYPING_WINDOW_SIZE: usize = 1024;
 const EXISTING_TEXT_CHUNK_SIZE: usize = 16384;
@@ -381,9 +382,7 @@ fn is_separator(code_unit: u16) -> bool {
 
 /// The start and end of the word-like segment of the data of `text` containing offset, or ending or starting at it.
 fn word_touching(main_thread: &mut MainThread<'_>, text: NodeRef, offset: usize) -> Option<(usize, usize)> {
-    let segmenter = hooks::cached_text_segmenter(main_thread, text, TextSegmenterGranularity::Word);
-    // SAFETY: The segmenter is the one the text node keeps, which is live.
-    let segmenter = unsafe { CachedSegmenter::new(segmenter, main_thread) };
+    let segmenter = word_segmenter(main_thread, text);
     for start in [
         segmenter.previous_boundary(offset, true),
         segmenter.previous_boundary(offset, false),
@@ -623,15 +622,15 @@ pub(crate) fn did_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef,
     {
         return 0;
     }
-    // Committing a composition ends it, and did_end_input_method_composition() takes the check from there.
-    if services & EDITING_SERVICE_INPUT_METHOD_COMPOSING != 0 {
+    // Committing a composition ends it, and did_end_composition() takes the check from there.
+    if is_composing(document) {
         return 0;
     }
     schedule_typing_check(document)
 }
 
 // NB: Only the platform's input method commits a composition, so the user is behind it, with or without activation.
-pub(crate) fn did_end_input_method_composition(document: NodeRef, services: u8) -> u8 {
+pub(crate) fn did_end_composition(document: NodeRef, services: u8) -> u8 {
     if spell_checking_available(services) {
         return schedule_typing_check(document);
     }
@@ -677,7 +676,7 @@ pub(crate) fn run_typing_check(main_thread: &mut MainThread<'_>, document: NodeR
             .borrow_mut()
             .remove_overlapping(document, text, start, end)
     {
-        hooks::spelling_markers_changed(main_thread, document);
+        spelling_markers_changed(main_thread, document);
     }
     send_window_around(main_thread, document, text, offset, RequestKind::Typing);
     0
@@ -944,7 +943,7 @@ fn apply(main_thread: &mut MainThread<'_>, document: NodeRef, request: &Request,
         }
     }
     if changed {
-        hooks::spelling_markers_changed(main_thread, document);
+        spelling_markers_changed(main_thread, document);
     }
 }
 
@@ -1004,7 +1003,7 @@ pub(crate) fn did_focus(main_thread: &mut MainThread<'_>, document: NodeRef, nod
         }
     }
     if changed {
-        hooks::spelling_markers_changed(main_thread, document);
+        spelling_markers_changed(main_thread, document);
     }
 
     {
@@ -1071,7 +1070,7 @@ fn did_change_checking_state(main_thread: &mut MainThread<'_>, element: NodeRef)
             }
         }
         if changed {
-            hooks::spelling_markers_changed(main_thread, document);
+            spelling_markers_changed(main_thread, document);
         }
     });
 
@@ -1135,75 +1134,34 @@ pub(crate) fn did_adopt_text(main_thread: &mut MainThread<'_>, old_document: Nod
         return;
     };
     if spelling.markers.borrow_mut().remove_all(old_document, text) {
-        hooks::spelling_markers_changed(main_thread, old_document);
+        spelling_markers_changed(main_thread, old_document);
     }
 }
 
 /// Hands the misspellings of the spell check request `request_id` of `document`, `errors`, to its spellchecker, and
 /// answers the tasks it wants queued.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_did_check_spelling(
+pub fn did_receive_spelling_errors(
+    cx: impl OnMainThread,
     document: &NodeCell,
     request_id: u64,
-    errors: ak::Span<'_, SpellingError>,
+    errors: &[SpellingError],
 ) -> u8 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let tasks = did_check_spelling(&mut main_thread, document, request_id, errors.as_slice());
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let tasks = did_check_spelling(&mut main_thread, document, request_id, errors);
     crate::editing::document_editing::update_follows_caret(document);
     tasks
 }
 
 /// Tells the spellchecker of the document of `element` that whether its text is checked may have changed.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_did_change_checking_state(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_editing_did_change_checking_state(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
     did_change_checking_state(&mut main_thread, element);
 }
 
 /// Whether the spellchecker of `document` has nothing queued or in flight.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_spell_checking_is_settled(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    is_settled(document)
-}
-
-/// Calls `callback` with `context`, each live text node of `document` that holds spelling markers and its markers.
-/// `callback` must not call into Rust.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_for_each_spelling_marked_text(
-    document: &NodeCell,
-    context: *mut core::ffi::c_void,
-    callback: unsafe extern "C" fn(
-        context: *mut core::ffi::c_void,
-        text: RawNodeRef,
-        markers: ak::Span<'_, SpellingMarker>,
-    ),
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
-    for_each_spelling_marked_text(&main_thread, document, |text, markers| {
-        // SAFETY: The callback reads the markers during the call, and calls nothing that changes them.
-        unsafe { callback(context, text, ak::Span::new(markers)) };
-    });
+pub fn spell_checking_is_settled(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    is_settled(crate::dom::bindings::node(cx, document))
 }
 
 /// Calls `callback` with each live text node of `document` that holds spelling markers and its markers. `callback`
@@ -1255,18 +1213,10 @@ pub(crate) fn spelling_marker_containing(text: NodeRef, offset: usize) -> Option
     })
 }
 
-/// Removes the spelling markers of the text of `document` that flag the word whose raw word is `word`, which the user
-/// told the spellchecker to ignore or learn.
-///
-/// # Safety
-///
-/// The document must be live, `word` the raw word of a live string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_remove_spelling_markers_for_word(document: &NodeCell, word: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: Guaranteed by the caller.
-    let word = unsafe { Utf16String::from_raw_borrowed(word) };
+/// Removes the spelling markers of the text of `document` that flag `word`, which the user told the spellchecker to
+/// ignore or learn.
+pub fn remove_spelling_markers_for_word(cx: impl OnMainThread, document: &NodeCell, word: &Utf16String) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let Some(spelling) = spelling_of(&document) else {
         return;
     };
@@ -1295,38 +1245,41 @@ pub unsafe extern "C" fn rust_editing_remove_spelling_markers_for_word(document:
             markers.did_change(document, changed.get(index));
         }
         drop(markers);
-        hooks::spelling_markers_changed(main_thread, document);
+        spelling_markers_changed(main_thread, document);
     });
 }
 
-/// Flags the code units from `start` to `end` of the data of `text` as misspelled, for tests.
-///
-/// # Safety
-///
-/// The node must be a live Text node, the range must be inside its data and not empty, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_add_spelling_marker_for_testing(text: &NodeCell, start: usize, end: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, text) = unsafe { main_thread_and_node(text) };
-    assert!(start < end && end <= text.read(&main_thread).length());
+fn text_node_for_testing(node: NodeRef) -> Option<NodeRef> {
+    if text_control::is_text_control(&node) {
+        return text_control::text_node(&node);
+    }
+    node.class_id().is_a(NodeClassId::Text).then_some(node)
+}
+
+/// Returns false if `node` has no text from `start` to `end`.
+pub fn add_marker_for_testing(cx: impl OnMainThread, node: &NodeCell, start: usize, end: usize) -> bool {
+    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    let Some(text) = text_node_for_testing(node) else {
+        return false;
+    };
+    if start >= end || end > text.read(&main_thread).length() {
+        return false;
+    }
     let document = text.document();
     ensure_spelling(&document)
         .markers
         .borrow_mut()
         .add(document, text, start, end);
-    hooks::spelling_markers_changed(&mut main_thread, document);
+    spelling_markers_changed(&mut main_thread, document);
+    true
 }
 
-/// The spelling markers of `text`, as "start-end" pairs separated by spaces, as the raw word of a new string, for tests.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_spelling_marker_ranges_for_testing(text: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (_, text) = unsafe { main_thread_and_node(text) };
+/// Returns "start-end" pairs separated by spaces.
+pub fn marker_ranges_for_testing(cx: impl OnMainThread, node: &NodeCell) -> Utf16String {
+    let (_, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    let Some(text) = text_node_for_testing(node) else {
+        return Utf16String::default();
+    };
     let document = text.document();
     let ranges = if text.has_spelling_markers()
         && let Some(spelling) = spelling_of(&document)
@@ -1341,5 +1294,5 @@ pub unsafe extern "C" fn rust_editing_spelling_marker_ranges_for_testing(text: &
     } else {
         String::new()
     };
-    Utf16String::from_utf8(&ranges).into_raw()
+    Utf16String::from_utf8(&ranges)
 }

@@ -14,11 +14,11 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    RoundingMode, big_floor, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
+    RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::BigInt;
-use crate::runtime::big_int_algorithms;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{is_offset_time_zone_identifier, parse_date_time_utc_offset};
@@ -50,7 +50,7 @@ use crate::runtime::temporal::duration::{
     add_time_duration_to_epoch_nanoseconds, round_time_duration_to_increment,
     time_duration_from_epoch_nanoseconds_difference, total_time_duration,
 };
-use crate::runtime::temporal::instant::{NANOSECONDS_PER_MILLISECOND, create_temporal_instant};
+use crate::runtime::temporal::instant::{create_temporal_instant, epoch_milliseconds};
 use crate::runtime::temporal::iso_records::{ISODateTime, TimeOrStartOfDay};
 use crate::runtime::temporal::plain_date::{add_days_to_iso_date, create_temporal_date};
 use crate::runtime::temporal::plain_date_time::{
@@ -70,6 +70,9 @@ use crate::runtime::temporal::zoned_date_time::{
 };
 use crate::unicode::calendar::CalendarDate;
 use crate::utf16::Utf16View;
+
+pub(crate) static EPOCH_MILLISECONDS_GETTER: RawNativeFunctionPointer =
+    raw_native!(ZonedDateTimePrototype::epoch_milliseconds_getter);
 
 // 6.3 Properties of the Temporal.ZonedDateTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-zoneddatetime-prototype-object
 #[repr(C)]
@@ -169,10 +172,7 @@ impl ZonedDateTimePrototype {
             &names.nanosecond,
             raw_native!(ZonedDateTimePrototype::nanosecond_getter),
         );
-        define_getter(
-            &names.epochMilliseconds,
-            raw_native!(ZonedDateTimePrototype::epoch_milliseconds_getter),
-        );
+        define_getter(&names.epochMilliseconds, EPOCH_MILLISECONDS_GETTER);
         define_getter(
             &names.epochNanoseconds,
             raw_native!(ZonedDateTimePrototype::epoch_nanoseconds_getter),
@@ -496,10 +496,8 @@ impl ZonedDateTimePrototype {
         let nanoseconds = zoned_date_time.epoch_nanoseconds();
 
         // 4. Let ms be floor(ℝ(ns) / 10**6).
-        let milliseconds = big_floor(nanoseconds.big_integer(), &NANOSECONDS_PER_MILLISECOND);
-
         // 5. Return 𝔽(ms).
-        Ok(Value::from_f64(big_int_algorithms::to_double(&milliseconds)))
+        Ok(epoch_milliseconds(nanoseconds.big_integer()))
     }
 
     // 6.3.18 get Temporal.ZonedDateTime.prototype.epochNanoseconds, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.epochnanoseconds

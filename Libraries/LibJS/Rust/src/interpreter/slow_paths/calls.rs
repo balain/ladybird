@@ -1085,7 +1085,9 @@ fn try_push_call_frame(
     return_pc: u32,
     dst: u32,
 ) -> bool {
-    if !function.can_inline_call() || !vm.is_in_current_realm(function.as_function_object_gc()) {
+    if !(function.can_inline_call() || function.can_inline_async_call())
+        || !vm.is_in_current_realm(function.as_function_object_gc())
+    {
         return false;
     }
 
@@ -1361,6 +1363,29 @@ impl<'vm> ArgumentStorage<'vm> {
             fill(&mut rooted.values_mut());
             self.rooted = Some(rooted);
         }
+    }
+
+    /// Takes `count` values, which `element` gives by index, in order, and which may run code and collect garbage.
+    /// Returns the exception it threw, if any; the values taken until then stay where `drop()` clears them.
+    pub(crate) fn try_fill(
+        &mut self,
+        vm: &'vm Vm,
+        count: usize,
+        mut element: impl FnMut(usize) -> ThrowCompletionOr<Value>,
+    ) -> ThrowCompletionOr<()> {
+        debug_assert!(self.count == 0 && self.rooted.is_none(), "the storage is filled once");
+        self.count = count;
+        if count <= Self::INLINE_CAPACITY {
+            for index in 0..count {
+                self.inline[index] = element(index)?;
+            }
+            return Ok(());
+        }
+        let rooted = self.rooted.insert(MarkedVec::with_capacity(vm, count));
+        for index in 0..count {
+            rooted.push(element(index)?);
+        }
+        Ok(())
     }
 
     pub(crate) fn values(&self) -> ValueSlice<'_> {

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
@@ -23,14 +23,14 @@ use std::ffi::c_void;
 mod main_thread_entries;
 
 pub(crate) use main_thread_entries::{
-    MainThreadFfiEntry, all_point_hits, caret_at_point,
-    first_wheel_scrollable_box_along_axis_in_containing_block_chain, hit_caret_position,
+    MainThreadFfiEntry, all_point_hits, caret_at_point, event_dispatch_target_of_paintable,
+    first_wheel_scrollable_box_along_axis_in_containing_block_chain, hit_caret_position, is_scroll_snap_container,
     layout_row_paintable_maximum_scroll_offset, layout_row_paintable_minimum_scroll_offset,
     layout_row_paintable_wheel_scrollable_axes, layout_row_scroll_snapport_rect, main_visual_context_tree,
     render_state_box_ending_scroll_chain, render_state_first_wheel_scrollable_box_in_containing_block_chain,
-    render_state_is_scroll_snap_container, render_state_sticky_device_offset,
-    render_state_translations_snap_to_device_pixels, select_resnap_destination, select_snap_destination,
-    take_recording_traces, topmost_point_hit,
+    render_state_sticky_device_offset, render_state_translations_snap_to_device_pixels, resizer_cursor,
+    select_resnap_destination, select_snap_destination, take_recording_traces, topmost_point_hit,
+    update_visual_viewport_transform,
 };
 
 crate::render_state::held_node_entries!();
@@ -435,51 +435,36 @@ pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &Do
         .is_empty()
 }
 
-#[repr(C)]
-pub struct FfiOptionalCssPixelPoint {
-    pub has_value: bool,
-    pub x: CssPixels,
-    pub y: CssPixels,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_inline_paintable_first_piece_position(
+/// Where the first piece of the inline box `inline_paintable` has its padding edge, if the box is one that is in pieces.
+pub(crate) fn inline_paintable_first_piece_position(
     host: &DocumentHost,
     inline_paintable: NodeSlotId,
-    out: &mut FfiOptionalCssPixelPoint,
-) {
-    *out = {
-        read_arena(host, node_read(), inline_paintable, |arena, inline_paintable| {
-            let mut result = FfiOptionalCssPixelPoint {
-                has_value: false,
-                x: CssPixels::from_raw(0),
-                y: CssPixels::from_raw(0),
+) -> Option<CssPixelPoint> {
+    if !crate::layout::shell_reads::row_is_fragmented_inline(host, inline_paintable) {
+        return None;
+    }
+    read_arena(host, node_read(), inline_paintable, |arena, inline_paintable| {
+        let paintable_rows = arena.paintable_rows();
+        let root = paintable_rows.inline_pieces_root(inline_paintable)?;
+        let border_widths = crate::painting::paintable_geometry::committed_border(arena, inline_paintable);
+        let mut position = None;
+        with_inline_pieces(&paintable_rows, inline_paintable, |piece| {
+            let border_rect = CssPixelRect::from(piece.border_box_rect);
+            let rect = if piece.is_geometry_only_placeholder {
+                border_rect
+            } else {
+                piece.shrunken_by_present_edges(border_rect, border_widths)
             };
-            let paintable_rows = arena.paintable_rows();
-            let Some(root) = paintable_rows.inline_pieces_root(inline_paintable) else {
-                return result;
-            };
-            let border_widths = crate::painting::paintable_geometry::committed_border(arena, inline_paintable);
-            with_inline_pieces(&paintable_rows, inline_paintable, |piece| {
-                let border_rect = CssPixelRect::from(piece.border_box_rect);
-                let rect = if piece.is_geometry_only_placeholder {
-                    border_rect
-                } else {
-                    piece.shrunken_by_present_edges(border_rect, border_widths)
-                };
-                let root_position = crate::painting::paintable_geometry::absolute_line_root_position(
-                    &paintable_rows,
-                    root,
-                    piece.line_index as usize,
-                );
-                result.has_value = true;
-                result.x = rect.x + root_position.x;
-                result.y = rect.y + root_position.y;
-                false
-            });
-            result
-        })
-    };
+            let root_position = crate::painting::paintable_geometry::absolute_line_root_position(
+                &paintable_rows,
+                root,
+                piece.line_index as usize,
+            );
+            position = Some(CssPixelPoint::new(rect.x + root_position.x, rect.y + root_position.y));
+            false
+        });
+        position
+    })
 }
 
 /// Whether a line holds rendered text of the DOM text whose layout node is `primary`.
@@ -994,28 +979,23 @@ pub unsafe extern "C" fn render_state_paintable_grid_layout_json(
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_used_grid_tracks(
+/// The tracks of the grid container in the row `paintable` along one axis, as the used value of its property.
+pub(crate) fn used_grid_tracks(
     host: &DocumentHost,
     paintable: NodeSlotId,
     columns: bool,
-) -> *const c_void {
+) -> Option<crate::css::style_value_arc::StyleValueArc> {
     read_arena(
         host,
         node_read(),
         (paintable, columns),
         |arena, (paintable, columns)| {
             if !arena.paintable_row_is_populated(paintable) {
-                return std::ptr::null();
+                return None;
             }
-            let Some(tracks) = crate::painting::paintable_geometry::committed_used_grid_tracks(arena, paintable) else {
-                return std::ptr::null();
-            };
+            let tracks = crate::painting::paintable_geometry::committed_used_grid_tracks(arena, paintable)?;
             let list = if columns { &tracks.columns } else { &tracks.rows };
-            crate::css::style_value_arc::StyleValueArc::into_raw(crate::css::style_value_arc::StyleValueArc::new(
-                list.style_value(),
-            ))
-            .cast()
+            Some(crate::css::style_value_arc::StyleValueArc::new(list.style_value()))
         },
     )
 }
@@ -1045,47 +1025,6 @@ pub extern "C" fn render_state_republish_visual_animations(host: &DocumentHost, 
     if has_visual_animations {
         document_host_note_visual_context_tree_needs_compositor_update(host);
         crate::animations::rendering_trace::note_rendering_trace_event("compositor animations updated");
-    }
-}
-
-/// Hands `push_keyframe_color` the keyframe colors of each background color animation the visual context tree runs on
-/// the effect node, in keyframe order.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_background_color_animation_keyframe_colors(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    effect_node_index: u32,
-    context: *mut c_void,
-    push_keyframe_color: unsafe extern "C" fn(*mut c_void, libgfx_rust::Color),
-) {
-    use crate::painting::host::FfiVisualAnimationTargetKind;
-    use crate::painting::visual_animation::VisualAnimationValue;
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        read_arena(
-            host,
-            read,
-            (effect_node_index, context, push_keyframe_color),
-            |arena, (effect_node_index, context, push_keyframe_color)| {
-                let paint_state = arena.paint_state();
-                let Some(tree) = paint_state.visual_context.tree.as_deref() else {
-                    return;
-                };
-                let animations_of_node = tree.visual_animations().iter().filter(|animation| {
-                    animation.target_kind == FfiVisualAnimationTargetKind::BackgroundColor
-                        && animation.node_indices.contains(&effect_node_index)
-                });
-                for keyframe in animations_of_node.flat_map(|animation| &animation.keyframes) {
-                    if let VisualAnimationValue::BackgroundColor(color) = keyframe.value {
-                        push_keyframe_color(context, color);
-                    }
-                }
-            },
-        );
     }
 }
 

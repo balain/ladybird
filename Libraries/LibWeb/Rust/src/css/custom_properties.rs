@@ -29,8 +29,9 @@ use crate::css::css_tokenizer::{CssNumberType, ParserString, ParserTokenKind, To
 use crate::css::ffi_support::{ArcRef, FfiUtf16View, OwnedArc};
 use crate::css::function_signature::FunctionSignature;
 use crate::css::parser::arbitrary_substitution::{
-    arbitrary_substitution_function, arguments_are_valid, collect_arbitrary_substitution_function_presence,
-    contains_arbitrary_substitution_function, declaration_value_is_valid,
+    AttrSyntax, AttrSyntaxParseFailure, ENVIRONMENT_VARIABLES, arbitrary_substitution_function, arguments_are_valid,
+    collect_arbitrary_substitution_function_presence, contains_arbitrary_substitution_function,
+    declaration_value_is_valid, parse_attr_syntax, single_css_wide_keyword,
 };
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList, ComponentValueSlice,
@@ -40,7 +41,7 @@ use crate::css::parser::query_parser::{
     FeatureComparison, FfiMediaEnvironment, MatchResult, StyleFeature, StyleRangeValue as ParsedStyleRangeValue,
     parse_and_evaluate_media_if_condition, parse_and_evaluate_supports_if_condition, parse_style_range,
 };
-use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_syntax_values, parse_with_syntax_component_values};
+use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_with_syntax_component_values};
 use crate::css::parser::value_parser::{
     FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, RandomFunctionIndex, is_css_wide_keyword,
     is_valid_custom_ident,
@@ -55,13 +56,6 @@ use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
 use crate::fast_hash::FastMap;
 
-include!(concat!(env!("OUT_DIR"), "/environment_variables_generated.rs"));
-
-pub(crate) fn environment_variable_is_known(name: &[u16]) -> bool {
-    ENVIRONMENT_VARIABLES
-        .iter()
-        .any(|(known_name, _, _)| name.eq_ignore_ascii_case(known_name))
-}
 // Keep these structural-sharing limits aligned with CustomPropertyData.cpp.
 const MAX_ANCESTOR_COUNT: u8 = 32;
 const ABSORB_THRESHOLD: usize = 8;
@@ -354,6 +348,8 @@ struct RegisteredCustomProperty {
     /// computes it, memoizes it on the registration for every reader, and publishes it with the
     /// registration. The guaranteed-invalid value for a registration without one.
     computed_initial: RetainedStyleValueData,
+    /// The initial value as the registration specified it.
+    specified_initial: Option<RetainedStyleValueData>,
 }
 
 type CustomFunctionIdentity = u64;
@@ -413,6 +409,8 @@ pub struct FfiCustomPropertyRegistration<'a> {
     pub initial_value: FfiUtf16View<'a>,
     /// The initial value as the host computed it against the document, borrowed for the call.
     pub computed_initial_value: *const c_void,
+    /// The initial value as the registration specified it, borrowed for the call, or null.
+    pub specified_initial_value: *const c_void,
 }
 
 #[repr(C)]
@@ -498,6 +496,41 @@ impl CustomPropertyRegistry {
     /// Whether the custom property `name` names is registered.
     pub(crate) fn is_registered(&self, name: &Utf16FlyString) -> bool {
         self.registrations.contains_key(name)
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &Utf16FlyString> {
+        self.registrations.keys()
+    }
+
+    /// The names whose registered initial value is not the guaranteed-invalid value.
+    pub(crate) fn names_with_initial_values(&self) -> impl Iterator<Item = &Utf16FlyString> {
+        self.registrations
+            .iter()
+            .filter(|(_, registration)| {
+                registration
+                    .specified_initial
+                    .as_ref()
+                    .is_some_and(|value| !matches!(value.data(), StyleValueData::GuaranteedInvalid))
+            })
+            .map(|(name, _)| name)
+    }
+
+    /// The computed initial value of the custom property `name` names, if it is registered with an initial value.
+    pub(crate) fn computed_initial_value(&self, name: &Utf16FlyString) -> Option<RetainedStyleValueData> {
+        let registration = self.registrations.get(name)?;
+        registration.specified_initial.as_ref()?;
+        Some(registration.computed_initial.clone())
+    }
+
+    pub(crate) fn specified_initial_value(&self, name: &Utf16FlyString) -> Option<RetainedStyleValueData> {
+        self.registrations.get(name)?.specified_initial.clone()
+    }
+
+    /// Whether `value` is a list of values by the syntax the custom property `name` names is registered with.
+    pub(crate) fn value_is_list(&self, name: &Utf16FlyString, value: &StyleValueData) -> bool {
+        self.registrations
+            .get(name)
+            .is_some_and(|registration| crate::css::parser::syntax::syntax_value_is_list(&registration.syntax, value))
     }
 
     /// Whether a name has the same effective registration in two document registries.
@@ -604,7 +637,7 @@ impl CustomPropertyRegistry {
             declared_namespaces: None,
             document_url: ak::Span::new(&self.document_url),
             document_base_url: ak::Span::new(&self.document_base_url),
-            length_resolution_context: None,
+            viewport_size: None,
             random_function_index: Some(random_function_index),
         }
     }
@@ -1456,20 +1489,6 @@ fn source_ends_with_comment(source: crate::css::css_tokenizer::TokenizerInput<'_
             .rposition(|unit| !matches!(*unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
             .is_some_and(|end| end > 0 && source[end - 1..=end] == [u16::from(b'*'), u16::from(b'/')]),
     }
-}
-
-pub(crate) fn single_css_wide_keyword(tokens: &[ComponentValue]) -> Option<&[u16]> {
-    let [value] = trim_whitespace(tokens) else {
-        return None;
-    };
-    let keyword = value.ident()?;
-    (keyword.eq_ignore_ascii_case("inherit")
-        || keyword.eq_ignore_ascii_case("initial")
-        || keyword.eq_ignore_ascii_case("unset")
-        || keyword.eq_ignore_ascii_case("revert")
-        || keyword.eq_ignore_ascii_case("revert-layer")
-        || keyword.eq_ignore_ascii_case("revert-rule"))
-    .then_some(keyword)
 }
 
 /// The tokens of an unresolved custom property value as one read has them.
@@ -3758,102 +3777,6 @@ fn replace_if_function(
     TokenResolution::Resolved(ComponentValueList::default())
 }
 
-enum AttrSyntax {
-    Omitted,
-    RawString,
-    Number,
-    Unit(Vec<u16>),
-    Syntax(SyntaxNode),
-}
-
-enum AttrSyntaxParseFailure {
-    SyntaxOmitted,
-    SyntaxSpecified,
-}
-
-fn parse_attr_syntax(tokens: &[ComponentValue]) -> Result<(Vec<u16>, AttrSyntax), AttrSyntaxParseFailure> {
-    let tokens = trim_whitespace(tokens);
-    let Some(name) = tokens.first().and_then(ComponentValue::ident) else {
-        return Err(AttrSyntaxParseFailure::SyntaxOmitted);
-    };
-    Ok((name.to_vec(), parse_attr_type(trim_whitespace(&tokens[1..]))?))
-}
-
-fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxParseFailure> {
-    if rest.is_empty() {
-        return Ok(AttrSyntax::Omitted);
-    }
-    // https://drafts.csswg.org/css-values-5/#replace-an-attr-function
-    // NB: A type that is written but invalid is not omitted, so with no fallback the attr() is invalid rather than an
-    //     empty string.
-    if let Some(syntax) = rest[0].ident() {
-        let syntax = if syntax.eq_ignore_ascii_case("raw-string") {
-            AttrSyntax::RawString
-        } else if syntax.eq_ignore_ascii_case("number") {
-            AttrSyntax::Number
-        } else if crate::css::parser::value_parser::is_dimension_unit(syntax) {
-            AttrSyntax::Unit(syntax.to_vec())
-        } else {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        };
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(syntax);
-    }
-    if rest[0].is_delim(b'%') {
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(AttrSyntax::Unit(vec![u16::from(b'%')]));
-    }
-    if let Some((function, values)) = rest[0].function()
-        && function.eq_ignore_ascii_case("type")
-    {
-        let Some(syntax) = parse_syntax_values(values, false) else {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        };
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(AttrSyntax::Syntax(syntax));
-    }
-    Err(AttrSyntaxParseFailure::SyntaxSpecified)
-}
-
-pub(crate) fn literal_attr_arguments_are_valid(values: &[ComponentValue]) -> bool {
-    let comma = values.iter().position(ComponentValue::is_comma).unwrap_or(values.len());
-    let first_argument = trim_whitespace(&values[..comma]);
-    if contains_arbitrary_substitution_function(first_argument) {
-        return true;
-    }
-    // https://drafts.csswg.org/css-values-5/#attr-notation
-    // INTEROP: Chrome and Firefox reject malformed literal names and types at parse time,
-    //          rather than using the replacement algorithm's fallback. Defer substituted arguments.
-    // NB: Namespace components cannot contain intervening whitespace.
-    let name_end = if first_argument.first().is_some_and(|value| value.is_delim(b'|')) {
-        2
-    } else if first_argument.first().and_then(ComponentValue::ident).is_some() {
-        if first_argument.get(1).is_some_and(|value| value.is_delim(b'|')) {
-            3
-        } else {
-            1
-        }
-    } else {
-        return false;
-    };
-    if first_argument
-        .get(name_end - 1)
-        .and_then(ComponentValue::ident)
-        .is_none()
-    {
-        return false;
-    }
-    let attr_type = trim_whitespace(&first_argument[name_end..]);
-    // NB: An unknown unit identifier is grammatically valid and uses the computed-value fallback.
-    (attr_type.len() == 1 && attr_type[0].ident().is_some()) || parse_attr_type(attr_type).is_ok()
-}
-
 fn parse_attr_value_with_syntax(
     registry: Option<&CustomPropertyRegistry>,
     values: &[ComponentValue],
@@ -5030,6 +4953,12 @@ pub unsafe extern "C" fn rust_custom_property_registry_update(
                 registration.computed_initial_value.cast(),
             ))
         };
+        // SAFETY: As above.
+        let specified_initial = (!registration.specified_initial_value.is_null()).then(|| unsafe {
+            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(
+                registration.specified_initial_value.cast(),
+            ))
+        });
         registry.registrations.insert(
             Utf16FlyString::from_utf16(&name),
             RegisteredCustomProperty {
@@ -5037,6 +4966,7 @@ pub unsafe extern "C" fn rust_custom_property_registry_update(
                 inherits: registration.inherits,
                 initial_source,
                 computed_initial,
+                specified_initial,
             },
         );
     }

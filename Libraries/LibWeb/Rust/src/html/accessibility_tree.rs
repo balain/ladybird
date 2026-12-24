@@ -5,14 +5,14 @@
  */
 
 //! The accessibility tree of a document: which nodes it exposes, and what it says of each, as JSON for the inspector
-//! and as the node data the platform accessibility bridges consume. C++ keeps the node data, the IPC type, and the
-//! caches that keep it from one build to the next, and Rust hands it each node's fields through the callbacks of
-//! [`AccessibilityTreeCallbacks`].
+//! and as the node data the platform accessibility bridges consume, see accessibility_data.rs. The document keeps what
+//! a build can reuse of the last one, see document_accessibility.rs.
 //! https://www.w3.org/TR/wai-aria-1.2/#accessibility_tree
 
 use crate::css::css_enums::{font_style_keyword, text_decoration_line, visibility};
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::serialize::display_to_string;
+use crate::css::style::PublishedBoxFacts;
 use crate::css::style_value::StyleValueData;
 use crate::dom::cssom_view::{document_and_host, document_element, forced_read, layout_node, principal_box};
 use crate::dom::editability::is_editable_or_editing_host;
@@ -22,24 +22,34 @@ use crate::dom::element_core::{
     INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RANGE, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TELEPHONE,
     INPUT_TYPE_STATE_TEXT, INPUT_TYPE_STATE_URL,
 };
-use crate::dom::hooks::{self, AriaStep, FocusStep, GeometryRead, GeometryReadFacts};
-use crate::dom::node::NodeCell;
+use crate::dom::entry_node::EntryNode;
+use crate::dom::event_listeners::has_event_listener_of_type_in;
+use crate::dom::hooks::{self, FocusStep, GeometryRead, GeometryReadFacts};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::queries::flat_tree_parent;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::slots::{assign_slottables_if_needed, assigned_node, assigned_node_count};
 use crate::dom::strings::units_equal_ascii;
-use crate::html::accessible_name::{accessible_description, accessible_name};
+use crate::html::accessibility_changes::{ChangeTracker, NodeChange};
+use crate::html::accessibility_data::{
+    AccessibilityNodeFields, AccessibilityRect, CHECKED_STATE_CHECKED, CHECKED_STATE_MIXED, CHECKED_STATE_UNCHECKED,
+    EXPANDED_STATE_COLLAPSED, EXPANDED_STATE_EXPANDED, KeptNodeData, NodeData, NodeDataList, PRESSED_STATE_MIXED,
+    PRESSED_STATE_NOT_PRESSED, PRESSED_STATE_PRESSED, PackedTextGeometry, TextControlSelection, TextGeometry,
+    TextStyle,
+};
+use crate::html::accessible_name::{ShouldComputeRole, accessible_description, accessible_name};
+use crate::html::aria_attributes::has_global_aria_attribute;
 use crate::html::aria_role::{AriaRole, is_abstract_role, role_name, role_or_default};
+use crate::html::document_accessibility::{AccessibleText, DocumentAccessibility, GeometrySources, is_consumed};
 use crate::html::form_controls::is_actually_disabled;
 use crate::html::input_state::{INPUT_FACT_SELECTION_APPLIES, facts, type_state};
 use crate::html::microsyntaxes::{table_cell_column_span, table_cell_row_span};
-use crate::html::presentational_hints::{attribute, equals_ignoring_case};
+use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group::{is_checked, is_indeterminate};
 use crate::html::text_control::{relevant_value, relevant_value_length, text_control_core, text_node};
-use crate::html::{gauges, hyperlink, input, input_shadow_tree, option, table, text_area};
-use crate::layout::inline_content::InlineContent;
+use crate::html::{gauges, html_text_area_element, hyperlink, input, input_shadow_tree, option, table};
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor};
 use crate::layout::script_entries::{
@@ -57,173 +67,18 @@ use ak::Utf16StringUnits;
 use core::ffi::c_void;
 use core::ops::ControlFlow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::rc::Rc;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The fields of the details of the node data that C++ fills in, see WebView::AccessibilityNodeDetails. Each string is
-/// the raw word of a reference to a string that passes to C++, or 0 for none.
-#[repr(C)]
-pub struct AccessibilityDetailsFields<'a> {
-    pub value: usize,
-    pub url: usize,
-    pub language: usize,
-    pub live: usize,
-    pub keybinding: usize,
-    pub table_summary: usize,
-    pub column_span: i32,
-    pub row_span: i32,
-    pub cell_column_index: i32,
-    pub table_row_index: i32,
-    pub table_row_count: i32,
-    pub table_column_count: i32,
-    pub table_caption_id: i64,
-    pub column_header_ids: ak::Span<'a, i64>,
-    pub row_header_ids: ak::Span<'a, i64>,
-    pub has_value_numeric: bool,
-    pub value_numeric: f64,
-    pub has_value_minimum: bool,
-    pub value_minimum: f64,
-    pub has_value_maximum: bool,
-    pub value_maximum: f64,
-    pub has_value_step: bool,
-    pub value_step: f64,
-}
-
-/// The fields of the node data of an element that C++ fills in, see WebView::AccessibilityNodeData. `has_details` says
-/// whether the node has details, which `details` then holds; its strings pass to C++ either way.
-#[repr(C)]
-pub struct AccessibilityFields<'a> {
-    pub role: usize,
-    pub display: usize,
-    pub heading_level: i32,
-    pub hierarchical_level: i32,
-    pub checked_state: u8,
-    pub expanded_state: u8,
-    pub pressed_state: u8,
-    pub is_disabled: bool,
-    pub is_selected: bool,
-    pub is_editable: bool,
-    pub is_multi_line: bool,
-    pub is_password: bool,
-    pub is_read_only: bool,
-    pub is_required: bool,
-    pub is_invalid: bool,
-    pub is_multi_selectable: bool,
-    pub has_details: bool,
-    pub details: AccessibilityDetailsFields<'a>,
-}
-
-/// The text style of a text leaf, see WebView::AccessibilityTextStyle. `font` is the Gfx::Font whose family the leaf
-/// has, or null, and each string passes to C++.
-#[repr(C)]
-pub struct AccessibilityTextStyleFields {
-    pub font: *const c_void,
-    pub font_size: usize,
-    pub font_weight: usize,
-    pub font_style: usize,
-    pub color: usize,
-    pub background_color: usize,
-    pub text_decoration: usize,
-}
-
-/// The geometry of a text leaf or control, see WebView::AccessibilityTextGeometry. `character_offsets` holds an x and
-/// a y for each character.
-#[repr(C)]
-pub struct AccessibilityTextGeometryFields<'a> {
-    pub character_offsets: ak::Span<'a, i32>,
-    pub line_break_character_offsets: ak::Span<'a, i32>,
-    pub line_tops: ak::Span<'a, i32>,
-    pub line_heights: ak::Span<'a, i32>,
-    pub line_end_x: ak::Span<'a, i32>,
-}
-
-/// The line content of a containing block of a text node, the Layout::RustFFI::InlineContent, and the raw
-/// document-absolute position of that block, see DOM::Document::CachedTextGeometry::Source.
-#[repr(C)]
-pub struct TextGeometrySource {
-    pub line_content: *const c_void,
-    pub x: i32,
-    pub y: i32,
-}
-
-/// The fields of the node data that are computed on every build, and what tells this build of the node from the last
-/// one, see AccessibilityChangeTracker::note().
-#[repr(C)]
-pub struct AccessibilityNodeEnd<'a> {
-    pub parent_id: i64,
-    pub bounds_x: i32,
-    pub bounds_y: i32,
-    pub bounds_width: i32,
-    pub bounds_height: i32,
-    pub is_focused: bool,
-    pub caret_offset: i32,
-    pub selection_start: i32,
-    pub selection_end: i32,
-    pub has_text_control_range: bool,
-    pub text_control_start_utf16: u32,
-    pub text_control_end_utf16: u32,
-    pub text_control_origin_x: i32,
-    pub text_control_origin_y: i32,
-    pub child_ids: ak::Span<'a, i64>,
-    pub record_version: u64,
-    pub has_geometry_version: bool,
-    pub geometry_version: u64,
-}
-
-/// What C++ does for a build of the accessibility tree of a document. Each callback that takes a `sink` fills in the
-/// node data that the sink holds, or reads the caches of its document.
-#[repr(C)]
-pub struct AccessibilityTreeCallbacks {
-    /// Updates the layout of the document where it is known to be stale, and answers whether it did.
-    pub update_layout_if_known_stale: unsafe extern "C" fn(document: &NodeCell) -> bool,
-    /// Begins the data of `node`, restored from the record that its document keeps of it where `restore` says so, and
-    /// answers the version of that record, or 0 where it restored none, and whether the restored data is a password
-    /// field's.
-    pub begin_node:
-        unsafe extern "C" fn(sink: *mut c_void, node: &NodeCell, restore: bool, is_password: &mut bool) -> u64,
-    /// Sets the name and description of the element `element` to the ones its document keeps for it, and answers
-    /// whether it keeps them.
-    pub use_kept_text: unsafe extern "C" fn(sink: *mut c_void, element: &NodeCell) -> bool,
-    /// Sets the name and description of the node, which the document keeps for `element` where it is given.
-    pub set_text: unsafe extern "C" fn(sink: *mut c_void, element: Option<&NodeCell>, name: usize, description: usize),
-    pub set_fields: unsafe extern "C" fn(sink: *mut c_void, fields: &AccessibilityFields<'_>),
-    pub set_text_style: unsafe extern "C" fn(sink: *mut c_void, style: &AccessibilityTextStyleFields),
-    pub set_text_geometry: unsafe extern "C" fn(sink: *mut c_void, geometry: &AccessibilityTextGeometryFields<'_>),
-    /// Sets the character geometry of the text node `text` to the one its document keeps for it, where that came from
-    /// the same `sources`, and answers its version, or 0.
-    pub reuse_text_geometry: unsafe extern "C" fn(
-        sink: *mut c_void,
-        text: &NodeCell,
-        sources: *const TextGeometrySource,
-        count: usize,
-    ) -> u64,
-    /// Keeps the character geometry of the node for the text node `text` with the record of it, along with the
-    /// references to line content that `sources` pass, and answers its version, or 0 where it keeps none.
-    pub keep_text_geometry: unsafe extern "C" fn(
-        sink: *mut c_void,
-        text: &NodeCell,
-        sources: *const TextGeometrySource,
-        count: usize,
-    ) -> u64,
-    /// Keeps the data of the node as the record of `node`, and answers the version of the record, or 0.
-    pub keep_record: unsafe extern "C" fn(sink: *mut c_void, node: &NodeCell) -> u64,
-    /// Ends the data of the node, and hands it on.
-    pub end_node: unsafe extern "C" fn(sink: *mut c_void, end: &AccessibilityNodeEnd<'_>),
-}
+// NB: Build::tristate() reads both kinds of state.
+const _: () = assert!(
+    PRESSED_STATE_NOT_PRESSED == CHECKED_STATE_UNCHECKED
+        && PRESSED_STATE_PRESSED == CHECKED_STATE_CHECKED
+        && PRESSED_STATE_MIXED == CHECKED_STATE_MIXED
+);
 
 const NO_NODE: u32 = u32::MAX;
 
-/// An integer rect, as Gfx::IntRect has it.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct IntRect {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-impl IntRect {
+impl AccessibilityRect {
     fn of(rect: CssPixelRect) -> Self {
         Self {
             x: rect.x.to_int(),
@@ -312,8 +167,6 @@ struct TableModel {
 struct Build<'a, 'b> {
     main_thread: &'a mut MainThread<'b>,
     document: NodeRef,
-    context: *const c_void,
-    callbacks: &'a AccessibilityTreeCallbacks,
     /// The facts of the document as of its latest layout, once read.
     facts: Option<GeometryReadFacts>,
     /// The mapping of the viewport of the document as of its latest layout, once made.
@@ -407,14 +260,6 @@ fn parse_number<T: core::str::FromStr>(value: Utf16StringUnits<'_>) -> Option<T>
         return None;
     }
     text.parse().ok()
-}
-
-fn to_flat_string(text: &str) -> ak::Utf16String {
-    ak::Utf16String::from_utf8(text)
-}
-
-fn raw_string_or_none(text: Option<ak::Utf16String>) -> usize {
-    text.map_or(0, ak::Utf16String::into_raw)
 }
 
 /// The color as Gfx::Color::to_string_without_alpha() writes it.
@@ -524,33 +369,16 @@ fn units_iter(units: Utf16StringUnits<'_>) -> impl Iterator<Item = u16> + '_ {
     (0..units.len()).map(move |index| units.code_unit_at(index))
 }
 
-/// The geometry of the characters and lines of a text leaf or control.
-#[derive(Default)]
-struct TextGeometry {
-    character_offsets: Vec<i32>,
-    line_break_character_offsets: Vec<i32>,
-    line_tops: Vec<i32>,
-    line_heights: Vec<i32>,
-    line_end_x: Vec<i32>,
-}
-
 enum TextGeometryTarget<'a> {
-    Leaf(&'a mut IntRect),
+    Leaf(&'a mut AccessibilityRect),
     Control(CssPixelRect),
 }
 
 impl<'a, 'b> Build<'a, 'b> {
-    fn new(
-        main_thread: &'a mut MainThread<'b>,
-        document: NodeRef,
-        context: *const c_void,
-        callbacks: &'a AccessibilityTreeCallbacks,
-    ) -> Self {
+    fn new(main_thread: &'a mut MainThread<'b>, document: NodeRef) -> Self {
         Self {
             main_thread,
             document,
-            context,
-            callbacks,
             facts: None,
             viewport_mapping: None,
             table_models: HashMap::new(),
@@ -561,8 +389,7 @@ impl<'a, 'b> Build<'a, 'b> {
     ///     out of date, and the checks of the next node read it. Only layout known to be stale is updated, as asking
     ///     per node must stay cheap on a large tree.
     fn update_layout_if_known_stale(&mut self) {
-        // SAFETY: The document is live.
-        if unsafe { (self.callbacks.update_layout_if_known_stale)(self.document.cell()) } {
+        if hooks::update_known_stale_layout(self.main_thread, self.document) {
             self.facts = None;
             self.viewport_mapping = None;
         }
@@ -617,6 +444,39 @@ impl<'a, 'b> Build<'a, 'b> {
             .is_some_and(|style| style.computed_values().visibility() != visibility::VISIBLE)
     }
 
+    fn is_displayed(&self, element: NodeRef) -> bool {
+        element.read(self.main_thread).core().has_layout_box() || self.has_display_contents(element)
+    }
+
+    fn can_expose_children(&self, element: NodeRef) -> bool {
+        // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
+        // The following elements are not exposed via the accessibility API and user agents MUST NOT include them in the accessibility tree: Elements, including their descendent elements, that have host language semantics specifying that the element is not displayed, such as CSS display:none, visibility:hidden, or the HTML hidden attribute.
+        if !self.is_displayed(element) {
+            return false;
+        }
+        if attribute_is(self.main_thread, element, ak::fly_string_raw!("aria-hidden"), "true") {
+            return false;
+        }
+        as_element(self.main_thread, element)
+            .installed_style()
+            .is_none_or(|style| {
+                let values = style.computed_values();
+                !crate::layout::skips_contents(PublishedBoxFacts {
+                    display: values.display(),
+                    content_visibility: values.content_visibility(),
+                })
+            })
+    }
+
+    fn includes_select_child(&self, parent: NodeRef, child: NodeRef) -> bool {
+        let is_option = child.class_id() == NodeClassId::HTMLOptionElement;
+        let is_group =
+            parent.class_id() == NodeClassId::HTMLSelectElement && child.class_id() == NodeClassId::HTMLOptGroupElement;
+        (is_option || is_group)
+            && !self.is_aria_hidden(child)
+            && !has_attribute(self.main_thread, child, ak::fly_string_raw!("hidden"))
+    }
+
     fn is_focused(&self, element: NodeRef) -> bool {
         element.document().document_core().focused_area() == Some(element)
     }
@@ -657,7 +517,7 @@ impl<'a, 'b> Build<'a, 'b> {
         //     (AXObject::ShouldIgnoreForHiddenOrInert, HasDisplayContentsStyle), Gecko
         //     (nsCoreUtils::CanCreateAccessibleWithoutFrame, IsDisplayContents) and WebKit (AXObjectCache::getOrCreate,
         //     hasDisplayContents) all keep such an element.
-        if !element.read(self.main_thread).core().has_layout_box() && !self.has_display_contents(element) {
+        if !self.is_displayed(element) {
             return true;
         }
 
@@ -719,9 +579,7 @@ impl<'a, 'b> Build<'a, 'b> {
         // NOTE: The spec says only explicit roles count, but playing around in other browsers, this does not seem to be true in practice (for example button elements are always exposed with their implicit role if none is set)
         //       This issue https://github.com/w3c/aria/issues/1851 seeks clarification on this point
         let not_aria_hidden = !attribute_is(self.main_thread, element, ak::fly_string_raw!("aria-hidden"), "true");
-        if (role.is_some() || hooks::aria_step(self.main_thread, element, AriaStep::HasGlobalAriaAttribute) != 0)
-            && not_aria_hidden
-        {
+        if (role.is_some() || has_global_aria_attribute(self.main_thread, element)) && not_aria_hidden {
             return true;
         }
 
@@ -749,6 +607,10 @@ impl<'a, 'b> Build<'a, 'b> {
             return true;
         }
 
+        if not_aria_hidden && has_event_listener_of_type_in(element.into(), &[ak::fly_string_raw!("click")]) {
+            return true;
+        }
+
         // TODO: Elements that are not hidden and have an ID that is referenced by another element via a WAI-ARIA property.
 
         false
@@ -765,6 +627,9 @@ impl<'a, 'b> Build<'a, 'b> {
         parent: u32,
         elements_only: bool,
     ) {
+        if !self.can_expose_children(node) {
+            return;
+        }
         let start = stack.len();
         let mut children_from = node;
         let mut assigned_nodes = 0;
@@ -861,25 +726,15 @@ impl<'a, 'b> Build<'a, 'b> {
                 //     walked rather than the list of options, which would flatten the options and lose the grouping an
                 //     optgroup carries.
                 if node.class_id() == NodeClassId::HTMLSelectElement {
-                    let is_excluded = |build: &Self, child: NodeRef| {
-                        build.is_aria_hidden(child)
-                            || has_attribute(build.main_thread, child, ak::fly_string_raw!("hidden"))
-                    };
                     for child in node.children() {
-                        if child.class_id() == NodeClassId::HTMLOptionElement {
-                            if !is_excluded(self, child) {
-                                shape.append(nodes, child, index);
-                            }
-                        } else if child.class_id() == NodeClassId::HTMLOptGroupElement {
-                            if is_excluded(self, child) {
-                                continue;
-                            }
-                            let group_index = shape.append(nodes, child, index);
-                            for group_child in child.children() {
-                                if group_child.class_id() == NodeClassId::HTMLOptionElement
-                                    && !is_excluded(self, group_child)
-                                {
-                                    shape.append(nodes, group_child, group_index);
+                        if !self.includes_select_child(node, child) {
+                            continue;
+                        }
+                        let child_index = shape.append(nodes, child, index);
+                        if child.class_id() == NodeClassId::HTMLOptGroupElement {
+                            for option in child.children() {
+                                if self.includes_select_child(child, option) {
+                                    shape.append(nodes, option, child_index);
                                 }
                             }
                         }
@@ -891,13 +746,6 @@ impl<'a, 'b> Build<'a, 'b> {
             }
 
             self.update_layout_if_known_stale();
-
-            // NB: A display:contents element has no box of its own, but its children can still render.
-            // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
-            // The following elements are not exposed via the accessibility API and user agents MUST NOT include them in the accessibility tree: Elements, including their descendent elements, that have host language semantics specifying that the element is not displayed, such as CSS display:none, visibility:hidden, or the HTML hidden attribute.
-            if (!self.has_layout_node(node) && !self.has_display_contents(node)) || self.is_aria_hidden(node) {
-                return;
-            }
 
             // NB: An excluded element's children are flattened into its parent, each under its own checks.
             // AD-HOC: The tree-exclusion text above lists visibility:hidden with display:none, descendants included.
@@ -953,34 +801,6 @@ struct TextRow {
     slot: NodeSlotId,
 }
 
-/// The line content that the character geometry of a text node is computed from, see [`text_geometry_sources`].
-struct GeometrySources(Vec<(Arc<InlineContent>, i32, i32)>);
-
-impl GeometrySources {
-    fn borrowed(&self) -> Vec<TextGeometrySource> {
-        self.0
-            .iter()
-            .map(|(content, x, y)| TextGeometrySource {
-                line_content: Arc::as_ptr(content).cast(),
-                x: *x,
-                y: *y,
-            })
-            .collect()
-    }
-
-    /// The sources, with the references to their line content passing to the caller.
-    fn into_owned(self) -> Vec<TextGeometrySource> {
-        self.0
-            .into_iter()
-            .map(|(content, x, y)| TextGeometrySource {
-                line_content: Arc::into_raw(content).cast(),
-                x,
-                y,
-            })
-            .collect()
-    }
-}
-
 impl Build<'_, '_> {
     /// The rect that getBoundingClientRect() answers for `element`, read from the layout as it is.
     fn bounding_client_rect(&mut self, element: NodeRef) -> CssPixelRect {
@@ -1005,14 +825,14 @@ impl Build<'_, '_> {
     /// (LocalAccessible::BoundsInAppUnits) build it. Text directly inside such an element contributes no box of its
     /// own, so whenever the union would miss content, the nearest laid-out ancestor's box, which is known to contain
     /// all of it, is reported instead.
-    fn accessibility_bounds(&mut self, element: NodeRef) -> IntRect {
+    fn accessibility_bounds(&mut self, element: NodeRef) -> AccessibilityRect {
         self.update_layout_if_known_stale();
 
         if self.has_layout_node(element) {
-            return IntRect::of(self.bounding_client_rect(element));
+            return AccessibilityRect::of(self.bounding_client_rect(element));
         }
 
-        let mut united = IntRect::default();
+        let mut united = AccessibilityRect::default();
         let mut has_bare_text = false;
         for child in element.children() {
             if child.is_element() {
@@ -1037,7 +857,7 @@ impl Build<'_, '_> {
         let mut ancestor = parent_element(element);
         while let Some(current) = ancestor {
             if self.has_layout_node(current) {
-                return IntRect::of(self.bounding_client_rect(current));
+                return AccessibilityRect::of(self.bounding_client_rect(current));
             }
             ancestor = parent_element(current);
         }
@@ -1098,11 +918,6 @@ impl Build<'_, '_> {
         united
     }
 
-    /// The name and description that the accessibility tree reports for `element`.
-    fn accessible_text(&mut self, element: NodeRef) -> (ak::Utf16String, ak::Utf16String) {
-        accessible_text(self.main_thread, self.context, element)
-    }
-
     /// The accessibility tree as JSON, for the inspector.
     fn tree_as_json(&mut self, nodes: &RootedNodes<'_>, shape: &TreeShape) -> Vec<u16> {
         let mut out = Vec::new();
@@ -1137,10 +952,10 @@ impl Build<'_, '_> {
                 //     closed. So, membership isn't checked again here.
                 push_ascii(&mut out, r#"{"type":"element","name":"#);
                 let role = role_or_default(self.main_thread, node);
-                let (name, name_used_title) = accessible_name(self.main_thread, self.context, node, true);
+                let (name, name_used_title) = accessible_name(self.main_thread, node, ShouldComputeRole::Yes);
                 push_json_string(&mut out, units_iter(name.as_units()));
                 push_ascii(&mut out, r#","description":"#);
-                let description = accessible_description(self.main_thread, self.context, node, name_used_title);
+                let description = accessible_description(self.main_thread, node, name_used_title);
                 push_json_string(&mut out, units_iter(description.as_units()));
                 push_ascii(&mut out, r#","role":"#);
                 let role = match role {
@@ -1192,47 +1007,20 @@ impl Build<'_, '_> {
         false
     }
 
-    /// Hands `sink` the data of each node of the tree, each before its subtree, and its children in order.
+    /// Hands `receive` the data of each node of the tree, each before its subtree, and its children in order, along with
+    /// the version of its record, or 0, and of its text geometry, if it is known.
     fn tree_as_node_data(
         &mut self,
         nodes: &RootedNodes<'_>,
         shape: &TreeShape,
-        sink: *mut c_void,
-        keeps_records: bool,
+        kept: Option<&DocumentAccessibility>,
+        receive: &mut dyn FnMut(NodeData, u64, Option<u64>),
     ) {
         if nodes.is_empty() {
             // NB: An empty document has a root document node of its own.
-            let mut is_password = false;
-            // SAFETY: The sink and the document are live.
-            unsafe { (self.callbacks.begin_node)(sink, self.document.cell(), false, &mut is_password) };
-            let fields = AccessibilityFields {
-                role: to_fly_string("document"),
-                ..default_fields()
-            };
-            // SAFETY: The sink is live.
-            unsafe { (self.callbacks.set_fields)(sink, &fields) };
-            let end = AccessibilityNodeEnd {
-                parent_id: -1,
-                bounds_x: 0,
-                bounds_y: 0,
-                bounds_width: 0,
-                bounds_height: 0,
-                is_focused: false,
-                caret_offset: -1,
-                selection_start: -1,
-                selection_end: -1,
-                has_text_control_range: false,
-                text_control_start_utf16: 0,
-                text_control_end_utf16: 0,
-                text_control_origin_x: 0,
-                text_control_origin_y: 0,
-                child_ids: ak::Span::default(),
-                record_version: 0,
-                has_geometry_version: true,
-                geometry_version: 0,
-            };
-            // SAFETY: The sink is live.
-            unsafe { (self.callbacks.end_node)(sink, &end) };
+            let mut data = NodeData::new(unique_id(self.main_thread, self.document));
+            data.kept.role = Some("document");
+            receive(data, 0, Some(0));
             return;
         }
 
@@ -1245,103 +1033,93 @@ impl Build<'_, '_> {
                 .children(index)
                 .filter(|&child| !self.should_skip_child_in_node_data(nodes.get(child as usize)))
                 .collect();
-            let (id, origin) = self.node_data(
-                nodes.get(index as usize),
-                &children,
-                nodes,
-                parent_id,
-                parent_origin,
-                sink,
-                keeps_records,
-            );
-            pending.extend(children.iter().rev().map(|&child| (child, id, origin)));
+            let node = nodes.get(index as usize);
+            let (mut data, record_version, geometry_version) = self.node_data(node, kept);
+            data.parent_id = parent_id;
+            data.child_ids = children
+                .iter()
+                .map(|&child| unique_id(self.main_thread, nodes.get(child as usize)))
+                .collect();
+
+            // OPTIMIZATION: A node's bounds go out relative to its nearest ancestor that has bounds, so a layout that
+            //               moves a subtree, or a scroll, changes the data of only the nodes at the top of it: see
+            //               NodeData::bounds.
+            let mut origin = parent_origin;
+            if data.bounds != AccessibilityRect::default() {
+                origin = (data.bounds.x, data.bounds.y);
+                data.bounds.x -= parent_origin.0;
+                data.bounds.y -= parent_origin.1;
+            }
+            pending.extend(children.iter().rev().map(|&child| (child, data.id, origin)));
+            receive(data, record_version, geometry_version);
         }
     }
 
-    /// Hands `sink` the data of `node`, and answers its ID and the point its children's bounds are relative to.
-    #[allow(clippy::too_many_arguments, reason = "the walk state of one node")]
-    fn node_data(
-        &mut self,
-        node: NodeRef,
-        children: &[u32],
-        nodes: &RootedNodes<'_>,
-        parent_id: i64,
-        parent_origin: (i32, i32),
-        sink: *mut c_void,
-        keeps_records: bool,
-    ) -> (i64, (i32, i32)) {
-        let id = unique_id(self.main_thread, node);
+    /// The data of `node`, but for its parent and its children, with its bounds relative to the viewport, and the
+    /// versions of its record and its text geometry.
+    fn node_data(&mut self, node: NodeRef, kept: Option<&DocumentAccessibility>) -> (NodeData, u64, Option<u64>) {
+        let mut data = NodeData::new(unique_id(self.main_thread, node));
         // NB: While an assistive technology consumes the tree, it's rebuilt after every change to the page. So what
         //     each node's data holds is kept from one build to the next until a change to the node or its style could
         //     alter it, and only the fields that can change without one are computed again.
-        let mut is_password = false;
-        // SAFETY: The sink and the node are live.
-        let mut record_version =
-            unsafe { (self.callbacks.begin_node)(sink, node.cell(), keeps_records, &mut is_password) };
-        let mut bounds = IntRect::default();
-        let mut is_focused = false;
+        let record = kept.and_then(|kept| kept.record(self.main_thread, node));
+        let mut record_version = 0;
         let mut geometry_version;
-        if record_version != 0 {
-            (bounds, is_focused, geometry_version) = self.volatile_fields(node, sink);
+        if let Some((record, version)) = record {
+            data.kept = record;
+            record_version = version;
+            geometry_version = self.volatile_fields(node, kept, &mut data);
         } else {
             let mut text_geometry_from_lines = false;
-            let mut geometry = if is_text(node) { None } else { Some(0) };
+            geometry_version = if is_text(node) { None } else { Some(0) };
             if node.is_element() {
-                let fields;
-                (fields, bounds) = self.element_fields(node, sink);
-                is_password = fields.is_password;
-                // SAFETY: The sink is live.
-                unsafe { (self.callbacks.set_fields)(sink, &fields.as_ffi()) };
+                data.bounds = self.element_fields(node, kept, &mut data.kept);
                 // NB: Only the element that has the focus is focused, not the body that activeElement falls back to when
                 //     nothing does. Focus is on the document then, and the bridges hand the AT the document root, as
                 //     Gecko, WebKit, and Blink do (FocusManager::FocusedDOMNode() / AccessibilityNodeObject::isFocused() /
                 //     AXNodeObject::IsFocused()).
-                is_focused = self.is_focused(node);
+                data.is_focused = self.is_focused(node);
             } else if is_text(node) {
-                let fields = AccessibilityFields {
-                    role: to_fly_string("text leaf"),
-                    ..default_fields()
-                };
-                // SAFETY: The sink is live.
-                unsafe { (self.callbacks.set_fields)(sink, &fields) };
-                let data = node.read(self.main_thread).data().to_utf16_string();
-                // SAFETY: The sink is live.
-                unsafe { (self.callbacks.set_text)(sink, None, data.clone().into_raw(), 0) };
+                data.kept.role = Some("text leaf");
+                data.kept.name = node.read(self.main_thread).data().to_utf16_string();
 
                 // NB: A text leaf's box is the union of its rendered lines, set below once those are known. Until then,
                 //     and for good when the text renders no line, the parent element's box stands in.
                 if let Some(parent) = parent_element(node) {
-                    bounds = self.accessibility_bounds(parent);
+                    data.bounds = self.accessibility_bounds(parent);
                     // NB: Text formatting is read from the parent element's computed style. Text leaves inherit all
                     //     their formatting from their containing element. So this covers the common case: mixed inline
                     //     text and formatting changes. <p>Hello <b>world</b>: "Hello " and "world" are separate text
                     //     leaves with different styles.
-                    if let Some(font) = self.text_style(parent, sink) {
-                        let text = data.to_utf16();
+                    if let Some((style, font)) = self.text_style(parent) {
+                        data.kept.text_style = Some(match kept {
+                            Some(kept) => kept.shared_text_style(style),
+                            None => Rc::new(style),
+                        });
+                        let text = data.kept.name.to_utf16();
                         let row = self.text_row(node);
                         text_geometry_from_lines = self.text_geometry(
                             &text,
                             font.as_ref(),
                             row.as_ref(),
-                            TextGeometryTarget::Leaf(&mut bounds),
-                            sink,
+                            TextGeometryTarget::Leaf(&mut data.bounds),
+                            &mut data.text_geometry,
                         );
                     }
                 }
             }
-            if keeps_records {
-                // SAFETY: The sink and the node are live.
-                record_version = unsafe { (self.callbacks.keep_record)(sink, node.cell()) };
+            if let Some(kept) = kept {
+                record_version = kept.keep_record(self.main_thread, node, data.kept.clone());
                 // NB: The text's geometry is kept with its record right away, so the next build reuses it rather than
                 //     computing it again.
                 if text_geometry_from_lines
                     && let Some(row) = self.text_row(node)
                     && let Some(sources) = self.text_geometry_sources(&row)
+                    && let Some(geometry) = &data.text_geometry
                 {
-                    geometry = self.keep_text_geometry(node, sources, sink);
+                    geometry_version = kept.keep_text_geometry(self.main_thread, node, sources, geometry.clone());
                 }
             }
-            geometry_version = geometry;
         }
 
         let is_text_control = match node.class_id() {
@@ -1352,58 +1130,21 @@ impl Build<'_, '_> {
             NodeClassId::HTMLTextAreaElement => true,
             _ => false,
         };
-        let mut control_origin = (0, 0);
-        let has_text_control_range = is_text_control && !is_password;
-        let (text_control_start_utf16, text_control_end_utf16) = if has_text_control_range {
-            geometry_version = self.text_control_geometry(node, bounds, &mut control_origin, sink);
+        let is_password = data.kept.is_password;
+        if is_text_control && !is_password {
+            let mut origin = (0, 0);
+            geometry_version =
+                self.text_control_geometry(node, kept, data.bounds, &mut origin, &mut data.text_geometry);
             let core = text_control_core(&node);
-            (core.selection_start(), core.selection_end())
-        } else {
-            (0, 0)
-        };
-        let (caret_offset, selection_start, selection_end) =
-            self.caret_and_selection(node, is_focused && is_text_control, is_password);
-
-        let child_ids: Vec<i64> = children
-            .iter()
-            .map(|&child| unique_id(self.main_thread, nodes.get(child as usize)))
-            .collect();
-
-        // OPTIMIZATION: A node's bounds go out relative to its nearest ancestor that has bounds, so a layout that moves
-        //               a subtree, or a scroll, changes the data of only the nodes at the top of it: see
-        //               AccessibilityNodeData::bounds.
-        let origin = if bounds == IntRect::default() {
-            parent_origin
-        } else {
-            let origin = (bounds.x, bounds.y);
-            bounds.x -= parent_origin.0;
-            bounds.y -= parent_origin.1;
-            origin
-        };
-
-        let end = AccessibilityNodeEnd {
-            parent_id,
-            bounds_x: bounds.x,
-            bounds_y: bounds.y,
-            bounds_width: bounds.width,
-            bounds_height: bounds.height,
-            is_focused,
-            caret_offset,
-            selection_start,
-            selection_end,
-            has_text_control_range,
-            text_control_start_utf16,
-            text_control_end_utf16,
-            text_control_origin_x: control_origin.0,
-            text_control_origin_y: control_origin.1,
-            child_ids: ak::Span::new(&child_ids),
-            record_version,
-            has_geometry_version: geometry_version.is_some(),
-            geometry_version: geometry_version.unwrap_or(0),
-        };
-        // SAFETY: The sink is live.
-        unsafe { (self.callbacks.end_node)(sink, &end) };
-        (id, origin)
+            data.text_control_selection = Some(TextControlSelection {
+                start_utf16: core.selection_start(),
+                end_utf16: core.selection_end(),
+                origin,
+            });
+        }
+        (data.caret_offset, data.selection_start, data.selection_end) =
+            self.caret_and_selection(node, data.is_focused && is_text_control, is_password);
+        (data, record_version, geometry_version)
     }
 
     /// The caret offset of `node`, and the start and end of the selection in it, in characters, or -1.
@@ -1455,65 +1196,63 @@ impl Build<'_, '_> {
         (caret_offset, -1, -1)
     }
 
-    /// The fields that can change with nothing changing in the node itself or its style: its bounds and text geometry,
-    /// which any layout can move, and whether it has the focus. They're computed again even for a node whose other
-    /// fields are kept from the last build. Answers them, with the version of the text geometry, if any.
-    fn volatile_fields(&mut self, node: NodeRef, sink: *mut c_void) -> (IntRect, bool, Option<u64>) {
+    /// Computes the fields that can change with nothing changing in the node itself or its style: its bounds and text
+    /// geometry, which any layout can move, and whether it has the focus. They're computed again even for a node whose
+    /// other fields are kept from the last build. Answers the version of the text geometry, if it is known.
+    fn volatile_fields(
+        &mut self,
+        node: NodeRef,
+        kept: Option<&DocumentAccessibility>,
+        data: &mut NodeData,
+    ) -> Option<u64> {
         if node.is_element() {
-            let bounds = self.accessibility_bounds(node);
-            return (bounds, self.is_focused(node), Some(0));
+            data.bounds = self.accessibility_bounds(node);
+            data.is_focused = self.is_focused(node);
+            return Some(0);
         }
         if !is_text(node) {
-            return (IntRect::default(), false, Some(0));
+            return Some(0);
         }
         let Some(parent) = parent_element(node) else {
-            return (IntRect::default(), false, Some(0));
+            return Some(0);
         };
-        let mut bounds = self.accessibility_bounds(parent);
+        data.bounds = self.accessibility_bounds(parent);
         if as_element(self.main_thread, parent).installed_style().is_none() {
-            return (bounds, false, Some(0));
+            return Some(0);
         }
-        let font = self.layout_font(parent);
 
         // NB: Text geometry is the costliest part of a build, so it is kept for as long as the lines it came from stay
         //     the same. Only its bounds are read again: They're viewport-relative, so scrolling moves them.
         let row = self.text_row(node);
         let sources = row.as_ref().and_then(|row| self.text_geometry_sources(row));
-        if let Some(version) = self.reuse_text_geometry(node, sources.as_ref(), sink) {
+        if let Some((geometry, version)) = self.kept_text_geometry(node, kept, sources.as_ref()) {
+            data.text_geometry = Some(geometry);
             if let Some(row) = &row
                 && let Some(own_box) = self.text_bounding_client_rect(row)
             {
-                bounds = IntRect::of(own_box);
+                data.bounds = AccessibilityRect::of(own_box);
             }
-            return (bounds, false, Some(version));
+            return Some(version);
         }
-        let text = node.read(self.main_thread).data().to_utf16_string();
+        let font = self.layout_font(parent);
         let from_lines = self.text_geometry(
-            &text.to_utf16(),
+            &data.kept.name.to_utf16(),
             font.as_ref(),
             row.as_ref(),
-            TextGeometryTarget::Leaf(&mut bounds),
-            sink,
+            TextGeometryTarget::Leaf(&mut data.bounds),
+            &mut data.text_geometry,
         );
-        let Some(sources) = sources.filter(|_| from_lines) else {
-            return (bounds, false, None);
-        };
-        (bounds, false, self.keep_text_geometry(node, sources, sink))
+        let geometry = data.text_geometry.as_ref().filter(|_| from_lines)?;
+        kept?.keep_text_geometry(self.main_thread, node, sources?, geometry.clone())
     }
 
-    fn reuse_text_geometry(&self, node: NodeRef, sources: Option<&GeometrySources>, sink: *mut c_void) -> Option<u64> {
-        let borrowed = sources?.borrowed();
-        // SAFETY: The sink and the node are live, and the sources hold their line content.
-        let version =
-            unsafe { (self.callbacks.reuse_text_geometry)(sink, node.cell(), borrowed.as_ptr(), borrowed.len()) };
-        (version != 0).then_some(version)
-    }
-
-    fn keep_text_geometry(&mut self, text: NodeRef, sources: GeometrySources, sink: *mut c_void) -> Option<u64> {
-        let owned = sources.into_owned();
-        // SAFETY: The sink and the node are live, and the sources pass their references to line content to C++.
-        let version = unsafe { (self.callbacks.keep_text_geometry)(sink, text.cell(), owned.as_ptr(), owned.len()) };
-        (version != 0).then_some(version)
+    fn kept_text_geometry(
+        &mut self,
+        node: NodeRef,
+        kept: Option<&DocumentAccessibility>,
+        sources: Option<&GeometrySources>,
+    ) -> Option<(Rc<PackedTextGeometry>, u64)> {
+        kept?.text_geometry(self.main_thread, node, sources?)
     }
 
     /// What layout computes the character geometry of the text in `row` from, or None when that can't be told.
@@ -1533,11 +1272,11 @@ impl Build<'_, '_> {
         })
     }
 
-    /// Hands `sink` the text style of a text leaf whose parent is `parent`, where `parent` has a style, and answers the
-    /// font of its layout node, if any.
-    fn text_style(&mut self, parent: NodeRef, sink: *mut c_void) -> Option<Option<libgfx_rust::font::FontHandle>> {
+    /// The text style of a text leaf whose parent is `parent`, where `parent` has a style, and the font of the layout
+    /// node of `parent`, if any.
+    fn text_style(&mut self, parent: NodeRef) -> Option<(TextStyle, Option<libgfx_rust::font::FontHandle>)> {
         let font = self.layout_font(parent);
-        let fields = {
+        let text_style = {
             let style = as_element(self.main_thread, parent)
                 .installed_style()?
                 .computed_values();
@@ -1568,24 +1307,31 @@ impl Build<'_, '_> {
                 decoration.push_str("none");
             }
             let background_color = style.background_color();
-            AccessibilityTextStyleFields {
-                font: font.as_ref().map_or(core::ptr::null(), |font| font.as_raw()),
-                font_size: to_flat_string(&ak::float_format::format_f64(font_values.font_size.to_double())).into_raw(),
-                font_weight: to_flat_string(&ak::float_format::format_f64(font_values.font_weight)).into_raw(),
-                font_style: to_flat_string(font_style).into_raw(),
-                color: to_flat_string(&color_without_alpha(style.current_color())).into_raw(),
-                background_color: raw_string_or_none(
-                    (background_color >> 24 != 0).then(|| to_flat_string(&color_without_alpha(background_color))),
-                ),
-                text_decoration: to_flat_string(&decoration).into_raw(),
+            TextStyle {
+                font_family: font
+                    .as_ref()
+                    .map(|font| ak::Utf16String::from(&font.typeface().facts().family))
+                    .unwrap_or_default(),
+                font_size: ak::Utf16String::from_utf8(&ak::float_format::format_f64(font_values.font_size.to_double())),
+                font_weight: ak::Utf16String::from_utf8(&ak::float_format::format_f64(font_values.font_weight)),
+                font_style,
+                color: ak::Utf16String::from_utf8(&color_without_alpha(style.current_color())),
+                background_color: if background_color >> 24 == 0 {
+                    ak::Utf16String::default()
+                } else {
+                    ak::Utf16String::from_utf8(&color_without_alpha(background_color))
+                },
+                text_decoration: ak::Utf16String::from_utf8(&decoration),
             }
         };
-        // SAFETY: The sink is live, and the font is alive for the call.
-        unsafe { (self.callbacks.set_text_style)(sink, &fields) };
-        Some(font)
+        Some((text_style, font))
     }
 
-    fn text_control_start_caret(&self, row: &TextRow, position: CaretPosition) -> Option<(CssPixelRect, IntRect)> {
+    fn text_control_start_caret(
+        &self,
+        row: &TextRow,
+        position: CaretPosition,
+    ) -> Option<(CssPixelRect, AccessibilityRect)> {
         let mapping = self.viewport_mapping.as_ref()?.mapping();
         row.host.read_rows(forced_read(), false, |rows| {
             let caret = InlineCursor::new(rows).caret_rect(position)?;
@@ -1596,16 +1342,17 @@ impl Build<'_, '_> {
                 caret.rect,
                 ViewportSpace::LayoutViewport,
             );
-            Some((caret.rect, IntRect::of(viewport_rect)))
+            Some((caret.rect, AccessibilityRect::of(viewport_rect)))
         })
     }
 
     fn text_control_geometry(
         &mut self,
         control: NodeRef,
-        bounds: IntRect,
+        kept: Option<&DocumentAccessibility>,
+        bounds: AccessibilityRect,
         origin: &mut (i32, i32),
-        sink: *mut c_void,
+        geometry: &mut Option<Rc<PackedTextGeometry>>,
     ) -> Option<u64> {
         let empty = relevant_value_length(self.main_thread, control) == 0;
         let text = text_node(&control);
@@ -1636,19 +1383,20 @@ impl Build<'_, '_> {
         };
         *origin = (viewport.x - bounds.x, viewport.y - bounds.y);
         if empty {
-            let geometry = TextGeometry {
+            let empty_line = TextGeometry {
                 character_offsets: Vec::new(),
                 line_break_character_offsets: vec![0],
                 line_tops: vec![0],
                 line_heights: vec![viewport.height],
                 line_end_x: vec![0],
             };
-            self.set_text_geometry(&geometry, sink);
+            *geometry = Some(Rc::new(empty_line.pack()));
             return Some(viewport.height as u64);
         }
         let row = row.as_ref()?;
         let sources = self.text_geometry_sources(row);
-        if let Some(version) = self.reuse_text_geometry(control, sources.as_ref(), sink) {
+        if let Some((kept_geometry, version)) = self.kept_text_geometry(control, kept, sources.as_ref()) {
+            *geometry = Some(kept_geometry);
             return Some(version);
         }
         let data = text?.read(self.main_thread).data().to_utf16_string();
@@ -1657,23 +1405,23 @@ impl Build<'_, '_> {
             None,
             Some(row),
             TextGeometryTarget::Control(caret),
-            sink,
+            geometry,
         ) {
             return None;
         }
-        self.keep_text_geometry(control, sources?, sink)
+        kept?.keep_text_geometry(self.main_thread, control, sources?, geometry.as_ref()?.clone())
     }
 
     /// Positions are relative to a text leaf's own bounds or a control's first caret. Scrolling a control moves
-    /// that caret within the control's box, but leaves the character offsets unchanged. Returns true for geometry
-    /// from rendered lines, which the document can keep.
+    /// that caret within the control's box, but leaves the character offsets unchanged. Puts the geometry in `packed`,
+    /// and returns true for geometry from rendered lines, which the document can keep.
     fn text_geometry(
         &mut self,
         text: &[u16],
         font: Option<&libgfx_rust::font::FontHandle>,
         row: Option<&TextRow>,
         target: TextGeometryTarget<'_>,
-        sink: *mut c_void,
+        packed: &mut Option<Rc<PackedTextGeometry>>,
     ) -> bool {
         // NB: Visual lines give the DOM offsets of each rendered line of this text node; the caret rect at a line's
         //     first offset gives that line's origin and height. Text that renders no lines falls back to a single-line
@@ -1697,7 +1445,7 @@ impl Build<'_, '_> {
                 TextGeometryTarget::Control(caret) => (caret.x, caret.y, true),
                 TextGeometryTarget::Leaf(bounds) => {
                     if let Some(own_box) = self.text_bounding_client_rect(row) {
-                        *bounds = IntRect::of(own_box);
+                        *bounds = AccessibilityRect::of(own_box);
                     }
                     let (mut x, mut y) = (first.start_caret_rect.x, first.start_caret_rect.y);
                     for line in &rendered_lines {
@@ -1750,7 +1498,7 @@ impl Build<'_, '_> {
                 //     character 0, leading run included.
                 let gap_position = rendered_end.unwrap_or((line_left_x, line_top_y));
                 while character_count < line_character_start {
-                    geometry.character_offsets.extend([gap_position.0, gap_position.1]);
+                    geometry.character_offsets.push(gap_position);
                     character_count += 1;
                 }
                 geometry
@@ -1805,7 +1553,7 @@ impl Build<'_, '_> {
                 for x in &line_x {
                     geometry
                         .character_offsets
-                        .extend([x.unwrap_or_default() as i32, line_top_y]);
+                        .push((x.unwrap_or_default() as i32, line_top_y));
                     character_count += 1;
                 }
                 if is_control {
@@ -1817,11 +1565,11 @@ impl Build<'_, '_> {
             let total = code_points(text).count();
             if let Some(rendered_end) = rendered_end {
                 while character_count < total {
-                    geometry.character_offsets.extend([rendered_end.0, rendered_end.1]);
+                    geometry.character_offsets.push(rendered_end);
                     character_count += 1;
                 }
             }
-            self.set_text_geometry(&geometry, sink);
+            *packed = Some(Rc::new(geometry.pack()));
             return true;
         }
         if let TextGeometryTarget::Leaf(bounds) = target
@@ -1833,24 +1581,12 @@ impl Build<'_, '_> {
             geometry.line_heights.push(bounds.height);
             let mut cumulative = 0.0f32;
             for (code_point, _) in code_points(text) {
-                geometry.character_offsets.extend([cumulative as i32, 0]);
+                geometry.character_offsets.push((cumulative as i32, 0));
                 cumulative += advance(code_point);
             }
-            self.set_text_geometry(&geometry, sink);
+            *packed = Some(Rc::new(geometry.pack()));
         }
         false
-    }
-
-    fn set_text_geometry(&self, geometry: &TextGeometry, sink: *mut c_void) {
-        let fields = AccessibilityTextGeometryFields {
-            character_offsets: ak::Span::new(&geometry.character_offsets),
-            line_break_character_offsets: ak::Span::new(&geometry.line_break_character_offsets),
-            line_tops: ak::Span::new(&geometry.line_tops),
-            line_heights: ak::Span::new(&geometry.line_heights),
-            line_end_x: ak::Span::new(&geometry.line_end_x),
-        };
-        // SAFETY: The sink is live.
-        unsafe { (self.callbacks.set_text_geometry)(sink, &fields) };
     }
 
     /// The model of `table`, made once per build, by the table's unique ID.
@@ -1946,32 +1682,42 @@ impl Build<'_, '_> {
         }
     }
 
-    /// The fields of an element of the tree, and its bounds, handing `sink` its name and description.
-    fn element_fields(&mut self, element: NodeRef, sink: *mut c_void) -> (ElementFields, IntRect) {
-        let mut fields = ElementFields::default();
+    /// Computes the fields of an element of the tree, which a record keeps, and answers its bounds.
+    fn element_fields(
+        &mut self,
+        element: NodeRef,
+        kept: Option<&DocumentAccessibility>,
+        fields: &mut KeptNodeData,
+    ) -> AccessibilityRect {
         // NB: role_or_default() already applies the presentational-role conflict rules: a none/presentation role on an
         //     element that's focusable or carries a global ARIA attribute is ignored, and the implicit role comes back
         //     in its place, as Blink/WebKit/Gecko do in AXObject::DetermineAriaRole() /
         //     AccessibilityNodeObject::determineAriaRoleAttribute() / nsAccessibilityService::CreateAccessible() before
         //     they fall back to the element's own implicit role.
         let role = role_or_default(self.main_thread, element);
+        fields.has_click_listener = has_event_listener_of_type_in(element.into(), &[ak::fly_string_raw!("click")]);
         fields.role = match role {
             Some(role) if !is_abstract_role(role) => Some(role_name(role)),
             _ if is_frame_element(element) => Some("iframe"),
             _ => None,
         };
-        fields.display = as_element(self.main_thread, element)
-            .installed_style()
-            .map(|style| display_to_string(style.computed_values().display()));
+        if let Some(style) = as_element(self.main_thread, element).installed_style() {
+            fields.display =
+                ak::Utf16FlyString::from_utf16_string(&display_to_string(style.computed_values().display()));
+        }
 
         // NB: While an assistive technology consumes the tree, it's rebuilt after every change to the page, so each
         //     element's name and description are kept from one build to the next until a change could alter them.
-        // SAFETY: The sink and the element are live.
-        if !unsafe { (self.callbacks.use_kept_text)(sink, element.cell()) } {
-            let (name, description) = self.accessible_text(element);
-            // SAFETY: The sink and the element are live.
-            unsafe { (self.callbacks.set_text)(sink, Some(element.cell()), name.into_raw(), description.into_raw()) };
-        }
+        let text = kept
+            .and_then(|kept| kept.text(self.main_thread, element))
+            .unwrap_or_else(|| {
+                let text = accessible_text(self.main_thread, element);
+                if let Some(kept) = kept {
+                    kept.keep_text(self.main_thread, element, text.clone());
+                }
+                text
+            });
+        fields.set_name_and_description(text);
         let bounds = self.accessibility_bounds(element);
 
         // NB: aria-level is a heading's level only on a heading. On a treeitem, row or listitem it's the item's depth,
@@ -2025,7 +1771,7 @@ impl Build<'_, '_> {
             _ => None,
         });
         if let Some(live) = live {
-            fields.details().live = Some(live.to_string());
+            fields.details().live = Some(live);
         }
 
         // https://www.w3.org/TR/wai-aria-1.2/#aria-disabled
@@ -2068,7 +1814,7 @@ impl Build<'_, '_> {
         }
 
         if element.class_id() == NodeClassId::HTMLTableElement {
-            self.table_fields(element, &mut fields);
+            self.table_fields(element, fields);
         }
 
         // NB: The text a control now holds, which AT reads back as its value. A password field's is the mask the field
@@ -2089,7 +1835,7 @@ impl Build<'_, '_> {
             ) => {
                 let value = relevant_value(self.main_thread, element);
                 if !value.is_empty() {
-                    fields.details().value = Some(value);
+                    fields.details().value = value;
                 }
             }
             Some(INPUT_TYPE_STATE_PASSWORD) => {
@@ -2098,14 +1844,14 @@ impl Build<'_, '_> {
                 let password = value.to_utf16();
                 let length = password_mask_offset(&password, password.len());
                 if length > 0 {
-                    fields.details().value = Some(to_flat_string(&"\u{25CF}".repeat(length)));
+                    fields.details().value = ak::Utf16String::from_utf8(&"\u{25CF}".repeat(length));
                 }
             }
             Some(_) => {}
             None if element.class_id() == NodeClassId::HTMLTextAreaElement => {
-                let value = text_area::api_value(element);
+                let value = html_text_area_element::api_value(element);
                 if !value.is_empty() {
-                    fields.details().value = Some(value);
+                    fields.details().value = value;
                 }
             }
             None => {}
@@ -2284,7 +2030,7 @@ impl Build<'_, '_> {
         if let Some(accesskey) =
             attribute_value(self.main_thread, element, ak::fly_string_raw!("accesskey")).filter(|key| !key.is_empty())
         {
-            fields.details().keybinding = Some(accesskey);
+            fields.details().keybinding = accesskey;
         }
 
         if matches!(
@@ -2293,7 +2039,7 @@ impl Build<'_, '_> {
         ) {
             let url = hyperlink::href(self.main_thread, element);
             if !url.is_empty() {
-                fields.details().url = Some(url);
+                fields.details().url = url;
             }
         }
 
@@ -2301,23 +2047,27 @@ impl Build<'_, '_> {
             && let Some(language) =
                 attribute_value(self.main_thread, element, ak::fly_string_raw!("lang")).filter(|lang| !lang.is_empty())
         {
-            fields.details().language = Some(language);
+            fields.details().language = language;
         }
 
-        (fields, bounds)
+        bounds
     }
 
     /// The state that the ARIA attribute `name` of `element` gives: "true", "false" or "mixed", as a checked or pressed
     /// state.
     fn tristate(&self, element: NodeRef, name: usize) -> Option<u8> {
         let value = attribute(as_element(self.main_thread, element), name)?;
-        [("true", 2), ("false", 1), ("mixed", 3)]
-            .into_iter()
-            .find(|&(text, _)| units_equal_ascii(value.units(), text))
-            .map(|(_, state)| state)
+        [
+            ("true", CHECKED_STATE_CHECKED),
+            ("false", CHECKED_STATE_UNCHECKED),
+            ("mixed", CHECKED_STATE_MIXED),
+        ]
+        .into_iter()
+        .find(|&(text, _)| units_equal_ascii(value.units(), text))
+        .map(|(_, state)| state)
     }
 
-    fn table_fields(&mut self, table: NodeRef, fields: &mut ElementFields) {
+    fn table_fields(&mut self, table: NodeRef, fields: &mut KeptNodeData) {
         let table_id = self.table_model(table);
         let model_column_count = self.table_models[&table_id].column_count;
         let main_thread = &mut *self.main_thread;
@@ -2346,7 +2096,7 @@ impl Build<'_, '_> {
                     let qualified_name = child
                         .element_core()
                         .map(|core| core.qualified_name().as_string().units());
-                    if qualified_name.is_some_and(|name| equals_ignoring_case(name, "caption")) {
+                    if qualified_name.is_some_and(|name| name.eq_ignore_ascii_case("caption")) {
                         details.table_caption_id = unique_id(main_thread, child);
                         break;
                     }
@@ -2354,7 +2104,7 @@ impl Build<'_, '_> {
             }
 
             if let Some(summary) = attribute_value(main_thread, table, ak::fly_string_raw!("summary")) {
-                details.table_summary = Some(summary);
+                details.table_summary = summary;
             }
 
             // NB: Column headers: the first row's th cells (or any row with explicit scope=col). Row headers: the
@@ -2371,7 +2121,7 @@ impl Build<'_, '_> {
                     let cell_id = unique_id(main_thread, cell);
                     let is_th = cell
                         .element_core()
-                        .is_some_and(|core| equals_ignoring_case(core.qualified_name().as_string().units(), "th"));
+                        .is_some_and(|core| core.qualified_name().as_string().units().eq_ignore_ascii_case("th"));
                     let scope = attribute(as_element(main_thread, cell), ak::fly_string_raw!("scope"));
                     let scope_is = |value: &str| scope.is_some_and(|scope| units_equal_ascii(scope.units(), value));
                     let scope_is_empty = scope.is_none_or(|scope| scope.is_empty());
@@ -2390,204 +2140,8 @@ impl Build<'_, '_> {
     }
 }
 
-const CHECKED_STATE_UNCHECKED: u8 = 1;
-const CHECKED_STATE_CHECKED: u8 = 2;
-const CHECKED_STATE_MIXED: u8 = 3;
-const EXPANDED_STATE_COLLAPSED: u8 = 1;
-const EXPANDED_STATE_EXPANDED: u8 = 2;
-
-/// The details of the node data of an element, as Rust holds them until it hands them over.
-struct ElementDetails {
-    value: Option<ak::Utf16String>,
-    url: Option<ak::Utf16String>,
-    language: Option<ak::Utf16String>,
-    live: Option<String>,
-    keybinding: Option<ak::Utf16String>,
-    table_summary: Option<ak::Utf16String>,
-    column_span: i32,
-    row_span: i32,
-    cell_column_index: i32,
-    table_row_index: i32,
-    table_row_count: i32,
-    table_column_count: i32,
-    table_caption_id: i64,
-    column_header_ids: Vec<i64>,
-    row_header_ids: Vec<i64>,
-    value_numeric: Option<f64>,
-    value_minimum: Option<f64>,
-    value_maximum: Option<f64>,
-    value_step: Option<f64>,
-}
-
-impl Default for ElementDetails {
-    fn default() -> Self {
-        Self {
-            value: None,
-            url: None,
-            language: None,
-            live: None,
-            keybinding: None,
-            table_summary: None,
-            column_span: 1,
-            row_span: 1,
-            cell_column_index: -1,
-            table_row_index: -1,
-            table_row_count: -1,
-            table_column_count: -1,
-            table_caption_id: -1,
-            column_header_ids: Vec::new(),
-            row_header_ids: Vec::new(),
-            value_numeric: None,
-            value_minimum: None,
-            value_maximum: None,
-            value_step: None,
-        }
-    }
-}
-
-/// The fields of the node data of an element, as Rust holds them until it hands them over.
-#[derive(Default)]
-struct ElementFields {
-    role: Option<&'static str>,
-    display: Option<ak::Utf16String>,
-    heading_level: i32,
-    hierarchical_level: i32,
-    checked_state: u8,
-    expanded_state: u8,
-    pressed_state: u8,
-    is_disabled: bool,
-    is_selected: bool,
-    is_editable: bool,
-    is_multi_line: bool,
-    is_password: bool,
-    is_read_only: bool,
-    is_required: bool,
-    is_invalid: bool,
-    is_multi_selectable: bool,
-    details: Option<ElementDetails>,
-}
-
-impl ElementFields {
-    fn details(&mut self) -> &mut ElementDetails {
-        self.details.get_or_insert_with(ElementDetails::default)
-    }
-
-    fn as_ffi(&self) -> AccessibilityFields<'_> {
-        let string = |text: &Option<ak::Utf16String>| raw_string_or_none(text.clone());
-        let mut fields = AccessibilityFields {
-            role: self.role.map_or(0, to_fly_string),
-            display: self
-                .display
-                .as_ref()
-                .map_or(0, |display| ak::Utf16FlyString::from_utf16_string(display).into_raw()),
-            heading_level: self.heading_level,
-            hierarchical_level: self.hierarchical_level,
-            checked_state: self.checked_state,
-            expanded_state: self.expanded_state,
-            pressed_state: self.pressed_state,
-            is_disabled: self.is_disabled,
-            is_selected: self.is_selected,
-            is_editable: self.is_editable,
-            is_multi_line: self.is_multi_line,
-            is_password: self.is_password,
-            is_read_only: self.is_read_only,
-            is_required: self.is_required,
-            is_invalid: self.is_invalid,
-            is_multi_selectable: self.is_multi_selectable,
-            ..default_fields()
-        };
-        if let Some(details) = &self.details {
-            fields.has_details = true;
-            fields.details = AccessibilityDetailsFields {
-                value: string(&details.value),
-                url: string(&details.url),
-                language: string(&details.language),
-                live: details
-                    .live
-                    .as_deref()
-                    .map_or(0, |live| to_flat_string(live).into_raw()),
-                keybinding: string(&details.keybinding),
-                table_summary: string(&details.table_summary),
-                column_span: details.column_span,
-                row_span: details.row_span,
-                cell_column_index: details.cell_column_index,
-                table_row_index: details.table_row_index,
-                table_row_count: details.table_row_count,
-                table_column_count: details.table_column_count,
-                table_caption_id: details.table_caption_id,
-                column_header_ids: ak::Span::new(&details.column_header_ids),
-                row_header_ids: ak::Span::new(&details.row_header_ids),
-                has_value_numeric: details.value_numeric.is_some(),
-                value_numeric: details.value_numeric.unwrap_or_default(),
-                has_value_minimum: details.value_minimum.is_some(),
-                value_minimum: details.value_minimum.unwrap_or_default(),
-                has_value_maximum: details.value_maximum.is_some(),
-                value_maximum: details.value_maximum.unwrap_or_default(),
-                has_value_step: details.value_step.is_some(),
-                value_step: details.value_step.unwrap_or_default(),
-            };
-        }
-        fields
-    }
-}
-
-fn to_fly_string(text: &str) -> usize {
-    ak::Utf16FlyString::from_utf8(text).into_raw()
-}
-
-fn default_fields() -> AccessibilityFields<'static> {
-    AccessibilityFields {
-        role: 0,
-        display: 0,
-        heading_level: 0,
-        hierarchical_level: 0,
-        checked_state: 0,
-        expanded_state: 0,
-        pressed_state: 0,
-        is_disabled: false,
-        is_selected: false,
-        is_editable: false,
-        is_multi_line: false,
-        is_password: false,
-        is_read_only: false,
-        is_required: false,
-        is_invalid: false,
-        is_multi_selectable: false,
-        has_details: false,
-        details: AccessibilityDetailsFields {
-            value: 0,
-            url: 0,
-            language: 0,
-            live: 0,
-            keybinding: 0,
-            table_summary: 0,
-            column_span: 1,
-            row_span: 1,
-            cell_column_index: -1,
-            table_row_index: -1,
-            table_row_count: -1,
-            table_column_count: -1,
-            table_caption_id: -1,
-            column_header_ids: ak::Span::default(),
-            row_header_ids: ak::Span::default(),
-            has_value_numeric: false,
-            value_numeric: 0.0,
-            has_value_minimum: false,
-            value_minimum: 0.0,
-            has_value_maximum: false,
-            value_maximum: 0.0,
-            has_value_step: false,
-            value_step: 0.0,
-        },
-    }
-}
-
 /// The name and description that the accessibility tree reports for `element`.
-fn accessible_text(
-    main_thread: &mut MainThread<'_>,
-    context: *const c_void,
-    element: NodeRef,
-) -> (ak::Utf16String, ak::Utf16String) {
+pub(crate) fn accessible_text(main_thread: &mut MainThread<'_>, element: NodeRef) -> AccessibleText {
     let mut name_used_title = false;
     let name = match element.class_id() {
         // NB: aria-label and aria-labelledby win over an option's own label/text, and accessible_name() resolves them
@@ -2598,7 +2152,7 @@ fn accessible_text(
                 || has_attribute(main_thread, element, ak::fly_string_raw!("aria-labelledby"))
             {
                 let name;
-                (name, name_used_title) = accessible_name(main_thread, context, element, true);
+                (name, name_used_title) = accessible_name(main_thread, element, ShouldComputeRole::Yes);
                 name
             } else {
                 let label = option::label(main_thread, element);
@@ -2615,7 +2169,7 @@ fn accessible_text(
         }
         _ => {
             let name;
-            (name, name_used_title) = accessible_name(main_thread, context, element, true);
+            (name, name_used_title) = accessible_name(main_thread, element, ShouldComputeRole::Yes);
             name
         }
     };
@@ -2628,75 +2182,189 @@ fn accessible_text(
             ak::Utf16String::from_utf16(stripped)
         }
     };
-    let description = accessible_description(main_thread, context, element, name_used_title);
-    (name, description)
+    let description = accessible_description(main_thread, element, name_used_title);
+    AccessibleText { name, description }
 }
 
-/// The accessibility tree of `document` as JSON, as the raw word of a reference to a string that passes to the caller.
-/// C++ passes the context of the accessible name computation, which the hooks read.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_accessibility_tree_as_json(
-    document: &NodeCell,
-    context: *const c_void,
-    callbacks: &AccessibilityTreeCallbacks,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let json = with_rooted_nodes(&mut main_thread, |main_thread, nodes| {
+pub extern "C" fn rust_accessibility_tree_includes_element(element: EntryNode<'_>) -> bool {
+    let (mut main_thread, element) = element.enter();
+    let document = element.document();
+    let mut build = Build::new(&mut main_thread, document);
+    let mut current = element;
+    if let Some(group) = current.parent()
+        && group.class_id() == NodeClassId::HTMLOptGroupElement
+        && group
+            .parent()
+            .is_some_and(|parent| parent.class_id() == NodeClassId::HTMLSelectElement)
+    {
+        if !build.includes_select_child(group, current) {
+            return false;
+        }
+        current = group;
+    }
+    if let Some(select) = current.parent()
+        && select.class_id() == NodeClassId::HTMLSelectElement
+    {
+        if !build.includes_select_child(select, current) {
+            return false;
+        }
+        current = select;
+    }
+    if !build.include_in_accessibility_tree(current) {
+        return false;
+    }
+    while let Some(parent) = flat_tree_parent(current) {
+        if parent == document {
+            return true;
+        }
+        if !build.can_expose_children(parent) {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// The accessibility tree of `document` as JSON.
+pub(crate) fn tree_as_json(main_thread: &mut MainThread<'_>, document: NodeRef) -> ak::Utf16String {
+    let json = with_rooted_nodes(main_thread, |main_thread, nodes| {
         with_rooted_nodes(main_thread, |main_thread, stack| {
-            let mut build = Build::new(main_thread, document, context, callbacks);
+            let mut build = Build::new(main_thread, document);
             let shape = build.build_tree(nodes, stack);
             build.tree_as_json(nodes, &shape)
         })
     });
-    ak::Utf16String::from_utf16(&json).into_raw()
+    ak::Utf16String::from_utf16(&json)
 }
 
-/// Hands `sink` the node data of each node of the accessibility tree of `document`, through `callbacks`. Where
-/// `keeps_records` says so, each node's data is restored from, and kept as, the record its document keeps of it.
-///
-/// # Safety
-///
-/// The document and the sink must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_accessibility_tree_build_node_data(
-    document: &NodeCell,
-    context: *const c_void,
-    callbacks: &AccessibilityTreeCallbacks,
-    sink: *mut c_void,
-    keeps_records: bool,
+/// Whether a build reuses what the document keeps of earlier builds, and keeps what it computes, while an assistive
+/// technology consumes the tree. A test compares the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDataUse {
+    WhileConsumed,
+    Bypassed,
+}
+
+/// Hands `receive` the data of each node of the accessibility tree of `document`, see Build::tree_as_node_data().
+fn build_node_data(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    kept_data_use: KeptDataUse,
+    receive: &mut dyn FnMut(NodeData, u64, Option<u64>),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    with_rooted_nodes(&mut main_thread, |main_thread, nodes| {
+    let kept = (kept_data_use == KeptDataUse::WhileConsumed && is_consumed(document))
+        .then(|| document.document_core().accessibility().ensure());
+    with_rooted_nodes(main_thread, |main_thread, nodes| {
         with_rooted_nodes(main_thread, |main_thread, stack| {
-            let mut build = Build::new(main_thread, document, context, callbacks);
+            let mut build = Build::new(main_thread, document);
             let shape = build.build_tree(nodes, stack);
-            build.tree_as_node_data(nodes, &shape, sink, keeps_records);
+            build.tree_as_node_data(nodes, &shape, kept, receive);
         });
     });
 }
 
-/// The name and description that the accessibility tree reports for `element`, as raw words of references to strings
-/// that pass to the caller.
+/// The data of each node of the accessibility tree of `document`, each before its subtree, and its children in order.
+pub(crate) fn node_data_of_tree(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    kept_data_use: KeptDataUse,
+) -> Vec<NodeData> {
+    let mut nodes = Vec::new();
+    build_node_data(main_thread, document, kept_data_use, &mut |data, _, _| nodes.push(data));
+    nodes
+}
+
+/// What changed in an accessibility tree since the last build that a tracker noted.
+pub(crate) struct TreeChange {
+    pub(crate) is_whole_tree: bool,
+    pub(crate) removed_ids: Vec<i64>,
+}
+
+/// Builds the accessibility tree of `document`, and hands `receive` every node whose data changed since the last build
+/// that `tracker` noted, in tree order: the whole tree when asked to, and for the first build it notes.
+pub(crate) fn build_tree_change(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    tracker: &mut ChangeTracker,
+    whole_tree: bool,
+    receive: &mut dyn FnMut(NodeData),
+) -> TreeChange {
+    let is_whole_tree = tracker.begin(whole_tree);
+    build_node_data(
+        main_thread,
+        document,
+        KeptDataUse::WhileConsumed,
+        &mut |data, record_version, geometry_version| {
+            if tracker.note(&data, record_version, geometry_version) == NodeChange::Changed {
+                receive(data);
+            }
+        },
+    );
+    TreeChange {
+        is_whole_tree,
+        removed_ids: tracker.end(),
+    }
+}
+
+/// The accessibility tree of `document` as JSON, as the raw word of a reference to a string that passes to the caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_accessibility_tree_as_json(document: EntryNode<'_>) -> usize {
+    let (mut main_thread, document) = document.enter();
+    tree_as_json(&mut main_thread, document).into_raw()
+}
+
+/// Has `append` add each node of the accessibility tree of `document` to `list`, in tree order.
 ///
 /// # Safety
 ///
-/// The element must be live, and the call must be made on the main thread.
+/// The document must be live, with its layout up to date, `append` callable with `list`, and the call must be made on
+/// the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_accessibility_tree_accessible_text(
-    element: &NodeCell,
-    context: *const c_void,
-    name: &mut usize,
-    description: &mut usize,
+pub unsafe extern "C" fn rust_accessibility_tree_build_node_data(
+    document: EntryNode<'_>,
+    list: *mut c_void,
+    append: unsafe extern "C" fn(list: *mut c_void, node: &AccessibilityNodeFields<'_>),
 ) {
+    let (mut main_thread, document) = document.enter();
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    let (element_name, element_description) = accessible_text(&mut main_thread, context, element);
-    *name = element_name.into_raw();
-    *description = element_description.into_raw();
+    let mut list = unsafe { NodeDataList::new(list, append) };
+    build_node_data(
+        &mut main_thread,
+        document,
+        KeptDataUse::WhileConsumed,
+        &mut |data, _, _| list.append(&data),
+    );
+}
+
+/// Has `append` add each node of the accessibility tree of `document` whose data changed since the last call to `list`,
+/// in tree order, and then `append_removed_ids` the IDs of the nodes that are gone. Answers whether the change is the
+/// whole tree, as for the first call, and where `whole_tree` asks for it.
+///
+/// # Safety
+///
+/// The document must be live, with its layout up to date, `append` and `append_removed_ids` callable with `list`, and
+/// the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_accessibility_tree_build_change(
+    document: EntryNode<'_>,
+    whole_tree: bool,
+    list: *mut c_void,
+    append: unsafe extern "C" fn(list: *mut c_void, node: &AccessibilityNodeFields<'_>),
+    append_removed_ids: unsafe extern "C" fn(list: *mut c_void, ids: ak::Span<'_, i64>),
+) -> bool {
+    let (mut main_thread, document) = document.enter();
+    // SAFETY: Guaranteed by the caller.
+    let mut nodes = unsafe { NodeDataList::new(list, append) };
+    let tracker = &document.document_core().accessibility().ensure().change_tracker;
+    let change = build_tree_change(
+        &mut main_thread,
+        document,
+        &mut tracker.borrow_mut(),
+        whole_tree,
+        &mut |data| nodes.append(&data),
+    );
+    // SAFETY: Guaranteed by the caller.
+    unsafe { append_removed_ids(list, ak::Span::new(&change.removed_ids)) };
+    change.is_whole_tree
 }

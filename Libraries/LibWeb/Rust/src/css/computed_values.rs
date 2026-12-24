@@ -20,8 +20,10 @@
 //! payload stays properly aligned; the reference count lives in the first
 //! usize of the header.
 
+use crate::css::computed_value_types::text_decoration_thickness_kind;
 use crate::css::style_value::{ContentPayload, CounterDefinitionsPayload, FunctionPayload};
 use crate::css::style_value_arc::StyleValueArc;
+pub(crate) use libweb_css_parser::css::computed_values::*;
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,26 +66,25 @@ impl ComputedStyleValueHandle {
         }
     }
 
-    pub(crate) fn length(value: f64) -> Self {
+    fn from_owned(value: StyleValueData) -> Self {
         Self {
-            pointer: crate::css::style_value::rust_style_value_create_length(
-                value,
-                crate::css::style_compute::px_length_unit(),
-            )
-            .cast(),
+            pointer: RetainedStyleValueData::from_owned(value).into_pointer().cast(),
         }
+    }
+
+    pub(crate) fn length(value: f64) -> Self {
+        Self::from_owned(StyleValueData::Length {
+            value,
+            unit: crate::css::style_compute::px_length_unit(),
+        })
     }
 
     pub(crate) fn percentage(value: f64) -> Self {
-        Self {
-            pointer: crate::css::style_value::rust_style_value_create_percentage(value).cast(),
-        }
+        Self::from_owned(StyleValueData::Percentage { value })
     }
 
-    fn keyword(value: u16) -> Self {
-        Self {
-            pointer: crate::css::style_value::rust_style_value_create_keyword(value).cast(),
-        }
+    pub(crate) fn keyword(keyword: u16) -> Self {
+        Self::from_owned(StyleValueData::Keyword { keyword })
     }
 
     pub(crate) fn data(&self) -> Option<&crate::css::style_value::StyleValueData> {
@@ -255,6 +256,9 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     text_wrap_style,
     text_decoration_skip_ink,
     text_underline_position,
+    text_emphasis_style,
+    text_emphasis_position,
+    text_emphasis_color => paint_only,
     text_box_edge,
     text_underline_offset,
     overflow_wrap,
@@ -263,6 +267,7 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     letter_spacing_style_value,
     orphans,
     widows,
+    text_autospace,
 });
 impl_computed_payload_clone_and_eq!(BorderValues {
     border_left => border_side_layout_inputs_equal,
@@ -940,17 +945,6 @@ impl StyleGroups {
             || differs::<BackgroundValues>(self, old)
             || differs::<BorderValues>(self, old)
     }
-}
-
-/// Whether `payload`, a live payload of the group at `group_index`, holds the group's default
-/// values.
-///
-/// # Safety
-/// `payload` must be a live payload of the group.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_group_holds_default_values(group_index: usize, payload: *const c_void) -> bool {
-    // SAFETY: The caller passes a live payload of the group.
-    unsafe { GroupPayloadRef::new(group_index, payload) }.is_some_and(GroupPayloadRef::holds_the_defaults)
 }
 
 /// The bytes of the allocation of `payload`, a payload of the group at `group_index`. What the
@@ -2154,12 +2148,6 @@ impl ScratchPayload {
         Self { group_index, pointer }
     }
 
-    fn apply_pokes(&mut self, pokes: &[GroupFieldPoke<'_>]) {
-        // SAFETY: The pokes come from the group's registered descriptors, whose offsets name fields of the right
-        //         type in the group's payload, and nothing else references the scratch payload yet.
-        unsafe { apply_group_field_pokes(self.pointer, pokes) };
-    }
-
     /// The payload as its group's type, which must be `T`.
     fn values_mut<T: StyleGroupPayload>(&mut self) -> &mut T {
         assert_group_payload_type::<T>(self.group_index);
@@ -2243,7 +2231,7 @@ fn share_group_payload<T: StyleGroupPayload + PartialEq>(
 
 /// The payload a built group value shares, or else a fresh payload holding it. Either carries one reference for the
 /// caller.
-fn share_or_publish_group_payload<T: StyleGroupPayload + PartialEq>(
+pub(super) fn share_or_publish_group_payload<T: StyleGroupPayload + PartialEq>(
     group_index: usize,
     built: T,
     parent: GroupShares<'_>,
@@ -2515,18 +2503,6 @@ pub(crate) fn clamp_size(
     )
 }
 
-/// The computed font size of a font group, unrounded, as [`FontValues::font_size_for_lengths`] reads it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_font_values_font_size_for_lengths(values: &FontValues) -> f64 {
-    values.font_size_for_lengths()
-}
-
-/// The used line height of a font group, as [`FontValues::line_height_used`] reads it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_font_values_line_height_used_raw(values: &FontValues) -> i32 {
-    values.line_height_used().raw_value()
-}
-
 /// The pixels of a computed size given as an absolute length, written to `pixels`. Returns false for any other size.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_computed_size_absolute_length_px(size: &ComputedSize, pixels: &mut f64) -> bool {
@@ -2548,14 +2524,14 @@ pub extern "C" fn rust_computed_size_absolute_length_px(size: &ComputedSize, pix
 /// at `offset` in the group's payload, or a constraint requiring the value to be one that leaves
 /// the payload's initial value standing.
 #[derive(Clone, Copy)]
-pub(crate) struct GroupFieldDescriptor {
-    pub(crate) property_id: u16,
-    pub(crate) offset: usize,
-    pub(crate) kind: GroupFieldKind,
+struct GroupFieldDescriptor {
+    property_id: u16,
+    offset: usize,
+    kind: GroupFieldKind,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum GroupFieldKind {
+enum GroupFieldKind {
     /// An enum stored as u8: the keyword's code through the converter. A keyword it rejects stays
     /// at the payload default for the Rust group builder to complete.
     EnumKeyword(fn(u16) -> Option<u8>),
@@ -2606,9 +2582,8 @@ fn appearance_without_compat(keyword: u16) -> Option<u8> {
         .filter(|appearance| matches!(*appearance, AUTO | MENULIST_BUTTON | NONE | TEXTFIELD))
 }
 
-/// The fields of each group the generic builder decodes, in the order the gather loop reads their
-/// values. Groups that build through bespoke calls have none.
-pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescriptor] {
+/// The fields and constraints of a style group, in the order the builder reads them.
+fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescriptor] {
     use crate::css::css_enums as enums;
     use crate::css::css_enums::keyword as k;
     use GroupFieldKind::*;
@@ -2727,8 +2702,12 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             _WEBKIT_TEXT_SECURITY @ text_security => EnumKeyword(enums::keyword_to_text_security),
             TEXT_TRANSFORM @ text_transform => EnumKeyword(enums::keyword_to_text_transform),
             TEXT_WRAP_STYLE @ text_wrap_style => EnumKeyword(enums::keyword_to_text_wrap_style),
+            TEXT_AUTOSPACE => RequireKeyword(k::NO_AUTOSPACE),
             TEXT_DECORATION_SKIP_INK @ text_decoration_skip_ink => EnumKeyword(enums::keyword_to_text_decoration_skip_ink),
             TEXT_UNDERLINE_POSITION => RequireKeyword(k::AUTO),
+            TEXT_EMPHASIS_STYLE @ text_emphasis_style => RetainedData,
+            TEXT_EMPHASIS_POSITION @ text_emphasis_position => RetainedData,
+            TEXT_EMPHASIS_COLOR @ text_emphasis_color => HeldColor,
             TEXT_BOX_EDGE => RequireKeyword(k::AUTO),
             TEXT_UNDERLINE_OFFSET => RequireKeyword(k::AUTO),
             TEXT_INDENT => RequireInitialValue,
@@ -2910,20 +2889,6 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
     }
 }
 
-/// How many longhands there are, logical aliases included.
-const LONGHAND_COUNT: usize = (crate::css::property_metadata::LAST_LONGHAND_PROPERTY_ID
-    - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID
-    + 1) as usize;
-
-const fn longhand_index_of(property: u16) -> usize {
-    (property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID) as usize
-}
-
-const fn is_logical_alias(property: u16) -> bool {
-    use crate::css::property_metadata::{FIRST_SHORTHAND_PROPERTY_ID, PROPERTY_IS_LOGICAL_ALIAS};
-    PROPERTY_IS_LOGICAL_ALIAS[(property - FIRST_SHORTHAND_PROPERTY_ID) as usize]
-}
-
 /// Whether `property` is a logical alias that maps to a physical longhand in every flow, which it
 /// then computes as.
 const fn maps_in_every_flow(property: u16) -> bool {
@@ -2943,18 +2908,6 @@ const fn maps_in_every_flow(property: u16) -> bool {
         writing_mode += 1;
     }
     true
-}
-
-/// As `map_logical_alias_to_physical`, for a longhand.
-const fn physical_longhand(property: u16, writing_mode: usize, direction: usize) -> u16 {
-    use crate::css::property_metadata::LOGICAL_ALIAS_TO_PHYSICAL;
-    use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
-    match LOGICAL_ALIAS_TO_PHYSICAL
-        [(longhand_index_of(property) * WRITING_MODE_COUNT + writing_mode) * DIRECTION_COUNT + direction]
-    {
-        0 => property,
-        physical => physical,
-    }
 }
 
 /// The physical longhands `transition-property: all` names, per writing mode and direction, in the
@@ -3087,207 +3040,6 @@ pub(crate) fn append_masked_transition_longhands(
     }
 }
 
-/// The longhands the drive's font resolution selects a font by, which its request carries.
-const fn font_resolution_selects_by(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    matches!(
-        property,
-        prop::FONT_FAMILY
-            | prop::FONT_STYLE
-            | prop::FONT_WEIGHT
-            | prop::FONT_WIDTH
-            | prop::FONT_OPTICAL_SIZING
-            | prop::FONT_SIZE_ADJUST
-            | prop::FONT_SYNTHESIS_WEIGHT
-            | prop::FONT_SYNTHESIS_STYLE
-            | prop::FONT_SYNTHESIS_SMALL_CAPS
-    )
-}
-
-/// The font-phase longhands the font group carries without a group binding of their own.
-pub(crate) const fn font_group_carries_longhand(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    font_resolution_selects_by(property)
-        || matches!(
-            property,
-            prop::FONT_FEATURE_SETTINGS
-                | prop::FONT_KERNING
-                | prop::FONT_LANGUAGE_OVERRIDE
-                | prop::FONT_PALETTE
-                | prop::FONT_VARIANT_ALTERNATES
-                | prop::FONT_VARIANT_CAPS
-                | prop::FONT_VARIANT_EAST_ASIAN
-                | prop::FONT_VARIANT_EMOJI
-                | prop::FONT_VARIANT_LIGATURES
-                | prop::FONT_VARIANT_NUMERIC
-                | prop::FONT_VARIANT_POSITION
-                | prop::FONT_VARIATION_SETTINGS
-                | prop::MATH_DEPTH
-                | prop::MATH_SHIFT
-                | prop::MATH_STYLE
-                | prop::TEXT_RENDERING
-        )
-}
-
-/// The computed style groups each longhand reaches, a table the compiler computes from the property metadata.
-pub(crate) struct StyleGroupMasks {
-    /// Per longhand, the groups a change of its specified winner may change.
-    masks: [u32; LONGHAND_COUNT],
-    /// The groups the cascade needs to compute when this longhand changes.
-    moved_masks: [u32; LONGHAND_COUNT],
-    /// Per longhand, the group that owns its output.
-    output_masks: [u32; LONGHAND_COUNT],
-    /// The inherited longhands no group holds, which a child reads from its parent's table alone, in the first
-    /// `ungrouped_inherited_count` entries.
-    ungrouped_inherited: [u16; LONGHAND_COUNT],
-    ungrouped_inherited_count: usize,
-}
-
-/// The style groups each longhand reaches, computed as the engine is compiled.
-const STYLE_GROUP_MASKS: StyleGroupMasks = StyleGroupMasks::compute();
-
-impl StyleGroupMasks {
-    pub(crate) fn get() -> &'static Self {
-        &STYLE_GROUP_MASKS
-    }
-
-    const fn compute() -> Self {
-        use crate::css::property_metadata::property_id::{
-            APPEARANCE, CONTENT_VISIBILITY, DIRECTION, POSITION_ANCHOR, WRITING_MODE,
-        };
-        use crate::css::property_metadata::{
-            FIRST_INHERITED_PROPERTY_ID, FIRST_LONGHAND_PROPERTY_ID, LAST_INHERITED_PROPERTY_ID,
-            PROPERTY_STYLE_GROUP_INDICES,
-        };
-        use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
-
-        const fn group_mask(property: u16) -> u32 {
-            match PROPERTY_STYLE_GROUP_INDICES[(property - FIRST_LONGHAND_PROPERTY_ID) as usize] {
-                u8::MAX => 0,
-                group => 1 << group,
-            }
-        }
-        const fn physical(property: u16, writing_mode: usize, direction: usize) -> u16 {
-            physical_longhand(property, writing_mode, direction)
-        }
-        const fn index(property: u16) -> usize {
-            longhand_index_of(property)
-        }
-
-        let mut output_masks = [0; LONGHAND_COUNT];
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            if !is_logical_alias(property) {
-                output_masks[longhand] = group_mask(property);
-            }
-            longhand += 1;
-        }
-        let mut masks = output_masks;
-
-        // Direction and writing-mode select the physical winners for every logical property group.
-        // Those aliases own no payload, so they reach the groups of every physical property they
-        // map to.
-        let mut logical_mapping_mask = 0;
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            if is_logical_alias(property) {
-                let mut alias_mask = 0;
-                let mut writing_mode = 0;
-                while writing_mode < WRITING_MODE_COUNT {
-                    let mut direction = 0;
-                    while direction < DIRECTION_COUNT {
-                        alias_mask |= group_mask(physical(property, writing_mode, direction));
-                        direction += 1;
-                    }
-                    writing_mode += 1;
-                }
-                masks[longhand] |= alias_mask;
-                logical_mapping_mask |= alias_mask;
-            }
-            longhand += 1;
-        }
-        masks[index(DIRECTION)] |= logical_mapping_mask;
-        masks[index(WRITING_MODE)] |= logical_mapping_mask;
-        // Appearance controls the line-height adjustment of select elements.
-        masks[index(APPEARANCE)] |= 1 << crate::css::table_group_builder::group_index::FONT;
-        // NB: The box group holds the used containment flags implied by hidden content visibility.
-        masks[index(CONTENT_VISIBILITY)] |= 1 << crate::css::table_group_builder::group_index::BOX;
-        // NB: The surround group holds whether the element names a default anchor, which layout reads beside the
-        //     anchor group's name.
-        masks[index(POSITION_ANCHOR)] |= 1 << crate::css::table_group_builder::group_index::SURROUND;
-
-        let mut moved_masks = masks;
-        let mut ungrouped_inherited = [0; LONGHAND_COUNT];
-        let mut ungrouped_inherited_count = 0;
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            // A longhand held in the bits is written there directly. Only the other groups
-            // that read it need computing. Longhands without a binding of their own reach
-            // the font group if it carries them, and otherwise require a full drive.
-            if StyleBitField::of(property).is_some() {
-                moved_masks[longhand] &= !output_masks[longhand];
-            } else if masks[longhand] == 0 {
-                moved_masks[longhand] = if font_group_carries_longhand(property) {
-                    1 << crate::css::table_group_builder::group_index::FONT
-                } else {
-                    (1 << crate::css::table_group_builder::group_index::COUNT) - 1
-                };
-            }
-            if property >= FIRST_INHERITED_PROPERTY_ID
-                && property <= LAST_INHERITED_PROPERTY_ID
-                && !is_logical_alias(property)
-                && (masks[longhand] == 0 || StyleBitField::of(property).is_some())
-            {
-                ungrouped_inherited[ungrouped_inherited_count] = property;
-                ungrouped_inherited_count += 1;
-            }
-            longhand += 1;
-        }
-        Self {
-            masks,
-            moved_masks,
-            output_masks,
-            ungrouped_inherited,
-            ungrouped_inherited_count,
-        }
-    }
-
-    /// The inherited longhands no group holds, which a child reads from its parent's table alone.
-    pub(crate) fn ungrouped_inherited(&self) -> &[u16] {
-        &self.ungrouped_inherited[..self.ungrouped_inherited_count]
-    }
-
-    fn longhand_index(property: u16) -> Option<usize> {
-        use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-        property.checked_sub(FIRST_LONGHAND_PROPERTY_ID).map(usize::from)
-    }
-
-    pub(crate) fn moved_longhand_groups(&self, property: u16) -> u32 {
-        self.moved_masks[longhand_index_of(property)]
-    }
-
-    /// The computed style groups which may change when `property`'s specified winner changes; none
-    /// for a longhand that feeds no group of its own.
-    pub(crate) fn dependencies(&self, property: u16) -> u32 {
-        Self::longhand_index(property)
-            .and_then(|index| self.masks.get(index))
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
-/// The computed style group which directly owns one longhand's output.
-pub(crate) fn computed_group_output_mask(property: u16) -> Option<u32> {
-    let masks = StyleGroupMasks::get();
-    StyleGroupMasks::longhand_index(property)
-        .and_then(|index| masks.output_masks.get(index))
-        .copied()
-        .filter(|mask| *mask != 0)
-}
-
 /// The most computed values one group holds, so that a read names each of a group's values by one bit
 /// and its payload handles by another.
 pub(crate) const MAX_GROUP_VALUES: usize = 63;
@@ -3314,166 +3066,6 @@ impl LonghandID {
         (self.0 - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID) as usize
     }
 }
-
-/// The words of bits a style holds beside its groups.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BitWord {
-    /// The inherited bits beside the inherited set's groups.
-    Inherited,
-    /// The reset bits in the style's root.
-    Reset,
-}
-
-/// Declares the fields of the bits a style holds beside its groups: each field's word, its
-/// longhand, the CSS enum its codes are of, the code of its initial value, the mapping of keywords
-/// to codes, and the shift and width the C++ readers read it at.
-macro_rules! style_bit_fields {
-    ($($word:ident $field:ident: $property:ident, $enumeration:ident::$initial:ident, $code_of:ident, $shift:ident, $width:ident;)+) => {
-        /// One field of the bits a style holds beside its groups.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub(crate) enum StyleBitField {
-            $($field,)+
-        }
-
-        impl StyleBitField {
-            const ALL: &[Self] = &[$(Self::$field,)+];
-
-            /// The word of bits holding the field.
-            const fn word(self) -> BitWord {
-                match self {
-                    $(Self::$field => BitWord::$word,)+
-                }
-            }
-
-            /// The field holding `property`'s value, where the bits hold it.
-            pub(crate) const fn of(property: u16) -> Option<Self> {
-                match property {
-                    $(crate::css::property_metadata::property_id::$property => Some(Self::$field),)+
-                    _ => None,
-                }
-            }
-
-            /// The longhand the field holds.
-            const fn property(self) -> u16 {
-                match self {
-                    $(Self::$field => crate::css::property_metadata::property_id::$property,)+
-                }
-            }
-
-            const fn shift(self) -> u32 {
-                match self {
-                    $(Self::$field => crate::css::computed_value_types::$shift,)+
-                }
-            }
-
-            const fn width(self) -> u32 {
-                match self {
-                    $(Self::$field => crate::css::computed_value_types::$width,)+
-                }
-            }
-
-            /// The code of the field's initial value.
-            const fn initial(self) -> u8 {
-                match self {
-                    $(Self::$field => crate::css::css_enums::$enumeration::$initial,)+
-                }
-            }
-
-            /// The keyword of each code the field holds, by code.
-            const fn keywords(self) -> &'static [u16] {
-                match self {
-                    $(Self::$field => &crate::css::css_enums::$enumeration::KEYWORDS,)+
-                }
-            }
-
-            /// The code of `keyword` in the field's enum.
-            fn code_of(self, keyword: u16) -> Option<u8> {
-                match self {
-                    $(Self::$field => crate::css::css_enums::$code_of(keyword),)+
-                }
-            }
-        }
-    };
-}
-
-style_bit_fields! {
-    Inherited WritingMode: WRITING_MODE, writing_mode::HORIZONTAL_TB, keyword_to_writing_mode,
-        INHERITED_BITS_WRITING_MODE_SHIFT, INHERITED_BITS_WRITING_MODE_WIDTH;
-    Inherited Direction: DIRECTION, direction::LTR, keyword_to_direction,
-        INHERITED_BITS_DIRECTION_SHIFT, INHERITED_BITS_DIRECTION_WIDTH;
-    Inherited Visibility: VISIBILITY, visibility::VISIBLE, keyword_to_visibility,
-        INHERITED_BITS_VISIBILITY_SHIFT, INHERITED_BITS_VISIBILITY_WIDTH;
-    Inherited TextOrientation: TEXT_ORIENTATION, text_orientation::MIXED, keyword_to_text_orientation,
-        INHERITED_BITS_TEXT_ORIENTATION_SHIFT, INHERITED_BITS_TEXT_ORIENTATION_WIDTH;
-    Inherited PointerEvents: POINTER_EVENTS, pointer_events::AUTO, keyword_to_pointer_events,
-        INHERITED_BITS_POINTER_EVENTS_SHIFT, INHERITED_BITS_POINTER_EVENTS_WIDTH;
-    Inherited ListStylePosition: LIST_STYLE_POSITION, list_style_position::OUTSIDE, keyword_to_list_style_position,
-        INHERITED_BITS_LIST_STYLE_POSITION_SHIFT, INHERITED_BITS_LIST_STYLE_POSITION_WIDTH;
-    Inherited BorderCollapse: BORDER_COLLAPSE, border_collapse::SEPARATE, keyword_to_border_collapse,
-        INHERITED_BITS_BORDER_COLLAPSE_SHIFT, INHERITED_BITS_BORDER_COLLAPSE_WIDTH;
-    Inherited CaptionSide: CAPTION_SIDE, caption_side::TOP, keyword_to_caption_side,
-        INHERITED_BITS_CAPTION_SIDE_SHIFT, INHERITED_BITS_CAPTION_SIDE_WIDTH;
-    Inherited EmptyCells: EMPTY_CELLS, empty_cells::SHOW, keyword_to_empty_cells,
-        INHERITED_BITS_EMPTY_CELLS_SHIFT, INHERITED_BITS_EMPTY_CELLS_WIDTH;
-    Inherited TextAlign: TEXT_ALIGN, text_align::START, keyword_to_text_align,
-        INHERITED_BITS_TEXT_ALIGN_SHIFT, INHERITED_BITS_TEXT_ALIGN_WIDTH;
-    Inherited WhiteSpaceCollapse: WHITE_SPACE_COLLAPSE, white_space_collapse::COLLAPSE, keyword_to_white_space_collapse,
-        INHERITED_BITS_WHITE_SPACE_COLLAPSE_SHIFT, INHERITED_BITS_WHITE_SPACE_COLLAPSE_WIDTH;
-    Inherited TextWrapMode: TEXT_WRAP_MODE, text_wrap_mode::WRAP, keyword_to_text_wrap_mode,
-        INHERITED_BITS_TEXT_WRAP_MODE_SHIFT, INHERITED_BITS_TEXT_WRAP_MODE_WIDTH;
-    Inherited WordBreak: WORD_BREAK, word_break::NORMAL, keyword_to_word_break,
-        INHERITED_BITS_WORD_BREAK_SHIFT, INHERITED_BITS_WORD_BREAK_WIDTH;
-    Inherited TextAlignLast: TEXT_ALIGN_LAST, text_align_last::AUTO, keyword_to_text_align_last,
-        INHERITED_BITS_TEXT_ALIGN_LAST_SHIFT, INHERITED_BITS_TEXT_ALIGN_LAST_WIDTH;
-    Inherited Hyphens: HYPHENS, hyphens::MANUAL, keyword_to_hyphens,
-        INHERITED_BITS_HYPHENS_SHIFT, INHERITED_BITS_HYPHENS_WIDTH;
-    Reset Position: POSITION, positioning::STATIC, keyword_to_positioning,
-        RESET_BITS_POSITION_SHIFT, RESET_BITS_POSITION_WIDTH;
-    Reset Float: FLOAT, float::NONE, keyword_to_float,
-        RESET_BITS_FLOAT_SHIFT, RESET_BITS_FLOAT_WIDTH;
-    Reset Clear: CLEAR, clear::NONE, keyword_to_clear,
-        RESET_BITS_CLEAR_SHIFT, RESET_BITS_CLEAR_WIDTH;
-    Reset OverflowX: OVERFLOW_X, overflow::VISIBLE, keyword_to_overflow,
-        RESET_BITS_OVERFLOW_X_SHIFT, RESET_BITS_OVERFLOW_X_WIDTH;
-    Reset OverflowY: OVERFLOW_Y, overflow::VISIBLE, keyword_to_overflow,
-        RESET_BITS_OVERFLOW_Y_SHIFT, RESET_BITS_OVERFLOW_Y_WIDTH;
-    Reset BoxSizing: BOX_SIZING, box_sizing::CONTENT_BOX, keyword_to_box_sizing,
-        RESET_BITS_BOX_SIZING_SHIFT, RESET_BITS_BOX_SIZING_WIDTH;
-    Reset UnicodeBidi: UNICODE_BIDI, unicode_bidi::NORMAL, keyword_to_unicode_bidi,
-        RESET_BITS_UNICODE_BIDI_SHIFT, RESET_BITS_UNICODE_BIDI_WIDTH;
-    Reset TableLayout: TABLE_LAYOUT, table_layout::AUTO, keyword_to_table_layout,
-        RESET_BITS_TABLE_LAYOUT_SHIFT, RESET_BITS_TABLE_LAYOUT_WIDTH;
-}
-
-impl StyleBitField {
-    /// The bits of this field in StyleGroups::differing_bits().
-    pub(crate) const fn mask(self) -> u64 {
-        let shift = match self.word() {
-            BitWord::Inherited => self.shift(),
-            BitWord::Reset => u32::BITS + self.shift(),
-        };
-        ((1_u64 << self.width()) - 1) << shift
-    }
-
-    const fn from_index(index: u8) -> Self {
-        Self::ALL[index as usize]
-    }
-}
-
-// NB: Each field's codes fit its width, and the fields of a word do not overlap.
-const _: () = {
-    let mut field = 0;
-    let mut taken = [0_u32; 2];
-    while field < StyleBitField::ALL.len() {
-        let bits = StyleBitField::ALL[field];
-        assert!(bits.keywords().len() <= 1 << bits.width());
-        let mask = ((1 << bits.width()) - 1) << bits.shift();
-        let word = bits.word() as usize;
-        assert!(taken[word] & mask == 0);
-        taken[word] |= mask;
-        field += 1;
-    }
-};
 
 /// The codes of one word of bits a style holds beside its groups, by field.
 macro_rules! impl_bit_word {
@@ -3785,7 +3377,7 @@ const PAYLOAD_TYPED_LONGHANDS: [(u16, usize, usize, u8); 18] = {
 
 /// The longhands whose computed value a handle of their group's payload holds as it is, by the
 /// handle's offset: the group's values keep no second copy of them.
-const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
+const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 68] = {
     use crate::css::computed_value_types::{BackgroundValues, EffectsValues, FontValues, MaskValues, SVGResetValues};
     use crate::css::property_metadata::property_id as p;
     use std::mem::offset_of;
@@ -3800,6 +3392,26 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
             p::BLOCK_ELLIPSIS,
             group_index::INHERITED_TEXT,
             offset_of!(InheritedTextValues, block_ellipsis),
+        ),
+        (
+            p::WORD_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, word_spacing_style_value),
+        ),
+        (
+            p::LETTER_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, letter_spacing_style_value),
+        ),
+        (
+            p::TEXT_EMPHASIS_STYLE,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_style),
+        ),
+        (
+            p::TEXT_EMPHASIS_POSITION,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_position),
         ),
         (
             p::BACKGROUND_IMAGE,
@@ -5637,18 +5249,7 @@ impl<'a> GroupValuesWriter<'a> {
     }
 }
 
-/// One gathered value for the generic group builder: the computed value's
-/// data, plus the resolved raw color for color-kind fields.
-pub(crate) struct GroupValueEntry<'a> {
-    pub(crate) data: &'a RetainedStyleValueData,
-    pub(crate) resolved_color: u32,
-    pub(crate) has_resolved_color: bool,
-    pub(crate) resolved_number: f64,
-    pub(crate) has_resolved_number: bool,
-}
-
 /// One decoded write into a scratch payload, at an offset into it.
-#[derive(Clone, Copy)]
 enum GroupFieldPoke<'a> {
     U8(usize, u8),
     F32(usize, f32),
@@ -5660,169 +5261,173 @@ enum GroupFieldPoke<'a> {
     Data(usize, &'a RetainedStyleValueData),
 }
 
-pub(crate) const MAX_GROUP_FIELD_COUNT: usize = 48;
+/// Build the fields described by the group's table. Where those fields are insufficient,
+/// the specialized builder finishes the same payload.
+pub(super) struct GroupBuilder {
+    group_index: usize,
+    scratch: Option<ScratchPayload>,
+    // A specialized builder must resolve a field or handle a failed constraint.
+    pub(super) needs_fill: bool,
+}
 
-/// The pokes of one group, which has at most `MAX_GROUP_FIELD_COUNT` fields.
-type GroupFieldPokes<'a> = smallvec::SmallVec<[GroupFieldPoke<'a>; MAX_GROUP_FIELD_COUNT]>;
+impl GroupBuilder {
+    pub(super) fn from_values(
+        group_index: usize,
+        values: &crate::css::table_group_builder::LonghandSource<'_>,
+        input: &crate::css::color_resolution::ColorResolutionInput,
+        used_color_scheme: u8,
+    ) -> Option<Self> {
+        use crate::css::style_compute::px_length_unit;
+        use crate::css::style_value::StyleValueData;
+        use crate::css::table_group_builder::{resolved_color, resolved_wrapped_number};
+        use GroupFieldKind as Kind;
+        use GroupFieldPoke as Poke;
 
-/// Decodes one group's gathered values against its descriptors into scratch
-/// pokes. Constraint descriptors (the Require kinds) fail the decode when the
-/// value diverges and constraints are enforced. A Rust group builder that
-/// completes complex members itself skips those constraints.
-fn decode_group_field_pokes<'a>(
-    descriptors: &[GroupFieldDescriptor],
-    values: &[GroupValueEntry<'a>],
-    enforce_constraints: bool,
-) -> Option<GroupFieldPokes<'a>> {
-    use crate::css::style_compute::px_length_unit;
-    use crate::css::style_value::StyleValueData;
-    use GroupFieldKind as Kind;
-    use GroupFieldPoke as Poke;
-
-    assert!(values.len() <= MAX_GROUP_FIELD_COUNT);
-    let mut pokes = GroupFieldPokes::new();
-    for (descriptor, value) in descriptors.iter().zip(values) {
-        let data = value.data.optional_data()?;
-        let offset = descriptor.offset;
-        let resolved_number = || value.has_resolved_number.then_some(value.resolved_number);
-        match descriptor.kind {
-            Kind::EnumKeyword(keyword_to_code) => {
-                match data {
-                    StyleValueData::Keyword { keyword } => match keyword_to_code(*keyword) {
-                        Some(code) => pokes.push(Poke::U8(offset, code)),
-                        // A keyword the converter rejects (the appearance compat keywords) stays
-                        // at the payload default; the Rust group builder owns the field.
-                        None if enforce_constraints => return None,
-                        None => {}
-                    },
-                    _ if enforce_constraints => return None,
-                    _ => {}
-                }
-            }
-            Kind::F32 => {
-                let StyleValueData::Number { value } = data else {
-                    return None;
-                };
-                pokes.push(Poke::F32(offset, *value as f32));
-            }
-            Kind::PixelLengthF64 => {
-                let length = match data {
-                    StyleValueData::Length { value, unit } if *unit == px_length_unit() => *value,
-                    StyleValueData::Calculated { .. } => {
-                        crate::css::calc::resolve_calculated_length_without_context(data, 0.0)?
+        let descriptors = group_field_descriptors(group_index);
+        let mut builder = Self {
+            group_index,
+            scratch: None,
+            needs_fill: false,
+        };
+        for descriptor in descriptors {
+            let handle = match descriptor.kind {
+                Kind::RetainedData => values.unmapped_handle(descriptor.property_id),
+                _ => values.handle(descriptor.property_id),
+            };
+            let data = handle.optional_data()?;
+            let offset = descriptor.offset;
+            match descriptor.kind {
+                Kind::EnumKeyword(keyword_to_code) => {
+                    // The specialized builder handles e.g. appearance compat keywords.
+                    if let StyleValueData::Keyword { keyword } = data
+                        && let Some(code) = keyword_to_code(*keyword)
+                    {
+                        builder.write(Poke::U8(offset, code));
+                    } else {
+                        builder.needs_fill = true;
                     }
-                    _ => return None,
-                };
-                pokes.push(Poke::F64(offset, length.max(0.0)));
-            }
-            Kind::CssPixels => match data {
-                StyleValueData::Length { value, unit } if *unit == px_length_unit() => pokes.push(Poke::I32(
-                    offset,
-                    crate::css::css_pixels::CssPixels::nearest_value_for(*value).raw_value(),
-                )),
-                // A value that is not a plain pixel length (the normal keyword, a percentage
-                // against font metrics) stays at the payload default; the Rust group builder owns
-                // the field.
-                _ if enforce_constraints => return None,
-                _ => {}
-            },
-            Kind::CssPixelsNonNegative => {
-                let StyleValueData::Length { value, unit } = data else {
-                    return None;
-                };
-                if *unit != px_length_unit() {
-                    return None;
                 }
-                pokes.push(Poke::I32(
-                    offset,
-                    crate::css::css_pixels::CssPixels::nearest_value_for(value.max(0.0)).raw_value(),
-                ));
-            }
-            Kind::U64 => {
-                // A plain integer, or a calculation that resolves to one without context.
-                let value = match data {
-                    StyleValueData::Integer { value } => *value,
-                    StyleValueData::Calculated { .. } => {
-                        crate::css::calc::resolve_calculated_integer_without_context(data)?
+                Kind::F32 => {
+                    let StyleValueData::Number { value } = data else {
+                        return None;
+                    };
+                    builder.write(Poke::F32(offset, *value as f32));
+                }
+                Kind::PixelLengthF64 => {
+                    let length = match data {
+                        StyleValueData::Length { value, unit } if *unit == px_length_unit() => *value,
+                        StyleValueData::Calculated { .. } => {
+                            crate::css::calc::resolve_calculated_length_without_context(data, 0.0)?
+                        }
+                        _ => return None,
+                    };
+                    builder.write(Poke::F64(offset, length.max(0.0)));
+                }
+                Kind::CssPixels => match data {
+                    StyleValueData::Length { value, unit } if *unit == px_length_unit() => builder.write(Poke::I32(
+                        offset,
+                        crate::css::css_pixels::CssPixels::nearest_value_for(*value).raw_value(),
+                    )),
+                    // The specialized builder resolves values that depend on font metrics.
+                    _ => builder.needs_fill = true,
+                },
+                Kind::CssPixelsNonNegative => {
+                    let StyleValueData::Length { value, unit } = data else {
+                        return None;
+                    };
+                    if *unit != px_length_unit() {
+                        return None;
                     }
-                    _ => return None,
-                };
-                pokes.push(Poke::U64(offset, u64::try_from(value).ok()?));
-            }
-            Kind::Color => {
-                if value.has_resolved_color {
-                    pokes.push(Poke::U32(offset, value.resolved_color));
-                } else if enforce_constraints {
-                    return None;
+                    builder.write(Poke::I32(
+                        offset,
+                        crate::css::css_pixels::CssPixels::nearest_value_for(value.max(0.0)).raw_value(),
+                    ));
                 }
-                // Otherwise a color the generic decoder cannot resolve stays at the payload
-                // default; the Rust group builder owns the field.
-            }
-            Kind::HeldColorOrKeyword(keyword) if matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword) =>
-                {}
-            Kind::HeldColor | Kind::HeldColorOrKeyword(_) => {
-                use crate::css::computed_value_types::StyleColor;
-                if matches!(data, StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::CURRENTCOLOR)
-                {
-                    pokes.push(Poke::HeldColor(offset, StyleColor::CURRENT_COLOR));
-                } else if value.has_resolved_color {
-                    pokes.push(Poke::HeldColor(offset, StyleColor::rgba(value.resolved_color)));
-                } else if enforce_constraints {
-                    return None;
+                Kind::U64 => {
+                    // A plain integer, or a calculation that resolves to one without context.
+                    let value = match data {
+                        StyleValueData::Integer { value } => *value,
+                        StyleValueData::Calculated { .. } => {
+                            crate::css::calc::resolve_calculated_integer_without_context(data)?
+                        }
+                        _ => return None,
+                    };
+                    builder.write(Poke::U64(offset, u64::try_from(value).ok()?));
                 }
-            }
-            Kind::ResolvedF32 => pokes.push(Poke::F32(offset, resolved_number()? as f32)),
-            Kind::ResolvedF64 => pokes.push(Poke::F64(offset, resolved_number()?)),
-            Kind::ResolvedU8 => pokes.push(Poke::U8(offset, resolved_number()? as u8)),
-            Kind::RetainedData => pokes.push(Poke::Data(offset, value.data)),
-            Kind::KeywordEqualsBool(keyword) => {
-                let is_keyword =
-                    matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword);
-                pokes.push(Poke::U8(offset, is_keyword as u8));
-            }
-            Kind::RequireKeyword(_) | Kind::RequireZeroPx | Kind::RequireInitialValue if !enforce_constraints => {}
-            Kind::RequireKeyword(keyword) => {
-                // NB: Repeatable-list properties keep even a single computed item in a value list.
-                let data = match data {
-                    StyleValueData::ValueList { values, .. } if values.as_slice().len() == 1 => {
-                        values.as_slice()[0].data()
+                Kind::Color => {
+                    if let Some(color) = resolved_color(input, descriptor.property_id, data) {
+                        builder.write(Poke::U32(offset, color));
+                    } else {
+                        builder.needs_fill = true;
                     }
-                    data => data,
-                };
-                if !matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword) {
-                    return None;
                 }
-            }
-            Kind::RequireZeroPx => {
-                if !matches!(data, StyleValueData::Length { value, unit } if *unit == px_length_unit() && *value == 0.0)
-                {
-                    return None;
+                Kind::HeldColorOrKeyword(keyword) if matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword) =>
+                    {}
+                Kind::HeldColor | Kind::HeldColorOrKeyword(_) => {
+                    use crate::css::computed_value_types::StyleColor;
+                    if matches!(data, StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::CURRENTCOLOR)
+                    {
+                        builder.write(Poke::HeldColor(offset, StyleColor::CURRENT_COLOR));
+                    } else if let Some(color) = resolved_color(input, descriptor.property_id, data) {
+                        builder.write(Poke::HeldColor(offset, StyleColor::rgba(color)));
+                    } else {
+                        builder.needs_fill = true;
+                    }
                 }
-            }
-            Kind::RequireInitialValue => {
-                if value.data.pointer() != crate::css::style_compute::initial_value_data(descriptor.property_id).cast()
-                {
-                    return None;
+                Kind::ResolvedF32 => builder.write(Poke::F32(offset, resolved_wrapped_number(data)? as f32)),
+                Kind::ResolvedF64 => builder.write(Poke::F64(offset, resolved_wrapped_number(data)?)),
+                Kind::ResolvedU8 => builder.write(Poke::U8(offset, used_color_scheme)),
+                Kind::RetainedData => builder.write(Poke::Data(offset, handle)),
+                Kind::KeywordEqualsBool(keyword) => {
+                    let is_keyword =
+                        matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword);
+                    builder.write(Poke::U8(offset, is_keyword as u8));
+                }
+                Kind::RequireKeyword(_) | Kind::RequireZeroPx | Kind::RequireInitialValue if builder.needs_fill => {}
+                Kind::RequireKeyword(keyword) => {
+                    // NB: Repeatable-list properties keep even a single computed item in a value list.
+                    let data = match data {
+                        StyleValueData::ValueList { values, .. } if values.as_slice().len() == 1 => {
+                            values.as_slice()[0].data()
+                        }
+                        data => data,
+                    };
+                    if !matches!(data, StyleValueData::Keyword { keyword: value_keyword } if *value_keyword == keyword)
+                    {
+                        builder.needs_fill = true;
+                    }
+                }
+                Kind::RequireZeroPx => {
+                    if !matches!(data, StyleValueData::Length { value, unit } if *unit == px_length_unit() && *value == 0.0)
+                    {
+                        builder.needs_fill = true;
+                    }
+                }
+                Kind::RequireInitialValue => {
+                    if handle.pointer() != crate::css::style_compute::initial_value_data(descriptor.property_id).cast()
+                    {
+                        builder.needs_fill = true;
+                    }
                 }
             }
         }
+        Some(builder)
     }
-    Some(pokes)
-}
 
-/// Applies decoded field pokes to a default-constructed scratch payload.
-///
-/// # Safety
-/// `scratch` must be a payload of the group whose descriptors produced the
-/// pokes, so every offset names a field of the right type.
-unsafe fn apply_group_field_pokes(scratch: *mut c_void, pokes: &[GroupFieldPoke]) {
-    use crate::css::style_value::StyleValueData;
-    use GroupFieldPoke as Poke;
+    fn scratch(&mut self) -> &mut ScratchPayload {
+        self.scratch
+            .get_or_insert_with(|| ScratchPayload::new_default(self.group_index))
+    }
 
-    unsafe {
-        for poke in pokes {
-            let base = scratch as *mut u8;
-            match *poke {
+    fn write(&mut self, field: GroupFieldPoke<'_>) {
+        use crate::css::style_value::StyleValueData;
+        use GroupFieldPoke as Poke;
+
+        let base = self.scratch().pointer.cast::<u8>();
+        // SAFETY: The field's offset and type come from a descriptor of this group,
+        // and the payload is a fresh, default-constructed value of the group's type.
+        unsafe {
+            match field {
                 Poke::U8(offset, value) => *base.add(offset) = value,
                 Poke::F32(offset, value) => *(base.add(offset) as *mut f32) = value,
                 Poke::F64(offset, value) => *(base.add(offset) as *mut f64) = value,
@@ -5839,46 +5444,27 @@ unsafe fn apply_group_field_pokes(scratch: *mut c_void, pokes: &[GroupFieldPoke]
             }
         }
     }
+
+    pub(super) fn finish(self, parent: GroupShares<'_>) -> *const c_void {
+        // Groups with only satisfied constraints have no fields to write.
+        let Some(scratch) = self.scratch else {
+            return share_default_group_payload(self.group_index, parent);
+        };
+        share_equal_group_payload(scratch.as_ref(), parent).unwrap_or_else(|| scratch.publish())
+    }
+
+    pub(super) fn finish_with<T: StyleGroupPayload>(
+        mut self,
+        fill: impl FnOnce(&mut T),
+        parent: GroupShares<'_>,
+    ) -> *const c_void {
+        fill(self.scratch().values_mut::<T>());
+        self.finish(parent)
+    }
 }
 
-/// Frees a scratch payload that was not published.
-///
-/// # Safety
-/// `scratch` must be a payload of the group, allocated by
-/// `allocate_payload` and not shared.
 unsafe fn free_scratch_payload(group: usize, scratch: *mut c_void) {
     unsafe { destroy_allocation(group, scratch) }
-}
-
-/// Builds a style group payload generically from its registered field
-/// descriptors: decodes every descriptor's value (returning null for the C++
-/// population path when any value cannot be decoded or a constraint fails),
-/// default-constructs a scratch payload, pokes the simple fields, and shares
-/// the parent or default payload when the result compares equal.
-pub(crate) fn build_style_group(
-    group_index: usize,
-    values: &[GroupValueEntry<'_>],
-    parent: GroupShares<'_>,
-) -> *const c_void {
-    let build_or_reuse_group_payload = || {
-        let descriptors = group_field_descriptors(group_index);
-        if descriptors.len() != values.len() {
-            return None;
-        }
-        let pokes = decode_group_field_pokes(descriptors, values, true)?;
-
-        // A group whose descriptors are all satisfied constraints would
-        // scratch-build an exact copy of the default payload, so skip the
-        // allocation and share directly.
-        if pokes.is_empty() {
-            return Some(share_default_group_payload(group_index, parent));
-        }
-
-        let mut scratch = ScratchPayload::new_default(group_index);
-        scratch.apply_pokes(&pokes);
-        Some(share_equal_group_payload(scratch.as_ref(), parent).unwrap_or_else(|| scratch.publish()))
-    };
-    build_or_reuse_group_payload().unwrap_or(std::ptr::null())
 }
 
 /// Shares one group's default payload - or the parent payload when
@@ -5887,25 +5473,6 @@ pub(crate) fn build_style_group(
 pub(crate) fn share_default_group_payload(group_index: usize, shares: GroupShares<'_>) -> *const c_void {
     share_matching_group_payload(group_index, shares, |candidate| candidate.equals(shares.default))
         .expect("the default payload equals itself")
-}
-
-/// Builds a Rust-native group whose descriptor-backed fields are completed by
-/// a Rust closure before the normal parent/default sharing checks.
-pub(crate) fn build_group_payload_with_rust_fill<T: StyleGroupPayload>(
-    group_index: usize,
-    values: &[GroupValueEntry<'_>],
-    fill: impl FnOnce(&mut T),
-    parent: GroupShares<'_>,
-) -> *const c_void {
-    let descriptors = group_field_descriptors(group_index);
-    assert_eq!(descriptors.len(), values.len());
-    let pokes = decode_group_field_pokes(descriptors, values, false)
-        .expect("computed values decode for every non-constraint descriptor");
-
-    let mut scratch = ScratchPayload::new_default(group_index);
-    scratch.apply_pokes(&pokes);
-    fill(scratch.values_mut::<T>());
-    share_equal_group_payload(scratch.as_ref(), parent).unwrap_or_else(|| scratch.publish())
 }
 
 impl ComputedSize {
@@ -6341,7 +5908,7 @@ impl TextResetValues {
 
         Self {
             text_decoration_lines: RetainedTextDecorationLineList::from_vec(Vec::new()),
-            text_decoration_thickness_kind: 0,
+            text_decoration_thickness_kind: text_decoration_thickness_kind::AUTO,
             text_decoration_thickness: ComputedStyleValueHandle::empty(),
             text_decoration_style: keyword_to_text_decoration_style(keyword::SOLID)
                 .expect("solid maps to TextDecorationStyle"),
@@ -6568,6 +6135,9 @@ impl InheritedTextValues {
                 horizontal: 0,
                 vertical: 0,
             },
+            text_emphasis_style: ComputedStyleValueHandle::keyword(css_enums::keyword::NONE),
+            text_emphasis_position: ComputedStyleValueHandle::keyword(css_enums::keyword::OVER),
+            text_emphasis_color: crate::css::computed_value_types::StyleColor::CURRENT_COLOR,
             text_box_edge: ComputedTextBoxEdge {
                 over: css_enums::text_box_edge_over::AUTO,
                 under: css_enums::text_box_edge_under::AUTO,
@@ -6579,10 +6149,11 @@ impl InheritedTextValues {
             },
             overflow_wrap: enum_value(css_enums::keyword_to_overflow_wrap(css_enums::keyword::NORMAL)),
             block_ellipsis: ComputedStyleValueHandle::keyword(css_enums::keyword::NO_ELLIPSIS),
-            word_spacing_style_value: ComputedStyleValueHandle::empty(),
-            letter_spacing_style_value: ComputedStyleValueHandle::empty(),
+            word_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
+            letter_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
             orphans: 2,
             widows: 2,
+            text_autospace: 0,
         }
     }
 }
@@ -7134,7 +6705,9 @@ pub(crate) fn rust_build_text_reset_group(
     let built = TextResetValues {
         text_decoration_lines: RetainedTextDecorationLineList::from_vec(lines.to_vec()),
         text_decoration_thickness_kind,
-        text_decoration_thickness: if text_decoration_thickness_kind == 2 {
+        text_decoration_thickness: if text_decoration_thickness_kind
+            == text_decoration_thickness_kind::LENGTH_PERCENTAGE
+        {
             ComputedStyleValueHandle::from_retained(text_decoration_thickness)
         } else {
             ComputedStyleValueHandle::empty()

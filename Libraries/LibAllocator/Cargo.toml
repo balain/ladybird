@@ -1,0 +1,22 @@
+[package]
+name = "liballocator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["collections"]
+collections = ["std", "derive", "dep:allocator-api2", "dep:arrayvec"]
+std = []
+derive = ["dep:allocator_derive"]
+native-heap = ["dep:libc"]
+ffi = ["std", "native-heap"]
+
+[dependencies]
+allocator-api2 = { version = "0.2.21", optional = true }
+allocator_derive = { path = "Derive", optional = true }
+arrayvec = { version = "0.7.6", default-features = false, optional = true }
+libc = { version = "0.2", default-features = false, optional = true }
+
+[lints]
+workspace = true

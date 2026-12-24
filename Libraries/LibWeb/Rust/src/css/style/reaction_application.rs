@@ -18,11 +18,10 @@ use super::pipeline::main_effects::InstalledElementEffects;
 use super::publication::PendingDemandInput;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::dom::element::Element;
+use crate::dom::entry_node::EntryHost;
 use crate::dom::node::{Node, NodeCell};
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!();
 
 /// A `Web::DOM::Element`, which Rust names by pointer only.
 #[repr(C)]
@@ -82,10 +81,6 @@ pub enum FfiStyleUpdateMode {
     /// Every element the element inherits through computes the style it owes, under display:none ancestors too.
     Normal,
     /// Only an element without style, or one that owes a style input, computes its style.
-    #[expect(
-        dead_code,
-        reason = "only the host asks for this mode, which the engine reads by elimination"
-    )]
     OnlyIfNeeded,
     /// As `OnlyIfNeeded`, but a display:none ancestor stops the update: the element has no style to read.
     StopAtDisplayNone,
@@ -215,6 +210,13 @@ impl Application<'_> {
         // SAFETY: As above.
         unsafe { web_css_has_pending_style_update(self.host_application) }
     }
+
+    /// Whether the update takes another transaction. One that drains a transaction that flew leaves what the host
+    /// published meanwhile, with what it published beside the transaction, to the next update.
+    fn takes_another_transaction(self) -> bool {
+        // NB: Asking for a pending transaction can publish what the host wrote, so what is held is checked after it.
+        self.has_pending_transaction() && !self.host.holds_publication_of_style_drain()
+    }
 }
 
 /// Applies the reactions of the style updates of one update_style(), from the first, computed beside the event
@@ -232,7 +234,7 @@ fn update_style(application: Application<'_>, drains_flown_transaction: bool) ->
         }
         web_css_sample_animations_for_style_update(application.host_application);
     }
-    if is_empty(&taken) && application.has_pending_transaction() {
+    if is_empty(&taken) && application.takes_another_transaction() {
         taken = application.take_transaction(false);
     }
     // SAFETY: As above.
@@ -268,7 +270,7 @@ fn update_style(application: Application<'_>, drains_flown_transaction: bool) ->
         counts.apply_microseconds += apply_started_at.elapsed().as_micros() as u64;
 
         // The consequences produced while installing become the next transaction in this stabilization epoch.
-        taken = match application.has_pending_transaction() {
+        taken = match application.takes_another_transaction() {
             true => application.take_transaction(false),
             false => StyleInstallation::default(),
         };
@@ -335,16 +337,15 @@ pub(crate) fn take_style_trace(host: &DocumentHost, wait: impl RenderWait, root:
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and `host_application` must be live for the call.
+/// `host_application` must be live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_update_style(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     host_application: *mut HostStyleReactionApplication,
     drains_flown_transaction: bool,
 ) -> FfiStyleReactionCounts {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     let application = Application {
         host,
         read,
@@ -499,18 +500,16 @@ impl Application<'_> {
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and `host_application` and the element `first`
-/// names must be live for the call.
+/// `host_application` and the element `first` names must be live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_read_settled_inheritance_chain(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     host_application: *mut HostStyleReactionApplication,
     first: FfiReactionElement,
     mode: FfiStyleUpdateMode,
 ) -> FfiTargetedStyleAnswer {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     let application = Application {
         host,
         read,
@@ -526,19 +525,17 @@ pub unsafe extern "C" fn style_engine_read_settled_inheritance_chain(
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and `host_application` and the element `first`
-/// names must be live for the call.
+/// `host_application` and the element `first` names must be live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_update_style_for_inheritance_chain(
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     host_application: *mut HostStyleReactionApplication,
     first: FfiReactionElement,
     mode: FfiStyleUpdateMode,
     embedding_document_layout_was_stale: bool,
 ) -> FfiTargetedStyleAnswer {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     let application = Application {
         host,
         read,

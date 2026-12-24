@@ -5,13 +5,14 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/HTML/PotentialCORSRequest.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibImageDecoderClient/Client.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -19,7 +20,6 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -37,7 +37,8 @@ namespace Web::HTML {
 extern "C" {
 void* web_rust_shared_resource_request_create(DOM::Document&, SharedResourceRequest::Resource*, bool can_be_shared);
 void web_rust_shared_resource_request_touch(SharedResourceRequest const*);
-u64 web_rust_shared_resource_request_add_callbacks(SharedResourceRequest*, GC::Function<void()>* on_finish, GC::Function<void()>* on_fail, GC::Function<void()>* on_stop, bool delays_load_event);
+u64 web_rust_shared_resource_request_add_callbacks(SharedResourceRequest*, GC::Function<void()>* on_finish, GC::Function<void()>* on_fail, GC::Function<void()>* on_stop, bool reads_pixels, bool delays_load_event);
+bool web_rust_shared_resource_request_has_user_that_reads_pixels(SharedResourceRequest const*);
 void web_rust_shared_resource_request_remove_callbacks(SharedResourceRequest*, u64 id);
 void web_rust_shared_resource_request_wait_without_callbacks(SharedResourceRequest*);
 void web_rust_shared_resource_request_will_fetch(SharedResourceRequest*);
@@ -46,8 +47,6 @@ void web_rust_shared_resource_request_did_load(SharedResourceRequest*, DecodedIm
 void web_rust_shared_resource_request_did_fail(SharedResourceRequest*);
 void web_rust_shared_resource_request_did_stop(SharedResourceRequest*);
 
-DOM::DocumentLoadEventDelayer* web_html_shared_resource_request_create_load_event_delayer(DOM::Document&);
-void web_html_shared_resource_request_destroy_load_event_delayer(DOM::DocumentLoadEventDelayer*);
 void web_html_shared_resource_request_destroy_resource(SharedResourceRequest::Resource*);
 void web_html_shared_resource_request_end_rendering_pending_operation(GC::Cell const*);
 void web_html_shared_resource_request_remove_from_document(DOM::Document&, SharedResourceRequest const*);
@@ -203,14 +202,14 @@ void SharedResourceRequest::wait_without_callbacks()
     web_rust_shared_resource_request_wait_without_callbacks(this);
 }
 
-void SharedResourceRequest::add_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop)
+void SharedResourceRequest::add_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop, ReadsPixels reads_pixels)
 {
-    (void)add_removable_callbacks(on_finish, on_fail, on_stop);
+    (void)add_removable_callbacks(on_finish, on_fail, on_stop, reads_pixels);
 }
 
-Optional<u64> SharedResourceRequest::add_removable_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop, DelaysLoadEvent delays_load_event)
+Optional<u64> SharedResourceRequest::add_removable_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop, ReadsPixels reads_pixels, DelaysLoadEvent delays_load_event)
 {
-    if (auto id = web_rust_shared_resource_request_add_callbacks(this, on_finish.ptr(), on_fail.ptr(), on_stop.ptr(), delays_load_event == DelaysLoadEvent::Yes))
+    if (auto id = web_rust_shared_resource_request_add_callbacks(this, on_finish.ptr(), on_fail.ptr(), on_stop.ptr(), reads_pixels == ReadsPixels::Yes, delays_load_event == DelaysLoadEvent::Yes))
         return id;
     return {};
 }
@@ -265,29 +264,38 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
     if (auto sniffed_type = MimeSniff::Resource::sniff(data, { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
         facts().resource->image_mime_type = sniffed_type.essence();
 
-    // NB: Nothing tells the document of an SVG image how large it draws its images, so they are decoded at full size.
-    bool may_decode_at_reduced_sizes = !document().is_decoded_svg();
-    auto ideal_size = may_decode_at_reduced_sizes ? ideal_size_for_first_decode_in(document()) : Optional<Gfx::IntSize> {};
+    decode_bitmap(ImageDecoderClient::share_encoded_data(data), image_data_is_cors_cross_origin);
+}
 
-    // NB: Keeping the encoded data lets the decoded image data discard its frame while it is not in use. The decode
-    //     request copies the bytes before it returns, so the handler can own the buffer they are read from.
-    auto encoded_data = make<ByteBuffer>(move(data));
-    auto encoded_bytes = encoded_data->bytes();
-    auto handle_successful_bitmap_decode = [strong_this = GC::Root(*this), image_data_is_cors_cross_origin, may_decode_at_reduced_sizes, encoded_data = move(encoded_data)](Web::Platform::DecodedImage& result) mutable -> ErrorOr<void> {
+// The decoder reads the encoded data, and a still image keeps the same memory, so that it can be decoded again.
+void SharedResourceRequest::decode_bitmap(Core::AnonymousBuffer encoded_data, bool image_data_is_cors_cross_origin)
+{
+    // NB: The images of the document of an SVG image are decoded at full size, see create_bitmap_decoded_image_data().
+    auto ideal_size = document().is_decoded_svg() ? Optional<Gfx::IntSize> {} : ideal_size_for_first_decode_in(document());
+
+    // NB: A large still image that is only drawn is decoded once a recording draws it, as it does near the viewport. Nothing
+    //     tells how the document of an SVG image draws its images, though.
+    bool leaves_out_large_frame = !document().is_decoded_svg() && !web_rust_shared_resource_request_has_user_that_reads_pixels(this);
+    auto still_frame_byte_limit = leaves_out_large_frame ? Optional<u64> { DOM::RustFFI::MINIMUM_DISCARDABLE_FRAME_SIZE } : Optional<u64> {};
+
+    auto handle_successful_bitmap_decode = [strong_this = GC::Root(*this), image_data_is_cors_cross_origin, ideal_size, encoded_data](Web::Platform::DecodedImage& result) -> ErrorOr<void> {
         GC::Ptr<DecodedImageData> image_data;
-        if (result.session_id != 0) {
-            // Streaming animated decode, which the compositor moves through.
-            auto first_frame = Gfx::DecodedImageFrame::create(*result.frames.first().bitmap, result.color_space);
-            if (first_frame.is_error()) {
-                Web::Platform::ImageCodecPlugin::the().stop_animation_decode(result.session_id);
-                return first_frame.release_error();
+        // NB: The document of an SVG image shows the first frame of an animated image.
+        if (result.is_animated && !strong_this->document().is_decoded_svg()) {
+            // The compositor has the other frames decoded.
+            auto first_frame = TRY(Gfx::DecodedImageFrame::create(*result.frames.first().bitmap, result.color_space));
+            image_data = create_animated_bitmap_decoded_image_data(strong_this->document(), result, first_frame, encoded_data);
+        } else if (result.frames.is_empty()) {
+            // NB: Script can have taken the image out of its document meanwhile, and may read its pixels once it loads.
+            if (web_rust_shared_resource_request_has_user_that_reads_pixels(strong_this.ptr())) {
+                strong_this->decode_bitmap(encoded_data, image_data_is_cors_cross_origin);
+                return {};
             }
-            image_data = create_animated_bitmap_decoded_image_data(strong_this->document(), result, first_frame.release_value());
+            image_data = create_undecoded_bitmap_image_data(strong_this->document(), encoded_data, result.natural_size, result.can_decode_at_reduced_sizes, ideal_size);
         } else {
-            // Single-shot decode, which keeps only the first frame.
-            VERIFY(!result.frames.is_empty());
+            // Only the first frame is kept.
             auto first_frame = TRY(Gfx::DecodedImageFrame::create(*result.frames.first().bitmap, result.color_space, move(result.gain_map)));
-            image_data = create_bitmap_decoded_image_data(strong_this->document(), first_frame, result.frames.size(), move(*encoded_data), result.natural_size, may_decode_at_reduced_sizes && result.can_decode_at_reduced_sizes);
+            image_data = create_bitmap_decoded_image_data(strong_this->document(), first_frame, result.frames.size(), encoded_data, result.natural_size, result.can_decode_at_reduced_sizes);
         }
         image_data->set_is_cors_cross_origin(image_data_is_cors_cross_origin);
         web_rust_shared_resource_request_did_load(strong_this.ptr(), image_data.ptr());
@@ -298,7 +306,7 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
         strong_this->handle_failed_fetch();
     };
 
-    (void)Web::Platform::ImageCodecPlugin::the().decode_image(encoded_bytes, ideal_size, move(handle_successful_bitmap_decode), move(handle_failed_decode));
+    (void)Web::Platform::ImageCodecPlugin::the().decode_image(move(encoded_data), ideal_size, move(handle_successful_bitmap_decode), move(handle_failed_decode), still_frame_byte_limit);
 }
 
 void SharedResourceRequest::handle_failed_fetch()
@@ -314,16 +322,6 @@ void SharedResourceRequest::response_body_fetch_was_stopped()
 void SharedResourceRequest::handle_stopped_fetch()
 {
     web_rust_shared_resource_request_did_stop(this);
-}
-
-DOM::DocumentLoadEventDelayer* web_html_shared_resource_request_create_load_event_delayer(DOM::Document& document)
-{
-    return new DOM::DocumentLoadEventDelayer(document);
-}
-
-void web_html_shared_resource_request_destroy_load_event_delayer(DOM::DocumentLoadEventDelayer* delayer)
-{
-    delete delayer;
 }
 
 void web_html_shared_resource_request_destroy_resource(SharedResourceRequest::Resource* resource)
@@ -379,7 +377,7 @@ void web_svg_fe_image_element_fetch(Node* fe_image, void* raw_resource_request)
             document.schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope::EveryBox);
             Painting::request_document_repaint(document, InvalidateDisplayList::PaintCommands);
         }),
-        nullptr);
+        nullptr, nullptr, HTML::SharedResourceRequest::ReadsPixels::Yes);
     fetch_image_if_needed(resource_request, fe_image->document());
 }
 
@@ -417,14 +415,14 @@ void web_svg_image_element_push_paint_facts(Node* image)
     Painting::push_replaced_image_paint_facts(as<Element>(*image));
 }
 
-void web_svg_image_element_register_image_client(Node* image, size_t* registered, void* image_data)
+void web_html_register_image_client(Node* element, size_t* registered, void* image_data)
 {
-    HTML::web_rust_image_client_register(as<Element>(image), registered, static_cast<HTML::DecodedImageData*>(image_data));
+    HTML::web_rust_image_client_register(as<Element>(element), registered, static_cast<HTML::DecodedImageData*>(image_data));
 }
 
-void web_svg_image_element_unregister_image_client(Node* image, size_t* registered)
+void web_html_unregister_image_client(Node* element, size_t* registered)
 {
-    HTML::web_rust_image_client_unregister(as<Element>(image), registered);
+    HTML::web_rust_image_client_unregister(as<Element>(element), registered);
 }
 
 }

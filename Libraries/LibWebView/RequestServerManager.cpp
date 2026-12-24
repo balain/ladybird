@@ -42,8 +42,8 @@ static constexpr auto cache_eviction_timeout = AK::Duration::from_seconds(10);
 
 static constexpr size_t site_cache_key_size = 32;
 
-RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> session, Optional<Utf16String> site, ByteString cache_path)
-    : m_session(move(session))
+RequestServerInstance::RequestServerInstance(BrowsingSession& session, Optional<Utf16String> site, ByteString cache_path)
+    : m_session(session.make_weak_ptr())
     , m_site(move(site))
     , m_cache_path(move(cache_path))
 {
@@ -106,7 +106,9 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::instance_for
         return browser_instance(session);
 
     for (auto& instance : m_instances) {
-        if (instance->m_session.ptr() == &session && instance->site() == top_level_site)
+        if (instance->m_session.ptr() != &session)
+            continue;
+        if (instance->site() == top_level_site || any_of(instance->m_fallback_client_sites, [&](auto const& client) { return client.value == top_level_site; }))
             return instance;
     }
 
@@ -161,7 +163,7 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
 {
     // Private sessions keep nothing on disk. Every RequestServer of a session would open the same cache otherwise.
     // A site's responses only pass through the RequestServer with no site on their way to the site's own.
-    auto is_private = instance.session().is_private();
+    auto is_private = instance.session()->is_private();
     auto keeps_disk_cache = is_private == IsPrivate::No && (instance.site().has_value() || !uses_site_request_servers());
     auto disk_cache_mode = keeps_disk_cache ? Application::request_server_options().http_disk_cache_mode : HTTPDiskCacheMode::Disabled;
     auto control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
@@ -183,63 +185,66 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         auto instance = weak_instance.strong_ref();
         if (!instance || !instance->has_client(client_id))
             return true;
-        return instance->session().hsts_store->is_known_hsts_host(host);
+        return instance->session()->hsts_store->is_known_hsts_host(host);
     };
     control_client->on_rejected_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint, Requests::CertificateError errors, ByteString const& details) {
         if (auto instance = weak_instance.strong_ref())
-            the().did_reject_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
+            the().did_reject_certificate(*instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
     };
     Application::the().configure_request_server_control_client(*control_client);
 
-    for (auto const& exception : instance.session().trusted_certificates)
-        control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
+    for (auto const& exception : instance.session()->trusted_certificates)
+        (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(*control_client, exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
 
     instance.m_control_client = move(control_client);
-    // NB: The client that is replaced may not have heard yet that its process went away.
-    if (auto old_ui_client = move(instance.m_ui_client))
-        old_ui_client->fail_host_lookups();
+    // NB: The client that is replaced may not have heard yet that its process went away. Its host lookups end with it.
+    instance.m_ui_client = nullptr;
 
-    auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
-    auto transport = TRY(connection.handle.create_transport());
-    auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport));
-    instance.m_ui_client = move(ui_client);
+    auto connection = TRY(connect_new_client(instance, *instance.session(), RequestServer::SiteBinding::Unrestricted));
+    instance.m_ui_client = TRY(connection.end.connect<Requests::RequestClient>(connection.client_id));
 
     return {};
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding)
+// The UI process tells the clients of all of its RequestServers apart by ID.
+static int allocate_client_id()
+{
+    for (;;) {
+        auto client_id = static_cast<int>(get_random<u32>() & NumericLimits<int>::max());
+        if (client_id != 0 && !Application::the().session_for_request_server_client(client_id))
+            return client_id;
+    }
+}
+
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding, Optional<Utf16String> const& top_level_site, Vector<RequestServer::SiteGrant> const& sites)
 {
     auto is_private = session.is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
 
-    // Random client IDs can collide across RequestServers. The UI identifies clients by ID alone, so retry collisions.
-    for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = send_sync_to_helper<Messages::RequestServerControl::ConnectNewClient>(instance.control_client(), is_private, site_binding);
-        if (!response || response->client_id() < 0)
-            return Error::from_string_literal("Failed to connect to RequestServer");
+    auto channel = TRY((IPC::create_channel<RequestServerEndpoint, RequestClientEndpoint>()));
+    auto client_id = allocate_client_id();
+    instance.control_client().async_connect_new_client(client_id, channel.first, is_private, site_binding, sites, expect_helper_to_reply(instance.control_client()));
 
-        auto client_id = response->client_id();
-        if (Application::the().session_for_request_server_client(client_id))
-            continue;
-
-        Application::the().did_connect_request_server_client(client_id, session, site_binding);
-        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
-            instance.m_client_ids.set(client_id);
-            instance.m_idle_timer = nullptr;
-        }
-        return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
+    Application::the().did_connect_request_server_client(client_id, session, site_binding);
+    if (site_binding != RequestServer::SiteBinding::Unrestricted) {
+        instance.m_client_ids.set(client_id);
+        if (uses_site_request_servers() && !instance.site().has_value() && top_level_site.has_value())
+            instance.m_fallback_client_sites.set(client_id, *top_level_site);
+        instance.m_idle_timer = nullptr;
     }
-    return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+    return RequestServerClientConnection { .end = move(channel.second), .client_id = client_id };
 }
 
 ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
 {
     auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
-    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
+    auto top_level_site = sites.map([](auto const& sites) { return sites.top_level_site; });
     // NB: The UI process builds the network isolation keys and same-site contexts of its navigation requests itself, so
     //     its navigation clients get every grant.
-    if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
-        return Error::from_string_literal("Failed to bind a navigation client to its sites");
-    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner, frame });
+    Vector<RequestServer::SiteGrant> grants;
+    if (sites.has_value())
+        grants.append({ .top_level_site = sites->top_level_site, .frame_site = sites->frame_site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true });
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, top_level_site, grants));
+    instance->m_navigation_clients.set(connection.client_id, { move(top_level_site), performance_owner, frame });
     return connection;
 }
 
@@ -257,6 +262,7 @@ void RequestServerManager::client_disconnected(RequestServerInstance& instance, 
 {
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
+    instance.m_fallback_client_sites.remove(client_id);
     instance.m_navigation_clients.remove(client_id);
     auto retires_without_delay = instance.m_client_ids_retiring_without_delay.remove(client_id);
 
@@ -280,8 +286,14 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
+    // Keep the session alive across callbacks while replacing the process.
+    auto session = instance.m_session.strong_ref();
+    if (!session)
+        return;
+
     // The process took every client with it; nothing will report their disconnection.
     auto lost_client_ids = move(instance.m_client_ids);
+    instance.m_fallback_client_sites.clear();
     for (auto client_id : lost_client_ids)
         Application::the().did_disconnect_request_server_client(client_id);
     if (instance.m_ui_client)
@@ -315,11 +327,29 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
 void RequestServerManager::retire(RequestServerInstance& instance)
 {
     instance.m_retired = true;
-    // The process exits once its last client is gone; dropping the control connection and the UI client sees to that.
+    // A navigation may still hold the instance. Ignore late control messages and idle timeouts.
+    instance.revoke_weak_ptrs();
     m_instances.remove_first_matching([&](auto const& candidate) { return candidate.ptr() == &instance; });
 
-    if (m_dormant_site_caches.has_value() && instance.site().has_value() && instance.session().is_private() == IsPrivate::No && !is_live_cache_path(instance.cache_path()))
+    if (m_dormant_site_caches.has_value() && instance.site().has_value() && instance.session()->is_private() == IsPrivate::No && !is_live_cache_path(instance.cache_path()))
         m_dormant_site_caches->set(instance.cache_path(), { .last_use = UnixDateTime::now(), .size = instance.m_disk_cache_size });
+
+    // Reject outstanding control requests even if a navigation still holds the retired instance.
+    instance.control_client().shutdown();
+}
+
+void RequestServerManager::retire_session(BrowsingSession& session)
+{
+    // The session can end before the last client disconnects, including on the server with no site.
+    for (auto& instance : Vector { m_instances }) {
+        if (instance->session() != &session)
+            continue;
+        retire(*instance);
+        for (auto client_id : instance->m_client_ids)
+            Application::the().did_disconnect_request_server_client(client_id);
+        if (instance->m_ui_client)
+            Application::the().did_disconnect_request_server_client(instance->m_ui_client->request_server_client_id());
+    }
 }
 
 void RequestServerManager::retire_idle_instances()
@@ -381,7 +411,7 @@ void RequestServerManager::trust_certificate(BrowsingSession& session, BrowsingS
     });
 
     for (auto& instance : m_instances) {
-        if (&instance->session() == &session)
+        if (instance->session() == &session)
             (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(instance->control_client(), certificate.host, certificate.port, certificate.fingerprint, certificate.errors, certificate.error_details);
     }
 
@@ -400,8 +430,9 @@ void RequestServerManager::disk_cache_settings_changed()
 void RequestServerManager::web_request_interception_changed()
 {
     for (auto& instance : m_instances) {
-        auto events = ExtensionWebRequests::observed_events(instance->session().is_private());
-        instance->control_client().async_set_web_request_interception(events.before_request, events.before_send_headers, events.headers_received, events.finished, events.request_body_url_patterns);
+        auto events = ExtensionWebRequests::observed_events(instance->session()->is_private());
+        // Requests arrive on other connections, so the filter must be in place before the Hub answers the extension.
+        (void)send_sync_to_helper<Messages::RequestServerControl::SetWebRequestInterception>(instance->control_client(), events.before_request, events.before_send_headers, events.headers_received, events.finished, events.request_body_url_patterns, events.observed_url_patterns);
     }
 }
 
@@ -471,7 +502,7 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 bool RequestServerManager::is_live_cache_path(ByteString const& path) const
 {
     return any_of(m_instances, [&](auto const& instance) {
-        return instance->session().is_private() == IsPrivate::No && instance->cache_path() == path;
+        return instance->session()->is_private() == IsPrivate::No && instance->cache_path() == path;
     });
 }
 

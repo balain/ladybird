@@ -7,10 +7,12 @@
 //! The image an element shows in its image box: the image of the current request of an img element, or the image of
 //! the shared resource request of an image button, an SVG image element, or an object or embed element.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use libgc_api::Trace;
 use liburl_rust::{RustUrl, Url};
 
 use crate::css::css_pixels::CssPixels;
@@ -18,13 +20,18 @@ use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
-use crate::html::bitmap_image::{BitmapImage, rust_bitmap_image_current_frame};
+use crate::dom::trace::WrappableMember;
+use crate::html::animated_image::AnimatedImage;
+use crate::html::bitmap_image::{BitmapImage, bitmap_image_of};
 use crate::html::decoded_image::{
     DecodedImageKind, SHARED_RESOURCE_REQUEST_FACTS_OFFSET, SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET,
     SHARED_RESOURCE_REQUEST_STATE_FETCHING, SHARED_RESOURCE_REQUEST_STATE_NEW, facts_of,
 };
+use crate::html::{embed, image_button, object};
 use crate::layout::used_values::OptionalCssPixels;
-use crate::painting::host::{FfiImageContent, FfiImageContentKind, FfiNaturalSize};
+use crate::painting::drawn_image::DrawnImage;
+use crate::painting::host::FfiNaturalSize;
+use crate::painting::image_content::ImageContent;
 use crate::svg::svg_image_element;
 use crate::svg::svg_svg_element::active_view_box;
 
@@ -32,66 +39,94 @@ crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     fn web_html_shared_resource_request_for_url(document: RawNodeRef, url: *const c_void) -> NonNull<c_void>;
+    /// Registers `element` as a client of `image_data`, if it is not null, and remembers that in `registered`.
+    fn web_html_register_image_client(element: RawNodeRef, registered: *mut usize, image_data: *mut c_void);
+    /// Unregisters `element` from what `registered` remembers.
+    fn web_html_unregister_image_client(element: RawNodeRef, registered: *mut usize);
 }
 
-/// The image of an element that shows the image of a shared resource request, which C++ embeds in HTMLObjectElement
-/// and HTMLEmbedElement, and at the start of the type specific state of HTMLInputElement.
-#[repr(C)]
-pub struct ImageProviderCore {
-    /// The C++ HTML::SharedResourceRequest whose image the element shows, or null. The element traces it.
-    pub resource_request: Cell<*const c_void>,
+/// The image that an element which keeps its state in Rust shows: that of a shared resource request.
+#[derive(Default)]
+pub(crate) struct ElementImage {
+    /// The C++ HTML::SharedResourceRequest whose image the element shows, or null.
+    resource_request: WrappableMember,
     /// The raw GC::WeakImpl of the decoded image data that the element registered with as a client, or 0.
-    pub registered_image_data: Cell<usize>,
+    registered_image_data: Cell<usize>,
 }
 
-/// Where HTMLObjectElement holds its ImageProviderCore, which HTML/HTMLObjectElement.cpp asserts.
-pub const HTML_OBJECT_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET: usize = 240;
-/// Where HTMLEmbedElement holds its ImageProviderCore, which HTML/HTMLEmbedElement.cpp asserts.
-pub const HTML_EMBED_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET: usize = 240;
-/// Where HTMLInputElement holds the pointer to its type specific state, which starts with an ImageProviderCore, as
-/// HTML/HTMLInputElement.cpp asserts.
-pub const HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET: usize = 248;
+// SAFETY: Visits the resource request in place. The other field holds no cell.
+unsafe impl Trace for ElementImage {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        self.resource_request.trace(visitor);
+    }
+}
+
+impl ElementImage {
+    /// The C++ HTML::SharedResourceRequest, if there is one.
+    pub(crate) fn resource_request(&self) -> Option<NonNull<c_void>> {
+        self.resource_request.get()
+    }
+
+    /// The C++ HTML::DecodedImageData of the resource request, if it has loaded.
+    pub(crate) fn image_data(&self) -> Option<NonNull<c_void>> {
+        // SAFETY: The member keeps the resource request alive.
+        unsafe { image_data_of_shared_resource_request(self.resource_request.get()?) }
+    }
+
+    /// Replaces the resource request of `element`, whose image this is.
+    pub(crate) fn set_resource_request(&self, element: NodeRef, resource_request: Option<NonNull<c_void>>) {
+        self.unregister_client(element);
+        match resource_request {
+            Some(resource_request) => self.resource_request.set(resource_request),
+            None => self.resource_request.clear(),
+        }
+    }
+
+    /// Registers `element`, whose image this is, as a client of the image data, until it has another resource request or
+    /// its finalizer calls unregister_client().
+    pub(crate) fn register_client(&self, element: NodeRef) {
+        // SAFETY: The element is live, and unregisters before it dies.
+        unsafe { register_image_client(element, &self.registered_image_data, self.image_data()) };
+    }
+
+    pub(crate) fn unregister_client(&self, element: NodeRef) {
+        unregister_image_client(element, &self.registered_image_data);
+    }
+}
+
+/// Registers `element` as a client of `image_data`, if there is any, and remembers that in `registered`, which the
+/// element keeps.
+///
+/// # Safety
+///
+/// The element must call unregister_image_client() with `registered` before it dies.
+pub(super) unsafe fn register_image_client(
+    element: NodeRef,
+    registered: &Cell<usize>,
+    image_data: Option<NonNull<c_void>>,
+) {
+    let image_data = image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
+    // SAFETY: Guaranteed by the caller.
+    unsafe { web_html_register_image_client(element, registered.as_ptr(), image_data) };
+}
+
+/// Unregisters `element` from what `registered`, which it keeps, remembers.
+pub(super) fn unregister_image_client(element: NodeRef, registered: &Cell<usize>) {
+    // SAFETY: The element is the one that registered.
+    unsafe { web_html_unregister_image_client(element, registered.as_ptr()) };
+}
 
 /// Whether `element` shows the image of a shared resource request in its image box, and the C++
 /// HTML::SharedResourceRequest if it has one.
 fn shown_resource_request(element: NodeRef) -> Option<Option<NonNull<c_void>>> {
-    if element.class_id() == NodeClassId::SVGImageElement {
-        return Some(svg_image_element::resource_request(element));
+    match element.class_id() {
+        NodeClassId::SVGImageElement => Some(svg_image_element::resource_request(element)),
+        NodeClassId::HTMLEmbedElement => Some(embed::resource_request(element)),
+        NodeClassId::HTMLObjectElement => Some(object::resource_request(element)),
+        NodeClassId::HTMLInputElement => Some(image_button::resource_request(element)),
+        _ => None,
     }
-    let core = image_provider_core(element)?;
-    Some(core.and_then(|core| NonNull::new(core.resource_request.get().cast_mut())))
-}
-
-/// Whether `element` has an ImageProviderCore, and the core if it has one already: only an input element allocates it
-/// later, with its type specific state.
-fn image_provider_core(element: NodeRef) -> Option<Option<&'static ImageProviderCore>> {
-    let cell = NonNull::from(element.cell()).cast::<u8>();
-    let core = match element.class_id() {
-        NodeClassId::HTMLObjectElement => {
-            // SAFETY: HTMLObjectElement holds an ImageProviderCore at the offset, which lives as long as the element.
-            unsafe { cell.add(HTML_OBJECT_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET) }
-        }
-        NodeClassId::HTMLEmbedElement => {
-            // SAFETY: HTMLEmbedElement holds an ImageProviderCore at the offset, which lives as long as the element.
-            unsafe { cell.add(HTML_EMBED_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET) }
-        }
-        NodeClassId::HTMLInputElement => {
-            // SAFETY: HTMLInputElement holds the pointer to its type specific state at the offset, which is null until
-            //         it allocates the state, and then points at the state until the element dies.
-            let state = unsafe {
-                cell.add(HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET)
-                    .cast::<*mut u8>()
-                    .read()
-            };
-            let Some(state) = NonNull::new(state) else {
-                return Some(None);
-            };
-            state
-        }
-        _ => return None,
-    };
-    // SAFETY: The core lives as long as the element, which the caller keeps alive while it uses the core.
-    Some(Some(unsafe { core.cast::<ImageProviderCore>().as_ref() }))
 }
 
 /// The decoded image data of the C++ HTML::SharedResourceRequest at `request`, or none.
@@ -171,7 +206,7 @@ pub(crate) fn shared_resource_request_is_pending(element: NodeRef) -> bool {
 }
 
 /// A natural size none of whose parts are there.
-fn absent_natural_size() -> FfiNaturalSize {
+pub(crate) fn absent_natural_size() -> FfiNaturalSize {
     FfiNaturalSize {
         width: OptionalCssPixels::from(None),
         height: OptionalCssPixels::from(None),
@@ -239,59 +274,52 @@ pub(crate) unsafe fn natural_size_of_image_data_at(image_data: NonNull<c_void>, 
 ///
 /// `image_data` must be live decoded image data, and the call must be made on the main thread.
 pub(crate) unsafe fn single_pixel_color_of_image_data(image_data: NonNull<c_void>) -> Option<libgfx_rust::Color> {
-    // SAFETY: Guaranteed by the caller.
-    let facts = unsafe { facts_of(image_data) };
     // NB: The compositor moves through the frames of an animated image, so its first frame's color says nothing about
     //     the others.
-    if facts.kind != DecodedImageKind::Bitmap {
-        return None;
-    }
-    // SAFETY: The content of a raster image is its BitmapImage, which the image data keeps alive.
-    unsafe { &*facts.content.cast::<BitmapImage>() }
+    // SAFETY: Guaranteed by the caller.
+    unsafe { bitmap_image_of(image_data) }?
         .color_if_single_pixel_bitmap()
         .map(libgfx_rust::Color)
 }
 
-/// What a box paints of the C++ HTML::DecodedImageData `image_data`, or nothing where there is none: the frame a raster
-/// image shows, which the image keeps alive, or what tells the renderings of an SVG image apart.
+/// What a box paints of the C++ HTML::DecodedImageData `image_data`, or nothing where there is none.
 ///
 /// # Safety
 ///
 /// `image_data` must be null or live decoded image data, and the call must be made on the main thread.
-pub(crate) unsafe fn content_of_image_data(image_data: Option<NonNull<c_void>>) -> FfiImageContent {
-    let mut content = FfiImageContent {
-        kind: FfiImageContentKind::None,
-        vector_content_identity: 0,
-        vector_has_active_view_box: false,
-        frame: core::ptr::null(),
-    };
+pub(crate) unsafe fn content_of_image_data(image_data: Option<NonNull<c_void>>) -> ImageContent {
     let Some(image_data) = image_data else {
-        return content;
+        return ImageContent::None;
     };
     // SAFETY: Guaranteed by the caller.
     let facts = unsafe { facts_of(image_data) };
-    match facts.kind {
+    let frame = match facts.kind {
         DecodedImageKind::Vector => {
-            content.kind = FfiImageContentKind::Vector;
-            content.vector_content_identity = facts.vector_content_identity.get();
             // SAFETY: Guaranteed by the caller.
             let main_thread = unsafe { main_thread() };
             // SAFETY: The content of an SVG image is its root element, which the image data keeps alive.
             let root = unsafe { NodeRef::from_cell(&*facts.content.cast::<NodeCell>(), &main_thread) };
-            content.vector_has_active_view_box = active_view_box(&main_thread, root).is_some();
+            return ImageContent::Vector {
+                content_identity: facts.vector_content_identity.get(),
+                has_active_view_box: active_view_box(&main_thread, root).is_some(),
+            };
         }
         DecodedImageKind::Bitmap => {
-            content.kind = FfiImageContentKind::Raster;
             // SAFETY: The content of a raster image is its BitmapImage, which the image data keeps alive.
-            content.frame = unsafe { rust_bitmap_image_current_frame(&*facts.content.cast::<BitmapImage>()) };
+            let image = unsafe { &*facts.content.cast::<BitmapImage>() };
+            if let Some(still_image) = image.still_image() {
+                return ImageContent::Raster(DrawnImage::Encoded(still_image.clone()));
+            }
+            image.ensure_frame()
         }
         DecodedImageKind::AnimatedBitmap => {
-            content.kind = FfiImageContentKind::Raster;
-            // NB: The content of an animated image is the frame the compositor animates.
-            content.frame = facts.content;
+            // SAFETY: The content of an animated image is its AnimatedImage, which the image data keeps alive.
+            let image = unsafe { &*facts.content.cast::<AnimatedImage>() };
+            return ImageContent::Raster(DrawnImage::Encoded(image.image().clone()));
         }
-    }
-    content
+    };
+    // SAFETY: The image data keeps the frame alive for the call.
+    unsafe { ImageContent::of_frame(frame) }
 }
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or none, and the natural size it
@@ -304,8 +332,7 @@ pub(crate) unsafe fn content_of_image_data(image_data: Option<NonNull<c_void>>) 
 pub(crate) unsafe fn shown_image_of(element: &NodeCell) -> Option<(Option<NonNull<c_void>>, FfiNaturalSize)> {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let (image_data, density) = shown_image_data(unsafe { NodeRef::from_cell(element, &main_thread) })?;
+    let (image_data, density) = shown_image_data(NodeRef::from_cell(element, &main_thread))?;
     let Some(image_data) = image_data else {
         return Some((None, absent_natural_size()));
     };
@@ -325,16 +352,10 @@ pub(crate) unsafe fn shown_image_of(element: &NodeCell) -> Option<(Option<NonNul
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, without the natural size
 /// it shows it at, which can take a style update of the document of an SVG image to find.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_element_shown_image_data(element: &NodeCell) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    shown_image_data(unsafe { NodeRef::from_cell(element, &main_thread) })
+pub extern "C" fn rust_html_element_shown_image_data(element: EntryNode<'_>) -> *mut c_void {
+    let (_, element) = element.enter();
+    shown_image_data(element)
         .and_then(|(image_data, _)| image_data)
         .map_or(core::ptr::null_mut(), NonNull::as_ptr)
 }
@@ -348,8 +369,7 @@ pub unsafe extern "C" fn rust_html_element_shown_image_data(element: &NodeCell) 
 pub(crate) unsafe fn shown_image_preserve_aspect_ratio(element: &NodeCell) -> (u8, u8) {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    if unsafe { NodeRef::from_cell(element, &main_thread) }.class_id() != NodeClassId::SVGImageElement {
+    if NodeRef::from_cell(element, &main_thread).class_id() != NodeClassId::SVGImageElement {
         return (crate::svg::view_box::ALIGN_X_MID_Y_MID, crate::svg::view_box::MEET);
     }
     // SAFETY: Guaranteed by the caller.

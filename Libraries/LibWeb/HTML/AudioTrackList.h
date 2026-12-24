@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include <LibWeb/Bindings/AudioTrackList.h>
 #include <LibWeb/HTML/AudioTrack.h>
 
 namespace Web::HTML {
@@ -22,12 +21,7 @@ public:
 
     GC::Ref<DOM::EventTarget> event_target() const;
 
-    void add_track(GC::Ref<AudioTrack>);
-    bool remove_track(AudioTrack&);
-    void remove_all_tracks();
-
     size_t length() const;
-    GC::Ref<AudioTrack> item(size_t index) const;
     bool has_enabled_track() const;
 };
 

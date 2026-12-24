@@ -16,6 +16,7 @@
 #include <LibIPC/Message.h>
 #include <LibIPC/RawAttachment.h>
 #include <LibIPC/ReceivedMessageBytes.h>
+#include <LibIPC/ThreadSafeMessagePoster.h>
 
 namespace IPC {
 
@@ -26,18 +27,14 @@ struct FfiRawMessage {
     void* outcome;
     void (*respond)(void* outcome, ReadonlyBytes, ReadonlySpan<RawAttachment>);
     void (*did_misbehave)(void* outcome, ReadonlyBytes what_the_peer_did);
+    // Null unless the message is a request. The caller owns the reference that this returns.
+    FfiThreadSafeMessagePoster (*make_reply_poster)(void* outcome);
 };
-static_assert(sizeof(FfiRawMessage) == 7 * sizeof(void*), "RawMessage of libipc_rust is written to match this by hand");
+static_assert(sizeof(FfiRawMessage) == 8 * sizeof(void*), "RawMessage of libipc_rust is written to match this by hand");
 
 class RawMessage final : public Message {
 public:
-    struct Header {
-        u32 endpoint_magic { 0 };
-        i32 message_id { 0 };
-    };
-    static Optional<Header> read_header(ReadonlyBytes);
-
-    RawMessage(Header, StringView message_name, ReceivedMessageBytes, Vector<Attachment>);
+    RawMessage(MessageHeader, StringView message_name, ReceivedMessageBytes, Vector<Attachment>);
     virtual ~RawMessage() override;
 
     virtual u32 endpoint_magic() const override { return m_header.endpoint_magic; }
@@ -57,7 +54,7 @@ public:
     void release_payload(Function<void(FfiReceivedMessageBytes, ReadonlySpan<RawAttachment>)> const& hand_over);
 
 private:
-    Header m_header;
+    MessageHeader m_header;
     StringView m_message_name;
     ReceivedMessageBytes m_bytes;
     Vector<Attachment> m_attachments;

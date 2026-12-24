@@ -43,6 +43,7 @@ enum class CollectionTrigger : u8 {
     IdlePolicy,
     SteadyBudget,
     AbandonedObjectGraph,
+    EventLoopGap,
     Compaction,
     DeferralEnded,
 };
@@ -106,6 +107,7 @@ public:
 
     enum class CollectionType {
         CollectGarbage,
+        CollectYoungGarbage,
         CollectEverything,
     };
 
@@ -122,7 +124,7 @@ public:
     // Collects without taking any root from the stack or the registers, so no stale or lookalike word there keeps a
     // cell alive. Only safe where every cell the stack refers to is rooted some other way, as in the outermost turn of
     // the event loop.
-    void collect_garbage_without_scanning_the_stack();
+    void collect_garbage_without_scanning_the_stack(CollectionType = CollectionType::CollectGarbage);
 
     // Tells the heap that no frame on the stack of the outermost turn of this thread's event loop holds the only
     // reference to a cell. The collections that the heap starts from its own timers then leave the stack out when they
@@ -156,8 +158,8 @@ public:
     bool should_collect_on_every_allocation() const { return m_should_collect_on_every_allocation; }
     // This is true for any CollectEverything cycle, not only heap teardown.
     bool is_collecting_everything() const { return m_collecting_garbage && m_current_collection_type == CollectionType::CollectEverything; }
-    // Whether a collection that marks the live cells runs, as opposed to one that only sweeps or a graph dump.
-    bool is_marking_for_collection() const { return m_collecting_garbage && m_current_collection_type == CollectionType::CollectGarbage; }
+    // Whether a full collection is marking. Only these see every live cell, as code flushing needs.
+    bool is_marking_for_full_collection() const { return m_collecting_garbage && m_current_collection_type == CollectionType::CollectGarbage; }
 
     // Whether collect_garbage_and_return_memory_to_system() runs, so that what hangs off the heap can let go of more
     // than it does in other collections.
@@ -201,6 +203,8 @@ public:
     AK::JsonObject census();
 
     void register_sweep_callback(AK::Function<void()>);
+    // The callback runs before every collection that a timer starts, and may allocate.
+    void register_before_timer_collection_callback(AK::Function<void()>);
 
     void register_cell_allocator(Badge<CellAllocator>, CellAllocator&);
 
@@ -255,6 +259,10 @@ public:
     // the caller's stack.
     void did_abandon_object_graph();
 
+    // A subgraph such as a removed frame may be too small to warrant a collection of its own.
+    // If its root survived a collection, let the next allocation-triggered collection reclaim it.
+    void did_abandon_subgraph(Cell const& root);
+
 private:
     friend struct CAPI;
     friend class CellAllocator;
@@ -277,7 +285,6 @@ private:
         cell->set_cell_kind(T::cell_kind_for_class);
         if constexpr (requires { CellConstructionHook<T>::did_construct(*cell); })
             CellConstructionHook<T>::did_construct(*cell);
-        mark_if_allocated_during_incremental_sweep(*cell);
         undefer_gc();
         return *cell;
     }
@@ -318,24 +325,13 @@ private:
         return cell_allocator_for(descriptor).allocate_cell(*this);
     }
 
-    Cell* allocate_large_cell(CellAllocatorDescriptorBase& descriptor, size_t size, TriggersCollection triggers_collection = TriggersCollection::Yes)
-    {
-        VERIFY(!m_collecting_garbage);
-        VERIFY(descriptor.is_large());
-        will_allocate(size, triggers_collection);
-        return cell_allocator_for(descriptor).allocate_large_cell(*this, size);
-    }
+    Cell* allocate_large_cell(CellAllocatorDescriptorBase&, size_t, TriggersCollection triggers_collection = TriggersCollection::Yes);
 
-    // Cells allocated during incremental sweep in a block that the sweep has yet to finish must be marked so that it
-    // keeps them. Sweeping a block clears its marks once it is done, so swept and new blocks need nothing.
-    void mark_if_allocated_during_incremental_sweep(Cell& cell)
-    {
-        if (m_incremental_sweep_active) [[unlikely]]
-            mark_cell_allocated_during_incremental_sweep(cell);
-    }
-    void mark_cell_allocated_during_incremental_sweep(Cell&);
+    bool try_resize_large_storage_cell(Cell&, size_t);
+    void prepare_for_marking(CollectionType);
+    bool is_minor_collection() const { return m_current_collection_type == CollectionType::CollectYoungGarbage; }
 
-    // Marking makes every block pending sweep again, which local free lists
+    // Marking makes blocks pending sweep again, which local free lists
     // must never be in, so every collection does this once it has finished the
     // pending sweep, whose destructors may take new local free lists.
     void give_back_local_free_lists();
@@ -344,7 +340,11 @@ private:
     void stabilize_for_walk();
 
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
+    void pace_sweeping_and_schedule_collections(TriggersCollection);
     void update_allocation_rate();
+    void did_start_collection();
+    CollectionType collection_type_for_allocation() const;
+    size_t old_generation_growth() const;
     double next_growth_factor(size_t live_cell_bytes);
     void update_gc_bytes_threshold();
     void limit_gc_bytes_threshold_for_abandoned_object_graph();
@@ -400,6 +400,8 @@ private:
 
     void start_idle_gc_timer();
     void idle_gc_on_timer();
+    void start_gap_collection_timer();
+    void gap_collection_on_timer();
     void on_abandoned_object_graph_timer();
     void schedule_release_of_abandoned_object_graph_memory();
     void schedule_release_of_allocator_memory();
@@ -408,6 +410,8 @@ private:
         AK_ALLOC_WITH_KMALLOC;
 
         u64 collections { 0 };
+        CollectionTrigger last_trigger { CollectionTrigger::Explicit };
+        u64 minor_collections { 0 };
         u64 completed_collections { 0 };
         u64 total_duration_ns { 0 };
         u64 last_duration_ns { 0 };
@@ -442,11 +446,20 @@ private:
     Vector<Ptr<Cell>> m_uprooted_cells;
 
     size_t m_gc_deferrals { 0 };
-    bool m_should_gc_when_deferral_ends { false };
-    bool m_should_return_memory_when_deferral_ends { false };
+    // A collection also finishes the preceding sweep. Keep the strongest request until the last deferral ends.
+    enum class DeferredWork : u8 {
+        None,
+        Sweep,
+        CollectYoungGarbage,
+        CollectGarbage,
+        CollectAndReturnMemory,
+    };
+    void request_deferred_work(DeferredWork work) { m_deferred_work = max(m_deferred_work, work); }
+    DeferredWork m_deferred_work { DeferredWork::None };
 
     bool m_collecting_garbage { false };
     bool m_weak_pointers_to_dead_cells_are_cleared { false };
+    // The generation being collected, through the end of the incremental sweep.
     CollectionType m_current_collection_type { CollectionType::CollectGarbage };
     StackInfo m_stack_info;
     FunctionTable m_function_table;
@@ -455,6 +468,7 @@ private:
     Vector<AK::Function<void()>> m_post_move_tasks;
     Vector<AK::Function<void()>> m_post_gc_tasks;
     Vector<AK::Function<void()>> m_sweep_callbacks;
+    Vector<AK::Function<void()>> m_before_timer_collection_callbacks;
 
     WeakBlock::List m_usable_weak_blocks;
     WeakBlock::List m_full_weak_blocks;
@@ -470,6 +484,11 @@ private:
     RefPtr<Core::Timer> m_incremental_sweep_timer;
 
     RefPtr<Core::Timer> m_idle_gc_timer;
+    // Looks for a gap of the event loop to collect in once a share of the allocation budget is used, see
+    // gap_collection_on_timer().
+    RefPtr<Core::Timer> m_gap_collection_timer;
+    u64 m_total_allocated_bytes_at_last_gap_check { 0 };
+    bool m_last_gap_check_was_quiet { false };
     RefPtr<Core::Timer> m_moving_collection_timer;
     // Whether the moving collection timer already let queued events go, see schedule_collection_that_moves_cells().
     bool m_moving_collection_postponed { false };
@@ -492,7 +511,9 @@ private:
     NonnullOwnPtr<CompactionStats> m_compaction_stats;
     // Whether the idle timer already let queued events go before a collection it decided on, see idle_gc_on_timer().
     bool m_idle_collection_postponed { false };
-    void collect_garbage_from_timer(CollectionTrigger);
+    bool m_did_abandon_old_subgraph { false };
+    void collect_garbage_from_timer(CollectionTrigger, CollectionType = CollectionType::CollectGarbage);
+    bool can_collect_only_young_garbage() const;
     enum class AbandonedObjectGraphState : u8 {
         None,
         WaitingToCollect,
@@ -506,10 +527,30 @@ private:
     void* m_foreign_context { nullptr };
     IdleCollectionPolicy m_idle_collection_policy;
 
+    // A nonzero young generation budget enables minor collections on allocation. Both generations use
+    // m_gc_bytes_threshold, so inline allocations never have to test a second limit.
+    size_t m_young_generation_budget { 0 };
+    size_t m_old_generation_budget { 0 };
+    size_t m_cell_bytes_at_last_full_collection { 0 };
+    size_t m_external_bytes_at_last_full_collection { 0 };
+    size_t m_promoted_bytes { 0 };
+    size_t m_minor_collections_since_full { 0 };
+    // Whether the last minor collection promoted most of what was allocated before it, so that the next collection on
+    // allocation is a full one, and whether the cycle before the last full collection ended that way.
+    bool m_minor_collections_are_unproductive { false };
+    bool m_should_probe_minor_collections { false };
+    // What a cycle may allocate before its full collection when minor collections do not pay.
+    size_t m_full_collection_budget { 0 };
+    u64 m_total_allocated_bytes_at_last_full_collection { 0 };
+    i64 m_last_full_mark_duration_ns { 0 };
+    i64 m_last_minor_mark_duration_ns { 0 };
+
     // What decides the next collection budget. See next_growth_factor().
     double m_allocation_bytes_per_second { 0 };
     Optional<double> m_wanted_growth_factor;
     u64 m_total_allocated_bytes_at_last_collection { 0 };
+    u64 m_allocated_bytes_before_last_collection { 0 };
+    u64 m_total_allocated_bytes_at_start_of_last_collection { 0 };
     i64 m_last_collection_end_ns { 0 };
     i64 m_mark_duration_ns { 0 };
     i64 m_sweep_duration_ns { 0 };

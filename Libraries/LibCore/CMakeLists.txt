@@ -70,6 +70,10 @@ else()
     )
 endif()
 
+if (LADYBIRD_PGO_GENERATE)
+    list(APPEND SOURCES ProcessProfileCounters.cpp)
+endif()
+
 include(CheckIncludeFile)
 
 check_include_file(sys/inotify.h HAVE_INOTIFY)
@@ -107,6 +111,7 @@ else ()
 endif()
 
 if (APPLE AND NOT IOS)
+    list(APPEND SOURCES Platform/MainDispatchQueueMacOS.mm)
     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
     list(APPEND SOURCES Platform/ThreadQoSMacOS.cpp)
 endif()
@@ -131,7 +136,7 @@ if (APPLE)
 endif()
 
 ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec mimalloc)
+target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec)
 
 # Development builds are in no stage of development, and leave it out of their product name.
 set(browser_is_release_build 0)
@@ -190,3 +195,5 @@ elseif (WIN32)
 else()
     target_sources(LibCore PRIVATE CrashHandlerUnimplemented.cpp)
 endif()
+
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libcore_rust IN libipc_rust)

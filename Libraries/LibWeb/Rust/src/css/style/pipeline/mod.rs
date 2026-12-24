@@ -8,8 +8,6 @@
 //! `Documentation/Style/StyleEngine.md`.
 //!
 #[cfg(test)]
-pub(crate) mod allocation_count;
-#[cfg(test)]
 mod allocation_tests;
 mod bloom;
 mod cascade;
@@ -32,7 +30,7 @@ mod invalidation;
 mod live;
 pub(crate) mod main_effects;
 mod matched_declarations;
-mod matched_rules;
+pub(crate) mod matched_rules;
 mod matching;
 mod pending_inputs;
 pub(super) use pending_inputs::HoverSealMemo;
@@ -61,6 +59,7 @@ pub(super) use live::SettlingComposition;
 pub(super) use records::PseudoElementStyles;
 pub(super) use records::PseudoElementTarget;
 pub(crate) use records::Record;
+pub(super) use records::are_displayed;
 pub(crate) use records::{CustomDeclarations, RareSetFacts, RareStyleFacts};
 pub(super) use records::{RecordFacts, Sample};
 

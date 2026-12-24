@@ -15,7 +15,6 @@
 #include <LibGfx/Matrix4x4.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/Enums.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/Document.h>
@@ -24,9 +23,9 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -45,7 +44,6 @@
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Painting/Scrolling.h>
-#include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
@@ -165,11 +163,10 @@ Compositing::RustFFI::FfiVisualContextTreeInputs visual_context_tree_inputs(DOM:
 {
     Compositing::RustFFI::FfiVisualContextTreeInputs inputs {};
     inputs.device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
-    auto const& visual_viewport = *document.visual_viewport();
-    auto offset = visual_viewport.offset().to_type<double>();
+    auto offset = document.visual_viewport_offset().to_type<double>();
     inputs.visual_viewport_offset_x = offset.x();
     inputs.visual_viewport_offset_y = offset.y();
-    inputs.visual_viewport_scale = visual_viewport.scale();
+    inputs.visual_viewport_scale = document.visual_viewport_scale();
     return inputs;
 }
 
@@ -194,11 +191,6 @@ void register_geometry_host(Layout::NodeArena& arena)
     Layout::RustFFI::document_host_set_geometry_host(arena.host(), callbacks);
 }
 
-void rust_update_visual_viewport_transform(Layout::BegunRead const& read, DOM::Document& document)
-{
-    Layout::RustFFI::render_state_update_visual_viewport_transform(document.layout_node_arena().host(), &read, visual_context_tree_inputs(document));
-}
-
 Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document, DisplayListDumpOptions const& options)
 {
     struct DumpContext {
@@ -208,10 +200,6 @@ Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document
     Layout::RustFFI::FfiPaintingDumpCallbacks callbacks {
         .context = &context,
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->dump = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); },
-        .describe_font = [](void*, void const* font_pointer, void* description_sink) {
-            auto const& font = *static_cast<Gfx::Font const*>(font_pointer);
-            auto description = ByteString::formatted("{} {}px {}", font.family(), font.pixel_size(), font.weight());
-            Layout::RustFFI::layout_arena_paint_push_bytes(description_sink, reinterpret_cast<u8 const*>(description.characters()), description.length()); },
         .gain_map_size = [](void*, void const* image_frame, Gfx::IntSize* size) {
             auto const* gain_map = static_cast<Gfx::DecodedImageFrame const*>(image_frame)->gain_map();
             if (gain_map && gain_map->metadata.base_hdr_headroom < gain_map->metadata.alternate_hdr_headroom)
@@ -260,20 +248,6 @@ OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document
     return { .structural_epoch = structural_epoch, .owners = move(context.owners) };
 }
 
-Utf16String display_list_dump_changes(Optional<StringView> previous_jsonl, StringView jsonl)
-{
-    Utf16String changes;
-    Layout::RustFFI::painting_dump_changes(
-        previous_jsonl.has_value() ? reinterpret_cast<u8 const*>(previous_jsonl->characters_without_null_termination()) : nullptr,
-        previous_jsonl.has_value() ? previous_jsonl->length() : 0,
-        previous_jsonl.has_value(),
-        reinterpret_cast<u8 const*>(jsonl.characters_without_null_termination()),
-        jsonl.length(),
-        &changes,
-        [](void* context, u8 const* bytes, size_t byte_count) { *static_cast<Utf16String*>(context) = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); });
-    return changes;
-}
-
 static void append_bytes_to_string_builder(void* context, u8 const* bytes, size_t byte_count)
 {
     static_cast<StringBuilder*>(context)->append(StringView { bytes, byte_count });
@@ -289,7 +263,7 @@ void dump_stacking_context_tree(Layout::BegunRead const& read, StringBuilder& bu
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->builder.append(StringView { bytes, byte_count }); },
     };
     Layout::RustFFI::render_state_dump_stacking_context_tree(
-        &document, document_host(document), &read, viewport_row_slot(read, document), callbacks);
+        &document, document_host(document), &read, callbacks);
 }
 
 static void push_bytes_to_dump_sink(void* sink, ReadonlyBytes bytes)
@@ -310,7 +284,7 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
         .document = static_cast<DOM::Node*>(&const_cast<DOM::Document&>(root.document())),
         .navigable_container_content_document = [](void* document, Layout::RustFFI::FfiNodeIdentity node, void* url_sink) -> Layout::RustFFI::FfiNestedLayoutRoot {
             auto const* container = as_if<HTML::NavigableContainer>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
-            auto const* content_document = container ? container->content_document_without_origin_check() : nullptr;
+            auto const* content_document = container ? HTML::content_document_without_origin_check(*container) : nullptr;
             if (!content_document)
                 return { .has_document = false, .layout_root = nullptr };
             auto serialized_url = content_document->url().serialize();
@@ -322,7 +296,7 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
             auto const* image_element = as_if<HTML::HTMLImageElement>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
             if (!image_element)
                 return nullptr;
-            auto svg_image_data = image_element->decoded_image_data();
+            auto svg_image_data = HTML::shown_image_data_of(*image_element);
             if (!svg_image_data || !svg_image_data->is_vector())
                 return nullptr;
             // The image's tree is the dump's own read of its document's render state.
@@ -375,25 +349,6 @@ static Layout::RustFFI::FfiRecordingPublishCallbacks recording_publish_callbacks
     };
 }
 
-// The platform default font at an overlay label's CSS size and at that size in device pixels, kept alive for the
-// recording call.
-struct OverlayLabelFonts {
-    RefPtr<Gfx::Font> css_font;
-    RefPtr<Gfx::Font> device_font;
-
-    Layout::RustFFI::FfiOverlayLabelFonts ffi() const { return { .css_font = css_font.ptr(), .device_font = device_font.ptr() }; }
-};
-
-static OverlayLabelFonts overlay_label_fonts(float css_size, double device_pixels_per_css_pixel)
-{
-    OverlayLabelFonts fonts {
-        .css_font = Platform::FontPlugin::the().default_font(css_size),
-        .device_font = Platform::FontPlugin::the().default_font(css_size * static_cast<float>(device_pixels_per_css_pixel)),
-    };
-    VERIFY(fonts.css_font && fonts.device_font);
-    return fonts;
-}
-
 }
 
 // The time of the document's timeline its rendering update sampled the animations at: the frames sampled after the
@@ -416,10 +371,8 @@ void commit_unrecorded_frame(Layout::BegunRead const& read, DOM::Document& docum
 struct RecordingInputsStorage {
     Layout::RustFFI::FfiRecordingInputs inputs {};
     Vector<Layout::RustFFI::FfiGridOverlayInput> grid_overlays;
-    OverlayLabelFonts grid_label_fonts;
     Vector<Layout::RustFFI::FfiFlexOverlayInput> flex_overlays;
     ByteString inspector_highlight_label_text;
-    OverlayLabelFonts inspector_label_fonts;
 };
 
 static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::BegunRead const& read, DOM::Document& document, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode cache_mode, HTML::PaintConfig const& config, InspectorOverlayInputs const& overlay_inputs)
@@ -429,11 +382,12 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     auto device_viewport_rect = navigable_of_document ? navigable_of_document->present_viewport_rect() : Gfx::IntRect {};
     auto has_root_blocking_wheel_event_listener = Painting::has_root_blocking_wheel_event_listener(document);
     auto& inputs = storage.inputs;
-    inputs.find_in_page_dim_opacity = document.page().find_in_page_dim_opacity(document);
+    auto find_in_page_dim = document.page().find_in_page_dim(document);
+    inputs.find_in_page_dim_opacity = find_in_page_dim.opacity;
     // The page counts as dimmed until the fade timer has ended the fade, because that is when the matches of an ended
     // find are cleared. Before then they would be painted as ordinary highlights.
-    inputs.dims_page_for_find_in_page = document.page().is_dimmed_for_find_in_page(document) || document.page().is_fading_find_in_page_dim(document);
-    inputs.find_in_page_current_match_scale = document.page().find_in_page_current_match_scale(document);
+    inputs.dims_page_for_find_in_page = find_in_page_dim.is_dimmed || find_in_page_dim.is_fading;
+    inputs.find_in_page_current_match_scale = find_in_page_dim.current_match_scale;
     auto mark_color_scheme = document.page().preferred_color_scheme();
     inputs.mark_color = CSS::SystemColor::mark(mark_color_scheme);
     inputs.mark_text_color = CSS::SystemColor::mark_text(mark_color_scheme);
@@ -445,17 +399,11 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.tooltip_text_color = overlay_inputs.tooltip_text_color;
     inputs.tooltip_border_color = overlay_inputs.tooltip_border_color;
     auto& ffi_grid_overlays = storage.grid_overlays;
-    auto& grid_label_fonts = storage.grid_label_fonts;
-    if (!overlay_inputs.grid_highlights.is_empty()) {
-        grid_label_fonts = overlay_label_fonts(10.0f, device_pixels_per_css_pixel);
-        inputs.grid_label_fonts = grid_label_fonts.ffi();
-    }
     for (auto const& highlight : overlay_inputs.grid_highlights) {
         ffi_grid_overlays.append({
             .paintable = committed_row_slot(*highlight.layout_node),
             .color = highlight.options.color,
             .label_foreground_color = highlight.options.color.with_alpha(235).suggested_foreground_color(),
-            .label_css_pixel_size = grid_label_fonts.css_font->pixel_size(),
             .show_area_names = highlight.options.show_area_names,
             .show_line_numbers = highlight.options.show_line_numbers,
             .show_track_sizes = highlight.options.show_track_sizes,
@@ -475,7 +423,6 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.flex_overlay_count = ffi_flex_overlays.size();
     inputs.caret_debug_rect = overlay_inputs.caret_debug_rect;
     auto& inspector_highlight_label_text = storage.inspector_highlight_label_text;
-    auto& inspector_label_fonts = storage.inspector_label_fonts;
     if (overlay_inputs.highlighted_layout_node) {
         auto const& layout_node = *overlay_inputs.highlighted_layout_node;
         auto border_rect = absolute_border_box_rect(layout_node);
@@ -484,9 +431,7 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
             static_cast<StringBuilder*>(sink)->append(StringView { bytes, length });
         });
         inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", description.string_view(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
-        inspector_label_fonts = overlay_label_fonts(12.0f, device_pixels_per_css_pixel);
         inputs.inspector_highlight_label = {
-            .fonts = inspector_label_fonts.ffi(),
             .text = inspector_highlight_label_text.bytes().data(),
             .text_byte_count = inspector_highlight_label_text.length(),
         };
@@ -552,7 +497,7 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
             }
         } else if (document.navigable()->parent()) {
             // NB: The container of a local root lives in another process, which replicates its used color scheme.
-            opaque_canvas = document.navigable()->container_state().used_color_scheme != color_scheme;
+            opaque_canvas = document.navigable()->container_state().element.used_color_scheme != color_scheme;
         }
         inputs.canvas_fill_rect = config.canvas_fill_rect;
         inputs.canvas_color = CSS::SystemColor::canvas(color_scheme);

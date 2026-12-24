@@ -7,11 +7,19 @@
 //! The attribute change steps of the input element, and its type change steps.
 //! https://html.spec.whatwg.org/multipage/input.html
 //!
-//! The style and the image of the element stay in C++, which the steps here reach through hooks::input_step() and
-//! hooks::input_type_changed(), and the steps that change what it shows are in html/input_shadow_tree.rs.
+//! The style of the element stays in C++, which the steps here reach through hooks::input_step(), and the steps that
+//! change what it shows are in html/input_shadow_tree.rs.
 
 use ak::Utf16StringUnits;
 
+use crate::css::element_states::element_matches_state;
+use crate::css::element_states::indicates_focus;
+use crate::css::state_invalidation::invalidate_after_default_state_change;
+use crate::css::state_invalidation::invalidate_after_read_write_state_change;
+use crate::css::state_invalidation::record_current_state;
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ElementCore;
@@ -27,16 +35,29 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::hooks;
 use crate::dom::hooks::InputStep;
+use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
+use crate::dom::layout_invalidation::LayoutUpdateReason;
+use crate::dom::layout_invalidation::set_needs_layout_tree_update;
+use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::html::attr_associated::ReflectedElementAttribute;
+use crate::html::attr_associated::ReflectedTarget;
 use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::color_well;
+use crate::html::data_list_suggestions::close_data_list_suggestions;
 use crate::html::date_time_fields;
+use crate::html::focus::focused_area;
+use crate::html::form::default_button_state_maybe_changed;
+use crate::html::form_owner::form_owner;
+use crate::html::form_owner::submit_button_state_changed;
+use crate::html::image_button;
 use crate::html::input_shadow_tree;
+use crate::html::input_state::INPUT_FACT_CHECKED_APPLIES;
 use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
+use crate::html::input_state::INPUT_FACT_IS_SUBMIT_BUTTON;
 use crate::html::input_state::INPUT_FACT_SELECTION_APPLIES;
 use crate::html::input_state::INPUT_FACT_VALUE_MODE_DEFAULT;
 use crate::html::input_state::INPUT_FACT_VALUE_MODE_DEFAULT_ON;
@@ -46,7 +67,6 @@ use crate::html::input_state::facts;
 use crate::html::input_state::sanitize_value;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::radio_button_group;
 use crate::html::text_control::INPUT_DIRTY_CHECKEDNESS;
@@ -97,7 +117,7 @@ fn parse_type_attribute(value: Option<Utf16StringUnits<'_>>) -> u8 {
         //               comparison.
         let length = value.len();
         for (state, keyword) in TYPE_KEYWORDS.iter().enumerate() {
-            if keyword.len() == length && equals_ignoring_case(value, keyword) {
+            if keyword.len() == length && value.eq_ignore_ascii_case(keyword) {
                 return u8::try_from(state).expect("there are fewer than 256 states");
             }
         }
@@ -134,7 +154,20 @@ pub(crate) fn repeated_type_attribute(input: &ElementCore) -> Option<u8> {
     {
         return None;
     }
-    let state = parse_type_attribute(Some(last.value().units()));
+    initial_type(last.value().units())
+}
+
+/// With no earlier value or checked attribute there is nothing to copy back on a type change.
+/// Only the fragment parser leaves later attributes to reset, see type_attribute_changed().
+pub(crate) fn initial_parser_type(input: NodeRef, value: Utf16StringUnits<'_>) -> Option<u8> {
+    if !text_control_core(&input).has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES) {
+        return None;
+    }
+    initial_type(value)
+}
+
+fn initial_type(value: Utf16StringUnits<'_>) -> Option<u8> {
+    let state = parse_type_attribute(Some(value));
     matches!(state, INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_CHECKBOX).then_some(state)
 }
 
@@ -164,7 +197,12 @@ pub(crate) fn attribute_change_steps(
     // 1. If localName is not attr or namespace is not null, then return.
     // 2. Set element's explicitly set attr-element to null.
     if local_name == b"popovertarget" {
-        clear_explicitly_set_attr_element(main_thread, input, ReflectedElementAttribute::PopoverTarget);
+        clear_explicitly_set_attr_element(
+            main_thread,
+            input,
+            ReflectedTarget::Element,
+            ReflectedElementAttribute::PopoverTarget,
+        );
         return;
     }
 
@@ -200,13 +238,8 @@ pub(crate) fn attribute_change_steps(
             }
             type_attribute_changed(main_thread, input, type_state(input), new_type_state);
 
-            // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):the-input-element-4
-            // the input element's type attribute is changed back to the Image Button state, and the src attribute is
-            // present, and its value has changed since the last time the type attribute was in the Image Button state
-            if type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON
-                && input_has_attribute(main_thread, input, ak::fly_string_raw!("src"))
-            {
-                hooks::input_step(main_thread, input, InputStep::HandleSrcAttribute, true);
+            if type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON {
+                image_button::type_attribute_changed_to_image_button(main_thread, input);
             }
         }
         b"value" => {
@@ -218,7 +251,7 @@ pub(crate) fn attribute_change_steps(
             }
         }
         b"disabled" | b"readonly" | b"hidden" => {
-            hooks::input_step(main_thread, input, InputStep::CloseDataListSuggestions, false);
+            close_data_list_suggestions(main_thread, input);
         }
         b"list" => {
             input_shadow_tree::suggestions_source_element_did_change(main_thread, input);
@@ -242,7 +275,7 @@ pub(crate) fn attribute_change_steps(
             input_shadow_tree::placeholder_attribute_changed(main_thread, input);
         }
         b"src" => {
-            hooks::input_step(main_thread, input, InputStep::HandleSrcAttribute, false);
+            image_button::src_attribute_changed(main_thread, input);
         }
         b"alt" | b"title" => {
             if type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON {
@@ -270,11 +303,10 @@ pub(crate) fn attribute_change_steps(
         b"min" | b"max" | b"step" => {
             may_change_validity = true;
             if type_state(input) == INPUT_TYPE_STATE_NUMBER && value_changed {
-                hooks::input_step(
+                set_needs_layout_update(
                     main_thread,
                     input,
-                    InputStep::DefaultPreferredSizeAttributeChanged,
-                    false,
+                    LayoutUpdateReason::DefaultPreferredSizeAttributeChange,
                 );
             }
             if type_state(input) == INPUT_TYPE_STATE_RANGE {
@@ -291,11 +323,10 @@ pub(crate) fn attribute_change_steps(
             // size feeds the element's default preferred width, which reaches layout only
             // through the replaced-content facts; nothing else schedules a relayout.
             if value_changed {
-                hooks::input_step(
+                set_needs_layout_update(
                     main_thread,
                     input,
-                    InputStep::DefaultPreferredSizeAttributeChanged,
-                    false,
+                    LayoutUpdateReason::DefaultPreferredSizeAttributeChange,
                 );
             }
         }
@@ -388,6 +419,80 @@ fn run_attribute_change_steps_left_to_reset(main_thread: &mut MainThread<'_>, in
     }
 }
 
+/// Sets the type attribute state of `input` to `new_state`, and has its style, its box, its radio button group and its
+/// form owner follow.
+fn update_rendering_and_behavior_to_type_state(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    old_state: u8,
+    new_state: u8,
+) {
+    close_data_list_suggestions(main_thread, input);
+
+    // NB: A focused input changing type can change whether it is sensitive, such as a password field.
+    let focused_area = focused_area(input.document());
+    if focused_area == Some(input) {
+        hooks::input_step(main_thread, input, InputStep::InputMethodContextChanged, false);
+    }
+
+    // OPTIMIZATION: An element that cannot record a state change, such as one that is not connected, has no use for
+    //               the states it matched before the change, nor for the ones it matches after it. Only a form owner,
+    //               which restyles its default button as well, takes the :default state the element had.
+    let form = form_owner(input);
+    let can_record_state_changes = hooks::input_step(main_thread, input, InputStep::CanRecordStateChanges, false);
+    let was_default =
+        (can_record_state_changes || form.is_some()) && element_matches_state(main_thread, input, StateFact::Default);
+    let was_read_write = can_record_state_changes && element_matches_state(main_thread, input, StateFact::ReadWrite);
+
+    let changed_facts = facts(old_state) ^ facts(new_state);
+    if can_record_state_changes && changed_facts & INPUT_FACT_CHECKED_APPLIES != 0 {
+        record_current_state(main_thread, input, FfiStateFact::Checked);
+        record_current_state(main_thread, input, FfiStateFact::Unchecked);
+    }
+
+    input
+        .element_core()
+        .expect("an input element is an element")
+        .set_class_state(new_state);
+    // NB: Which box the element gets depends on its state.
+    set_needs_layout_tree_update(main_thread, input, LayoutTreeUpdateReason::StyleChange);
+    // NB: Only the Image Button state maps align, border, width, height, hspace and vspace to hints, so entering or
+    //     leaving it changes the element's hints without any attribute changing.
+    let presentational_hints_changed =
+        (old_state == INPUT_TYPE_STATE_IMAGE_BUTTON) != (new_state == INPUT_TYPE_STATE_IMAGE_BUTTON);
+    hooks::input_step(
+        main_thread,
+        input,
+        InputStep::TypeStateChanged,
+        presentational_hints_changed,
+    );
+
+    radio_button_group::update_radio_button_group_registration_if_needed(main_thread, input);
+
+    if let Some(form) = form
+        && (facts(old_state) | facts(new_state)) & INPUT_FACT_IS_SUBMIT_BUTTON != 0
+    {
+        submit_button_state_changed(main_thread, input);
+        default_button_state_maybe_changed(main_thread, form, Some(input), was_default);
+    } else if can_record_state_changes {
+        invalidate_after_default_state_change(main_thread, input, was_default);
+    }
+    if can_record_state_changes {
+        invalidate_after_read_write_state_change(main_thread, input, was_read_write);
+    }
+    // NB: Only the element and the elements in its shadow tree can stop or start supporting keyboard input here, and
+    //     none of them can record a state change while the element is not connected.
+    if input.is_connected()
+        && let Some(focused_element) = focused_area.filter(|area| area.is_element())
+    {
+        record_element_state_changed(
+            focused_element,
+            FfiStateFact::FocusVisible,
+            indicates_focus(focused_element),
+        );
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#input-type-change
 fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_state: u8, new_state: u8) {
     // NB: The steps below apply when the type attribute changes state. Re-setting the attribute to a value that
@@ -412,7 +517,14 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
         && new_facts & (INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_VALUE_MODE_DEFAULT_ON) != 0
     {
         let local_name = ak::fly_string!("value");
-        set_an_attribute_value(main_thread, input, local_name.raw_identity(), core.value(), 0, 0);
+        set_an_attribute_value(
+            main_thread,
+            input,
+            BorrowedString::of(&local_name),
+            core.value(),
+            None,
+            None,
+        );
     }
     // 2. Otherwise, if the previous state of the element's type attribute put the value IDL attribute in any mode other
     //    than the value mode, and the new state of the element's type attribute puts the value IDL attribute in the value
@@ -444,18 +556,26 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
         return;
     }
 
-    // NB: C++ sets the state, as it reads what the element matched in the old state first.
-    let should_materialize_shadow_tree = hooks::input_type_changed(main_thread, input, new_state);
+    update_rendering_and_behavior_to_type_state(main_thread, input, old_state, new_state);
+    let should_materialize_shadow_tree = input.shadow_root().is_some()
+        || hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false);
+    image_button::update_image_client(input);
     input_shadow_tree::type_changed(main_thread, input, old_state, should_materialize_shadow_tree);
 
     // 5. Signal a type change for the element. (The Radio Button state uses this, in particular.)
     radio_button_group::signal_a_type_change(main_thread, input);
 
     // 6. Invoke the value sanitization algorithm, if one is defined for the type attribute's new state.
-    let unsanitized_value = core.replace_value(ak::Utf16String::default());
-    let value = sanitize_value(main_thread, input, unsanitized_value.clone());
-    let value_changed = value != unsanitized_value;
-    core.replace_value(value);
+    // Only the value mode has sanitization algorithms. Leave the stored value in place for the other modes.
+    let value_changed = if facts(type_state(input)) & INPUT_FACT_VALUE_MODE_VALUE != 0 {
+        let unsanitized_value = core.replace_value(ak::Utf16String::default());
+        let value = sanitize_value(main_thread, input, unsanitized_value.clone());
+        let changed = value != unsanitized_value;
+        core.replace_value(value);
+        changed
+    } else {
+        false
+    };
     // NB: The text node of the editor, made again with the shadow tree above, holds the value from before it was
     //     sanitized. The text node of the button states holds their label instead, and is the only other one.
     if !matches!(

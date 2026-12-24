@@ -6,13 +6,10 @@
 
 #pragma once
 
-#include <AK/HashMap.h>
-#include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
-#include <LibGC/RootVector.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -36,20 +33,16 @@ public:
     URL::Origin const& origin() const;
 
     GC::Ref<WindowProxy> window() const;
-    GC::Ref<WindowProxy> self() const;
     GC::Ref<Location> location();
     bool closed() const;
-    GC::Ref<WindowProxy> frames() const;
     u32 length();
     GC::Ptr<WindowProxy const> top() const;
     GC::Ptr<WindowProxy> opener() const;
     GC::Ptr<WindowProxy const> parent() const;
     void close();
     void focus();
-    void blur();
 
     Vector<GC::Root<Navigable>> document_tree_child_navigables();
-    GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> document_tree_child_navigable_target_name_property_set();
 
 private:
     explicit RemoteWindow(RemoteNavigable&);

@@ -145,10 +145,9 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> bitmap_of(VideoFrameView const& frame)
     return bitmap;
 }
 
-Optional<RetainedVideoFrame> RetainedVideoFrame::adopt(LadybirdMediaRustVideoFrame const* frame)
+RetainedVideoFrame RetainedVideoFrame::retain(LadybirdMediaRustVideoFrame const* frame)
 {
-    if (!frame)
-        return {};
+    ladybird_media_rust_video_frame_retain(frame);
     return RetainedVideoFrame { frame };
 }
 
@@ -194,12 +193,6 @@ RetainedVideoFrame::~RetainedVideoFrame()
 {
     if (m_frame)
         ladybird_media_rust_video_frame_release(m_frame);
-}
-
-LadybirdMediaRustVideoFrame const* RetainedVideoFrame::retained_for_rust() const
-{
-    ladybird_media_rust_video_frame_retain(m_frame);
-    return m_frame;
 }
 
 }

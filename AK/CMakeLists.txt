@@ -1,4 +1,5 @@
 set(SOURCES
+    AllocationTrace.cpp
     Assertions.cpp
     Base64.cpp
     ByteString.cpp
@@ -101,19 +102,42 @@ configure_file(Backtrace.h.in Backtrace.h @ONLY)
 
 target_link_libraries(AK PRIVATE FastFloat::fast_float simdutf::simdutf zmij::zmij)
 
-set(MIMALLOC_VISIBILITY PRIVATE)
-if (NOT BUILD_SHARED_LIBS)
-    set(MIMALLOC_VISIBILITY PUBLIC)
+if (ENABLE_ALLOCATION_TRACING)
+    if (NOT UNIX OR ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER)
+        message(FATAL_ERROR "Allocation tracing requires a POSIX build without address, memory or thread sanitizers")
+    endif()
+    target_compile_definitions(AK PRIVATE ENABLE_ALLOCATION_TRACING)
 endif()
-target_link_libraries(AK ${MIMALLOC_VISIBILITY} mimalloc)
+
+if (ENABLE_LADYBIRD_ALLOCATOR)
+    import_rust_crate(
+        MANIFEST_PATH ../Libraries/LibAllocator/FFI/Cargo.toml
+        CRATE_NAME allocator_ffi
+        NO_AK
+        FEATURES native-heap
+    )
+    target_link_libraries(AK PRIVATE "$<BUILD_INTERFACE:allocator_ffi>")
+    if (NOT BUILD_SHARED_LIBS)
+        # Imported Cargo targets cannot be exported. Static AK consumers
+        # need the archive and its platform link requirements.
+        install(FILES "$<TARGET_FILE:allocator_ffi>" DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT Lagom_Development)
+        get_target_property(allocator_archive allocator_ffi IMPORTED_LOCATION)
+        get_filename_component(allocator_filename "${allocator_archive}" NAME)
+        get_property(allocator_libraries TARGET allocator_ffi PROPERTY INTERFACE_LINK_LIBRARIES)
+        get_property(allocator_options TARGET allocator_ffi PROPERTY INTERFACE_LINK_OPTIONS)
+        set(allocator_libdir "${CMAKE_INSTALL_LIBDIR}")
+        if (NOT IS_ABSOLUTE "${allocator_libdir}")
+            set(allocator_libdir "$<INSTALL_PREFIX>/${allocator_libdir}")
+        endif()
+        target_link_libraries(AK INTERFACE "$<INSTALL_INTERFACE:${allocator_libdir}/${allocator_filename};${allocator_libraries}>")
+        target_link_options(AK INTERFACE "$<INSTALL_INTERFACE:${allocator_options}>")
+    endif()
+    target_compile_definitions(AK PUBLIC ENABLE_LADYBIRD_ALLOCATOR)
+endif()
 
 # FIXME: Make this generic for all imported shared library dependencies and apply globally
 if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
     install(IMPORTED_RUNTIME_ARTIFACTS simdutf::simdutf
-            LIBRARY COMPONENT Lagom_Runtime NAMELINK_COMPONENT Lagom_Development
-            FRAMEWORK COMPONENT Lagom_Runtime
-    )
-    install(IMPORTED_RUNTIME_ARTIFACTS mimalloc
             LIBRARY COMPONENT Lagom_Runtime NAMELINK_COMPONENT Lagom_Development
             FRAMEWORK COMPONENT Lagom_Runtime
     )
@@ -156,3 +180,7 @@ if (ENABLE_INSTALL_HEADERS)
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/AK"
     )
 endif()
+
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME ak IN libhttp_rust)
+test_rust_crate(MANIFEST_PATH ../Libraries/LibAllocator/FFI/Cargo.toml CRATE_NAME allocator_ffi)
+test_rust_crate(MANIFEST_PATH ../Libraries/LibAllocator/Cargo.toml CRATE_NAME liballocator IN allocation_replay)

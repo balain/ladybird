@@ -36,17 +36,10 @@ static StyleResourceContext style_resource_context(RuleOrDeclaration css_rule_or
     RefPtr<StyleSheetState> sheet;
 
     // 2. If cssRuleOrDeclaration is a CSS declaration block whose parent CSS rule is not null, set cssRuleOrDeclaration to cssRuleOrDeclaration’s parent CSS rule.
-    if (auto* block = css_rule_or_declaration.value.get_pointer<RuleOrDeclaration::StyleDeclaration>()) {
-        if (block->parent_rule)
-            css_rule_or_declaration.value = RuleOrDeclaration::Rule { block->parent_rule->parent_style_sheet() };
-    }
+    // NB: Callers name the parent style sheet of the rule that a declaration block is in.
 
     // 3. If cssRuleOrDeclaration is a CSS rule, set sheet to cssRuleOrDeclaration’s parent style sheet.
-    if (auto* rule = css_rule_or_declaration.value.get_pointer<RuleOrDeclaration::Rule>()) {
-        if (rule->parent_style_sheet) {
-            sheet = rule->parent_style_sheet;
-        }
-    }
+    sheet = css_rule_or_declaration.value.parent_style_sheet;
 
     // 4. If sheet is not null:
     if (sheet) {
@@ -210,6 +203,29 @@ extern "C" HTML::SharedResourceRequest* web_css_fetch_style_image(DOM::Document&
     auto request = fetch_an_external_image_for_a_stylesheet(request_url, rule_or_declaration, document);
     VERIFY(request);
     return request.ptr();
+}
+
+// Declared in Bindings/Rust/src/css/font_loader.rs and font_computer.rs.
+extern "C" {
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject&, StyleSheetState const*, StyleValueFFI::StyleValueData const& source, GC::Cell& steps);
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const&);
+}
+
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject& environment, StyleSheetState const* sheet, StyleValueFFI::StyleValueData const& source, GC::Cell& steps)
+{
+    auto const& font_source = *source.font_source._0;
+    RuleOrDeclaration rule_or_declaration {
+        .environment_settings_object = environment,
+        .value = RuleOrDeclaration::Rule { const_cast<StyleSheetState*>(sheet) },
+        .style_resource_base_url = {},
+        .parent_style_sheet_origin_clean = {},
+    };
+    return fetch_a_style_resource(url_from_rust_data(font_source.url, font_source.url_type, font_source.url_modifiers), rule_or_declaration, Fetch::Infrastructure::Request::Destination::Font, CorsMode::Cors, Fetch::Fetching::create_process_response_consume_body(steps)).ptr();
+}
+
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const& sheet)
+{
+    return to_underlying(sheet.fetched_referrer_policy().value_or(ReferrerPolicy::ReferrerPolicy::EmptyString));
 }
 
 // https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value

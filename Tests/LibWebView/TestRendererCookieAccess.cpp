@@ -50,6 +50,8 @@ public:
         browser_options.headless_mode = WebView::HeadlessMode::Test;
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         web_content_options.is_test_mode = WebView::IsTestMode::No;
+        // Test results must not depend on the machine's GPU, which only test mode sees to by itself.
+        web_content_options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
     }
 };
 
@@ -154,14 +156,13 @@ TEST_CASE(renderer_cookie_access)
 
     // A blob URL entry has the origin of the environment that added it, and only that origin revokes it.
     auto& blob_url_store = *view->page().client().session().blob_url_store;
-    auto victim_blob_url = "blob:https://victim.example/entry"_utf16;
-    auto forged_blob_url = "blob:https://victim.example/forged"_utf16;
     Web::FileAPI::SerializedBlobURLEntry victim_entry { .object = Web::FileAPI::SerializedBlobURLEntry::MediaSource {}, .origin = victim_url.origin(), .environment_policy_container = {} };
-    blob_url_store.add_entry(victim_blob_url, victim_entry, WeakPtr<WebView::WebContentClient> {});
+    auto victim_blob_url = blob_url_store.add_an_entry(victim_entry, victim_url.origin(), WeakPtr<WebView::WebContentClient> {}).url;
     for (auto const& environment_id : { Web::HTML::EnvironmentId::generate(), page_environment_id }) {
-        stub.did_add_blob_url_entry(page_id, environment_id, forged_blob_url, victim_entry);
-        auto forged_entry = blob_url_store.resolve(forged_blob_url, {});
-        VERIFY(!forged_entry.has_value() || !forged_entry->origin.is_same_origin(victim_url.origin()));
+        if (auto forged_blob_url = stub.did_add_blob_url_entry(page_id, environment_id, victim_entry).url(); forged_blob_url.has_value()) {
+            auto forged_entry = blob_url_store.resolve(*forged_blob_url, {});
+            VERIFY(forged_entry.has_value() && !forged_entry->origin.is_same_origin(victim_url.origin()));
+        }
         stub.did_remove_blob_url_entries(page_id, environment_id, { victim_blob_url });
         VERIFY(blob_url_store.resolve(victim_blob_url, {}).has_value());
     }
@@ -194,7 +195,11 @@ TEST_CASE(renderer_cookie_access)
         VERIFY(!stub.did_request_named_cookie(victim_url, "session"_string).cookie().has_value());
     });
     expect_rejected("deleting all cookies of a URL"sv, [&](auto& stub, auto page_id) {
-        stub.did_request_delete_all_cookies(page_id, 0, victim_url);
+        auto transport = MUST(IPC::Transport::create_paired());
+        auto request = make<Messages::WebContentClient::DidRequestDeleteAllCookies>(page_id, victim_url);
+        request->set_request_id(1);
+        request->set_reply_poster(IPC::ThreadSafeMessagePoster::create(*transport.local));
+        VERIFY(!MUST(stub.handle(move(request))));
     });
     expect_rejected("updating a cookie by its identity"sv, [&](auto& stub, auto) {
         auto cookie = cookie_jar.get_all_cookies_webdriver(victim_url).first();
@@ -204,7 +209,7 @@ TEST_CASE(renderer_cookie_access)
 
     auto victim_site = URL::Site::serialize_for_partitioning(victim_url.origin()).release_value();
     expect_rejected("creating a RequestServer client for an unauthorized site"sv, [&](auto& stub, auto) {
-        VERIFY(!stub.did_lose_request_server_connection(victim_site).handle().has_value());
+        VERIFY(!stub.did_lose_request_server_connection(victim_site).end().has_value());
     });
 
     // No renderer may create a RequestServer client of a navigation's destination site, not even the one running it.
@@ -228,14 +233,35 @@ TEST_CASE(renderer_cookie_access)
         .page = &navigation_view->page(),
     });
     expect_rejected("using another renderer's navigation to create a RequestServer client"sv, [&](auto& stub, auto) {
-        VERIFY(!stub.did_lose_request_server_connection(victim_site).handle().has_value());
+        VERIFY(!stub.did_lose_request_server_connection(victim_site).end().has_value());
     });
-    VERIFY(navigation_stub.did_lose_request_server_connection({}).handle().has_value());
+    VERIFY(navigation_stub.did_lose_request_server_connection({}).end().has_value());
     Optional<WebView::ViewImplementation::WebContentCrashReason> crash_reason;
     navigation_view->on_web_content_crashed = [&](auto reason) { crash_reason = reason; };
-    VERIFY(!navigation_stub.did_lose_request_server_connection(victim_site).handle().has_value());
+    VERIFY(!navigation_stub.did_lose_request_server_connection(victim_site).end().has_value());
     Core::EventLoop::current().spin_until([&]() { return crash_reason.has_value(); });
     VERIFY(crash_reason == WebView::ViewImplementation::WebContentCrashReason::RejectedIPC);
 
     outln("PASS: renderers cannot read, store or update cookies the way HTTP responses and WebDriver do, nor reach another origin's cookies or blob URL entries");
+}
+
+TEST_CASE(cookie_access_ignores_claimed_blob_url_entries)
+{
+    Test::HeadlessTestEnvironment environment { "TestRendererCookieAccessBlobURLs"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+
+    auto origin = URL::Parser::basic_parse("https://a.example/"sv)->origin();
+    WebView::CanonicalWorkerEnvironmentSettingsObject settings {
+        { .origin = origin, .creation_url = URL::Parser::basic_parse("https://a.example/worker.js"sv).release_value(), .top_level_origin = origin, .has_cross_site_ancestor = false, .is_secure_context = true, .is_part_of_the_browser = false, .site_for_cookies = origin },
+        Web::HTML::EnvironmentId::generate(),
+    };
+    auto blob_url_claiming_origin = [&](StringView url) {
+        auto blob_url = URL::Parser::basic_parse(url).release_value();
+        blob_url.set_blob_url_entry(URL::BlobURLEntry { .object = URL::BlobURLEntry::MediaSource {}, .environment = { .origin = origin } });
+        return blob_url;
+    };
+
+    EXPECT(settings.may_use_cookies_of(blob_url_claiming_origin("blob:https://a.example/0e2c6c0e-4c55-4c1b-9a43-6c8d0f1c5e2b"sv)));
+    EXPECT(!settings.may_use_cookies_of(blob_url_claiming_origin("blob:https://victim.example/0e2c6c0e-4c55-4c1b-9a43-6c8d0f1c5e2b"sv)));
 }

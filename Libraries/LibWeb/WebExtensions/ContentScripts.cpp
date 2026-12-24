@@ -50,6 +50,7 @@ struct DocumentContentScripts {
 };
 
 struct PendingInjection {
+    u64 id { 0 };
     ContentInjection injection;
     ContentInjectionCallback callback;
 };
@@ -189,7 +190,11 @@ static GC::Ptr<HTML::ClassicScript> create_script(DOM::Document& document, Strin
     //     in the document do not run.
     if (!create_content_script_context(document, extension_uuid, extension_load_serial, api_bootstrap_json, *world_realm))
         return {};
-    return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    // NB: All code that is not of a file has the URL of the extension, so the cache could only keep one such script.
+    if (base_url.serialize_path() == "/"sv)
+        return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    // OPTIMIZATION: The files of an extension run in every document that they match, so they are compiled once.
+    return HTML::ClassicScript::create_cached(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), Utf16String::formatted("extension {}", extension_uuid), *world_realm);
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/user_scripts
@@ -342,7 +347,7 @@ static bool time_came(DOM::Document const& document, ContentInjectionTime time, 
     VERIFY_NOT_REACHED();
 }
 
-void inject_content(DOM::Document& document, ContentInjection injection, ContentInjectionCallback callback)
+void inject_content(DOM::Document& document, u64 injection_id, ContentInjection injection, ContentInjectionCallback callback)
 {
     // NB: The injections of a document that went away or became inactive before their time came do nothing.
     Vector<PendingInjection> abandoned;
@@ -365,17 +370,25 @@ void inject_content(DOM::Document& document, ContentInjection injection, Content
         return;
     }
     auto& entry = pending_injections().ensure(document.id(), [&] { return DocumentInjections { document, {} }; });
-    entry.injections.append({ move(injection), move(callback) });
+    entry.injections.append({ injection_id, move(injection), move(callback) });
     if (entry.injections.size() == 1 && rust_html_the_end_has_dispatched_dom_content_loaded(document))
         queue_idle_content_scripts(document);
 }
 
-void cancel_injections(String const& extension_uuid, u64 extension_load_serial)
+void cancel_declared_content_scripts(u64 extension_load_serial)
+{
+    documents().remove_all_matching([&](auto const&, auto& entry) {
+        entry.scripts.remove_all_matching([&](auto const& scripts) {
+            return scripts.extension_load_serial == extension_load_serial;
+        });
+        return entry.scripts.is_empty();
+    });
+}
+
+void cancel_injection(u64 injection_id)
 {
     pending_injections().remove_all_matching([&](auto const&, auto& entry) {
-        entry.injections.remove_all_matching([&](auto const& pending) {
-            return pending.injection.extension_uuid == extension_uuid && pending.injection.extension_load_serial == extension_load_serial;
-        });
+        entry.injections.remove_all_matching([&](auto const& pending) { return pending.id == injection_id; });
         return entry.injections.is_empty();
     });
 }

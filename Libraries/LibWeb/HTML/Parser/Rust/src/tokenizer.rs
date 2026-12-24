@@ -241,6 +241,7 @@ pub struct HtmlTokenizer {
     has_emitted_eof: bool,
     aborted: bool,
     insertion_point: Option<usize>,
+    inserted_input_end: usize,
     old_insertion_points: Vec<Option<usize>>,
     input_stream_closed: bool,
     stop_at_insertion_point: bool,
@@ -481,7 +482,7 @@ pub fn decode_character_references(input: &[u16], context: CharacterReferenceCon
     let Some(mut start) = input.iter().position(|&unit| unit == ampersand) else {
         return Cow::Borrowed(input);
     };
-    let mut tokenizer = HtmlTokenizer::new(input.to_vec());
+    let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(input));
     tokenizer.return_state = match context {
         CharacterReferenceContext::Data => State::Data,
         CharacterReferenceContext::Attribute => State::AttributeValueUnquoted,
@@ -532,6 +533,7 @@ impl HtmlTokenizer {
             has_emitted_eof: false,
             aborted: false,
             insertion_point: None,
+            inserted_input_end: 0,
             old_insertion_points: Vec::new(),
             input_stream_closed: true,
             stop_at_insertion_point: false,
@@ -587,6 +589,7 @@ impl HtmlTokenizer {
         if let Some(ip) = self.insertion_point {
             let ip = ip.min(self.input.len());
             self.input.insert(ip, code_units);
+            self.inserted_input_end = self.inserted_input_end.max(ip) + code_units.len();
             self.insertion_point = Some(ip + code_units.len());
             self.forget_speculative_scan_end_before(ip);
             // NB: A line feed inserted right after a carriage return becomes part of its line end.
@@ -602,6 +605,11 @@ impl HtmlTokenizer {
                 }
             }
         }
+    }
+
+    /// A parser-blocking script can leave inserted input to be parsed after document.write() returns.
+    pub fn is_reading_inserted_input(&self) -> bool {
+        self.inserted_input_end != 0 && self.current_offset <= self.inserted_input_end
     }
 
     pub fn unparsed_input(&self) -> Utf16View<'_> {
@@ -639,6 +647,11 @@ impl HtmlTokenizer {
         // Tokens say where they are with offsets into the input.
         if !self.queued_tokens.is_empty() {
             return false;
+        }
+
+        // Nothing reads the input after the end of the file, whatever state the tokenizer stopped in.
+        if self.has_emitted_eof {
+            return true;
         }
 
         // A token that isn't finished has such offsets too, and the states that lead up to one work out where it
@@ -683,7 +696,15 @@ impl HtmlTokenizer {
             known_offset: 0,
             known_position: end_position,
         };
+        // NB: Only the end of the file leaves insertion points past the start of the input that is discarded. They
+        //     are at its end, as all of it is consumed.
+        let consumed = self.current_offset;
+        self.insertion_point = self.insertion_point.map(|offset| offset.saturating_sub(consumed));
+        for old_insertion_point in &mut self.old_insertion_points {
+            *old_insertion_point = old_insertion_point.map(|offset| offset.saturating_sub(consumed));
+        }
         self.input = CodeUnits::default();
+        self.inserted_input_end = 0;
         self.current_offset = 0;
         self.prev_offset = 0;
     }
@@ -3619,7 +3640,7 @@ mod tests {
 
     #[test]
     fn parser_does_not_compact_unresolved_named_character_reference() {
-        let mut tokenizer = HtmlTokenizer::new(code_units("<p a=\"&tw"));
+        let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&code_units("<p a=\"&tw")));
         tokenizer.set_input_stream_closed(false);
 
         assert!(tokenizer.next_token(false, false).is_none());
@@ -3666,7 +3687,7 @@ mod tests {
 
     #[test]
     fn parser_keeps_input_that_an_unfinished_tag_points_into() {
-        let mut tokenizer = HtmlTokenizer::new(code_units("\n\n<div class=\"a\" "));
+        let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&code_units("\n\n<div class=\"a\" ")));
         let tokens = tokens_of_two_chunks(&mut tokenizer, "id=x>");
         let tag = tokens
             .iter()
@@ -3683,7 +3704,7 @@ mod tests {
     #[test]
     fn parser_keeps_input_that_leads_up_to_a_comment() {
         for (first, second) in [("\n<!", "-- x -->"), ("\n<", "? x >")] {
-            let mut tokenizer = HtmlTokenizer::new(code_units(first));
+            let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&code_units(first)));
             let tokens = tokens_of_two_chunks(&mut tokenizer, second);
             let comment = tokens
                 .iter()

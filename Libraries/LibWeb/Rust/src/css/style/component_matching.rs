@@ -1298,6 +1298,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             // A search text filter picks the kind of search text match a `::search-text` styles, which the entry
             // carries, and constrains no element.
             Pc::Not | Pc::Current => Ok(true),
+            Pc::LibwebHtmlDocument => Ok(!context.html_namespace.is_none()),
             Pc::Root => Ok(self.subject.is_root(node)),
             Pc::Empty => {
                 self.subject.note_structural_read(node, StructuralRead::Emptiness);
@@ -1319,15 +1320,17 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ///
     /// https://drafts.csswg.org/selectors/#child-index
     fn matches_position(&mut self, position: Position<'_>, node: S::Node, context: MatchContext<'_>) -> Answer<S> {
+        let beyond_edge = position.step != 0 || position.offset != 1 || position.of.is_some();
         self.subject.note_structural_read(
             node,
             StructuralRead::Position {
                 from_end: position.from_end,
                 of_type: position.of_type,
-                beyond_edge: position.step != 0 || position.offset != 1 || position.of.is_some(),
+                beyond_edge,
             },
         );
-        if position.of.is_none() {
+        // For :first-child and :last-child the walk below checks just one link. Building an index visits every sibling.
+        if position.of.is_none() && (beyond_edge || position.of_type) {
             let remembered = super::selector::NthPosition {
                 step: position.step,
                 offset: position.offset,
@@ -1448,6 +1451,7 @@ fn is_bare_pseudo_class(kind: PseudoClassType, is_search_text_filter: bool) -> b
         || matches!(
             kind,
             Pc::Current
+                | Pc::LibwebHtmlDocument
                 | Pc::Root
                 | Pc::Empty
                 | Pc::FirstChild
@@ -1710,11 +1714,6 @@ pub(crate) fn names_a_state(kind: PseudoClassType) -> bool {
     super::compiler::state_fact_for(kind).is_some()
 }
 
-/// The state of the element the pseudo-class `kind` tests, where it tests one.
-pub(crate) fn state_tested_by(kind: PseudoClassType) -> Option<super::input_types::StateFact> {
-    super::compiler::state_fact_for(kind)
-}
-
 /// Whether `simple` holds a `:has()`, in itself or in a list it takes.
 pub(crate) fn mentions_relative(simple: &SimpleSelector<'_>) -> bool {
     mentions(
@@ -1896,33 +1895,5 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 .map(|parent| tree.host_of(parent).unwrap_or(parent));
         }
         u32::MAX
-    }
-}
-
-/// https://drafts.csswg.org/css-namespaces/#css-qnames
-/// A qualified name with a prefix that has not been previously declared as a namespace prefix is invalid. The parser
-/// rejects such a selector, so one that reaches matching anyway matches nothing rather than every namespace.
-pub(crate) struct UndeclaredPrefix;
-
-impl crate::css::selector_arena::SheetNamespaces<'_> {
-    /// The namespace a qualified name constrains its subject to, none being the absence of one, where it constrains
-    /// it at all, or an error for a prefix the sheet never declared. The empty string is the namespace an element in no
-    /// namespace has, so declaring it names exactly those.
-    pub(crate) fn test_for(
-        self,
-        namespace_type: NamespaceType,
-        prefix: Option<StyleAtomID>,
-    ) -> Result<Option<StyleAtomID>, UndeclaredPrefix> {
-        Ok(match namespace_type {
-            // `*|x` names every namespace, so it constrains nothing.
-            NamespaceType::Any => None,
-            // `|x` names the absence of one.
-            NamespaceType::None => Some(StyleAtomID::NONE),
-            NamespaceType::Default => self.default,
-            NamespaceType::Named => prefix
-                .and_then(|prefix| self.namespace_of(prefix))
-                .ok_or(UndeclaredPrefix)?
-                .into(),
-        })
     }
 }

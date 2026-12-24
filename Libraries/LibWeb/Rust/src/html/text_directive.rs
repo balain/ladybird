@@ -8,6 +8,8 @@
 //! indicate.
 //! https://wicg.github.io/scroll-to-text-fragment/#text-directives
 
+use crate::dom::entry_node::EntryHost;
+use crate::dom::entry_node::EntryNode;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use std::collections::HashMap;
@@ -28,12 +30,11 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::XML_NAMESPACE;
 use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::strings::{push_units, units_equal_ascii};
-use crate::html::presentational_hints::{attribute, equals_ignoring_case, has_attribute};
+use crate::html::presentational_hints::{attribute, has_attribute};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!();
+use crate::unicode::{Collator, Segmenter, SubstringSearcher};
 
 /// A text directive, with its terms as UTF-16 code units.
 /// https://wicg.github.io/scroll-to-text-fragment/#text-directive
@@ -357,7 +358,7 @@ fn has_block_level_display(element: Element<'_>) -> bool {
 fn is_hidden_until_found(element: Element<'_>) -> bool {
     element.node().class_id().is_a(NodeClassId::HTMLElement)
         && attribute(element, ak::fly_string_raw!("hidden"))
-            .is_some_and(|hidden| equals_ignoring_case(hidden.units(), "until-found"))
+            .is_some_and(|hidden| hidden.units().eq_ignore_ascii_case("until-found"))
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#search-invisible
@@ -905,275 +906,6 @@ fn language(element: Element<'_>, document_language: &[u16]) -> Vec<u16> {
         //        empty string.
         // NB: The caller passes the language of the first two.
         return document_language.to_vec();
-    }
-}
-
-// --- Collation and word segmentation, which LibUnicode does ---
-
-/// A borrowed UTF-16 string, as LibUnicode's IntlExports.h declares UnicodeIntlText.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct UnicodeIntlText {
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-    is_ascii: bool,
-}
-
-impl UnicodeIntlText {
-    fn of(text: &[u16]) -> Self {
-        Self {
-            latin1: core::ptr::null(),
-            utf16: text.as_ptr(),
-            length: text.len(),
-            is_ascii: false,
-        }
-    }
-}
-
-unsafe extern "C" {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the export takes the arguments of Unicode::Collator::create"
-    )]
-    fn unicode_collator_create(
-        locale: UnicodeIntlText,
-        usage: u8,
-        collation: UnicodeIntlText,
-        has_sensitivity: bool,
-        sensitivity: u8,
-        case_first: u8,
-        numeric: bool,
-        has_ignore_punctuation: bool,
-        ignore_punctuation: bool,
-    ) -> *mut c_void;
-    fn unicode_collator_destroy(collator: *mut c_void);
-    fn unicode_collator_create_substring_searcher(
-        collator: *const c_void,
-        haystack: UnicodeIntlText,
-        needle: UnicodeIntlText,
-    ) -> *mut c_void;
-    fn unicode_substring_searcher_find_from(
-        searcher: *mut c_void,
-        offset: usize,
-        start: *mut usize,
-        end: *mut usize,
-    ) -> bool;
-    fn unicode_substring_searcher_destroy(searcher: *mut c_void);
-    fn unicode_segmenter_create(locale: UnicodeIntlText, granularity: u8) -> *mut c_void;
-    fn unicode_segmenter_set_segmented_text(segmenter: *mut c_void, text: UnicodeIntlText);
-    fn unicode_segmenter_previous_boundary(
-        segmenter: *mut c_void,
-        index: usize,
-        inclusive: bool,
-        boundary: *mut usize,
-    ) -> bool;
-    fn unicode_segmenter_next_boundary(
-        segmenter: *mut c_void,
-        index: usize,
-        inclusive: bool,
-        boundary: *mut usize,
-    ) -> bool;
-    fn unicode_segmenter_is_current_boundary_word_like(segmenter: *const c_void) -> bool;
-    fn unicode_segmenter_destroy(segmenter: *mut c_void);
-}
-
-#[cfg(test)]
-mod unicode_test_stubs {
-    use super::UnicodeIntlText;
-    use core::ffi::c_void;
-
-    #[unsafe(no_mangle)]
-    #[allow(clippy::too_many_arguments, reason = "the stub stands in for the export")]
-    extern "C" fn unicode_collator_create(
-        _: UnicodeIntlText,
-        _: u8,
-        _: UnicodeIntlText,
-        _: bool,
-        _: u8,
-        _: u8,
-        _: bool,
-        _: bool,
-        _: bool,
-    ) -> *mut c_void {
-        unreachable!("no unit test searches a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_collator_destroy(_: *mut c_void) {
-        unreachable!("no unit test searches a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_collator_create_substring_searcher(
-        _: *const c_void,
-        _: UnicodeIntlText,
-        _: UnicodeIntlText,
-    ) -> *mut c_void {
-        unreachable!("no unit test searches a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_substring_searcher_find_from(_: *mut c_void, _: usize, _: *mut usize, _: *mut usize) -> bool {
-        unreachable!("no unit test searches a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_substring_searcher_destroy(_: *mut c_void) {
-        unreachable!("no unit test searches a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_create(_: UnicodeIntlText, _: u8) -> *mut c_void {
-        unreachable!("no unit test segments a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_set_segmented_text(_: *mut c_void, _: UnicodeIntlText) {
-        unreachable!("no unit test segments a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_previous_boundary(_: *mut c_void, _: usize, _: bool, _: *mut usize) -> bool {
-        unreachable!("no unit test segments a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_next_boundary(_: *mut c_void, _: usize, _: bool, _: *mut usize) -> bool {
-        unreachable!("no unit test segments a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_is_current_boundary_word_like(_: *const c_void) -> bool {
-        unreachable!("no unit test segments a document");
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_segmenter_destroy(_: *mut c_void) {
-        unreachable!("no unit test segments a document");
-    }
-}
-
-/// A Unicode::Collator for searching at the primary level of strength, which this owns.
-pub(super) struct Collator(*mut c_void);
-
-impl Collator {
-    /// A collator that compares base characters, as a search "using a base character comparison, or the primary
-    /// level, as defined in UTS10" does.
-    pub(super) fn for_base_character_search() -> Self {
-        const USAGE_SEARCH: u8 = 1;
-        const SENSITIVITY_BASE: u8 = 0;
-        const CASE_FIRST_FALSE: u8 = 2;
-        // SAFETY: The locale and collation are the empty string.
-        let collator = unsafe {
-            unicode_collator_create(
-                UnicodeIntlText::of(&[]),
-                USAGE_SEARCH,
-                UnicodeIntlText::of(&[]),
-                true,
-                SENSITIVITY_BASE,
-                CASE_FIRST_FALSE,
-                false,
-                true,
-                false,
-            )
-        };
-        assert!(!collator.is_null());
-        Self(collator)
-    }
-
-    /// A search for `needle` in `haystack`, of which the searcher keeps its own copies.
-    pub(super) fn substring_searcher(&self, haystack: &[u16], needle: &[u16]) -> SubstringSearcher {
-        // SAFETY: The collator is live, and the library copies both strings during the call.
-        let searcher = unsafe {
-            unicode_collator_create_substring_searcher(
-                self.0,
-                UnicodeIntlText::of(haystack),
-                UnicodeIntlText::of(needle),
-            )
-        };
-        assert!(!searcher.is_null());
-        SubstringSearcher(searcher)
-    }
-}
-
-impl Drop for Collator {
-    fn drop(&mut self) {
-        // SAFETY: This owns the collator, which nothing uses after it is dropped.
-        unsafe { unicode_collator_destroy(self.0) };
-    }
-}
-
-/// A Unicode::Collator::SubstringSearcher, which this owns.
-pub(super) struct SubstringSearcher(*mut c_void);
-
-impl SubstringSearcher {
-    /// The first match at or after `offset`, as the offsets of its first code unit and of the code unit after it.
-    pub(super) fn find_from(&mut self, offset: usize) -> Option<(usize, usize)> {
-        let (mut start, mut end) = (0, 0);
-        // SAFETY: The searcher is live.
-        let found = unsafe { unicode_substring_searcher_find_from(self.0, offset, &raw mut start, &raw mut end) };
-        found.then_some((start, end))
-    }
-}
-
-impl Drop for SubstringSearcher {
-    fn drop(&mut self) {
-        // SAFETY: This owns the searcher, which nothing uses after it is dropped.
-        unsafe { unicode_substring_searcher_destroy(self.0) };
-    }
-}
-
-/// A Unicode::Segmenter, which this owns, with its own copy of the text it segments.
-pub(crate) struct Segmenter(*mut c_void);
-
-impl Segmenter {
-    /// A segmenter of `text` into words, as `locale` has them, or as the default locale has them for an empty `locale`.
-    pub(crate) fn words(locale: &[u16], text: &[u16]) -> Self {
-        const GRANULARITY_WORD: u8 = 3;
-        Self::new(locale, GRANULARITY_WORD, text)
-    }
-
-    fn new(locale: &[u16], granularity: u8, text: &[u16]) -> Self {
-        // SAFETY: The library copies the locale during the call.
-        let segmenter = unsafe { unicode_segmenter_create(UnicodeIntlText::of(locale), granularity) };
-        assert!(!segmenter.is_null());
-        // SAFETY: The segmenter is live, and the library copies the text during the call.
-        unsafe { unicode_segmenter_set_segmented_text(segmenter, UnicodeIntlText::of(text)) };
-        Self(segmenter)
-    }
-
-    pub(crate) fn previous_boundary(&mut self, index: usize, inclusive: bool) -> Option<usize> {
-        let mut boundary = 0;
-        // SAFETY: The segmenter is live.
-        let found = unsafe { unicode_segmenter_previous_boundary(self.0, index, inclusive, &raw mut boundary) };
-        found.then_some(boundary)
-    }
-
-    pub(crate) fn next_boundary(&mut self, index: usize, inclusive: bool) -> Option<usize> {
-        let mut boundary = 0;
-        // SAFETY: The segmenter is live.
-        let found = unsafe { unicode_segmenter_next_boundary(self.0, index, inclusive, &raw mut boundary) };
-        found.then_some(boundary)
-    }
-
-    /// https://wicg.github.io/scroll-to-text-fragment/#word-boundaries
-    /// A word boundary is defined in UAX29 in UAX29#Word_Boundaries.
-    pub(super) fn is_boundary(&mut self, index: usize) -> bool {
-        self.next_boundary(index, true) == Some(index)
-    }
-
-    /// Whether the segment that ends at the boundary the segmenter found last is word-like.
-    pub(super) fn is_current_boundary_word_like(&self) -> bool {
-        // SAFETY: The segmenter is live.
-        unsafe { unicode_segmenter_is_current_boundary_word_like(self.0) }
-    }
-}
-
-impl Drop for Segmenter {
-    fn drop(&mut self) {
-        // SAFETY: This owns the segmenter, which nothing uses after it is dropped.
-        unsafe { unicode_segmenter_destroy(self.0) };
     }
 }
 
@@ -1877,17 +1609,15 @@ pub type TextDirectiveRangeAppend = unsafe extern "C" fn(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_invoke_text_directives(
     document: &NodeCell,
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     fragment_directive: *const u8,
     length: usize,
     context: *mut c_void,
     append: TextDirectiveRangeAppend,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, host) = host.enter();
+    let document = NodeRef::from_cell(document, &main_thread);
     // SAFETY: Guaranteed by the caller.
     let fragment_directive = unsafe { ak::slice_from_raw_parts(fragment_directive, length) };
     let document_language = document_language(document);
@@ -1924,19 +1654,12 @@ pub unsafe extern "C" fn rust_html_invoke_text_directives(
 
 /// Whether a text fragment can be generated for `range`, a range of `document`: it holds some text, and none of it is
 /// in or around editable content. Runs no script.
-///
-/// # Safety
-///
-/// The document and the range must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_selection_is_eligible_for_text_fragment_generation(
-    document: &NodeCell,
+pub extern "C" fn rust_html_selection_is_eligible_for_text_fragment_generation(
+    document: EntryNode<'_>,
     range: &RangeCell,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { crate::stage::from_hostless_ffi_entry(&MainThreadFfiEntry { _private: () }) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = document.enter();
     let (start, end) = range_boundary_points(&main_thread, range);
     let (start, end) = ((NodeRef::from(start.0), start.1), (NodeRef::from(end.0), end.1));
     super::text_directive_generator::selection_is_eligible_for_text_fragment_generation(
@@ -1960,7 +1683,7 @@ pub unsafe extern "C" fn rust_html_selection_is_eligible_for_text_fragment_gener
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_generate_text_fragment(
     document: &NodeCell,
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     read: &BegunRead,
     range: &RangeCell,
     fragment: *const u8,
@@ -1969,10 +1692,8 @@ pub unsafe extern "C" fn rust_html_generate_text_fragment(
     context: *mut c_void,
     set_fragment: unsafe extern "C" fn(context: *mut c_void, fragment: *const u8, length: usize),
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, host) = host.enter();
+    let document = NodeRef::from_cell(document, &main_thread);
     // SAFETY: Guaranteed by the caller.
     let current_fragment = has_fragment.then(|| unsafe { ak::slice_from_raw_parts(fragment, fragment_length) });
     let document_language = document_language(document);

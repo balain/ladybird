@@ -7,6 +7,9 @@
 #include <LibCore/ForeignCallbackContext.h>
 #include <LibMediaCodecs/DecoderFFI.h>
 #include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegAudioEncoder.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegVideoEncoder.h>
+#include <LibMediaCodecs/I420Conversion.h>
 
 static_assert(sizeof(LadybirdMediaBytes) == 16);
 static_assert(sizeof(LadybirdMediaDuration) == 16);
@@ -112,9 +115,9 @@ void ladybird_media_video_frame_storage_release(VideoFrameStorage const* storage
     storage->unref();
 }
 
-VideoFramePool* ladybird_media_video_frame_pool_create(size_t byte_budget)
+VideoFramePool* ladybird_media_video_frame_pool_create(size_t byte_budget, u32 max_slot_count)
 {
-    auto pool = VideoFramePool::create(byte_budget);
+    auto pool = VideoFramePool::create(byte_budget, max_slot_count);
     if (pool.is_error())
         return nullptr;
     return &pool.release_value().leak_ref();
@@ -158,4 +161,79 @@ void ladybird_media_video_frame_pool_shed_storage(VideoFramePool* pool)
 u32 ladybird_media_video_frame_pool_held_slot_count(VideoFramePool const* pool)
 {
     return pool->held_slot_count();
+}
+
+bool ladybird_media_write_bgra_as_i420(i32 width, i32 height, u8 const* pixels, size_t byte_count, size_t pitch, u8* slot, size_t slot_size)
+{
+    auto planes = yuv_data_in_slot({ slot, slot_size }, { width, height }, 8, Subsampling::yuv420(), SRGB_AS_BT601_LIMITED_RANGE);
+    if (planes.is_error())
+        return false;
+    return !write_bgra_as_i420({ pixels, byte_count }, pitch, planes.value()).is_error();
+}
+
+DecoderError* ladybird_media_audio_encoder_create(CodecID codec_id, Audio::SampleSpecification const* specification, int bitrate, FFmpeg::FFmpegAudioEncoder** encoder, int* frame_size)
+{
+    auto result = FFmpeg::FFmpegAudioEncoder::try_create(codec_id, *specification, bitrate);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    *encoder = result.release_value().leak_ptr();
+    *frame_size = (*encoder)->frame_size();
+    return nullptr;
+}
+
+DecoderError* ladybird_media_audio_encoder_encode(FFmpeg::FFmpegAudioEncoder* encoder, AudioBlock const* block, void* context, void (*receive_packet)(void*, LadybirdMediaBytes))
+{
+    auto result = encoder->receive_pcm_data(block->media_time_start(), *block);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    for (;;) {
+        FFmpeg::FFmpegAudioEncoder::Packet packet;
+        auto received = encoder->write_next_packet(packet);
+        if (received.is_error())
+            return to_ffi_decoder_error(received.release_error());
+        if (!received.value())
+            return nullptr;
+        receive_packet(context, { packet.data.data(), packet.data.size() });
+    }
+}
+
+void ladybird_media_audio_encoder_destroy(FFmpeg::FFmpegAudioEncoder* encoder)
+{
+    delete encoder;
+}
+
+DecoderError* ladybird_media_video_encoder_create(CodecID codec_id, u32 width, u32 height, int bitrate, FFmpeg::FFmpegVideoEncoder** encoder)
+{
+    auto result = FFmpeg::FFmpegVideoEncoder::try_create(codec_id, width, height, bitrate);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    *encoder = result.release_value().leak_ptr();
+    return nullptr;
+}
+
+DecoderError* ladybird_media_video_encoder_load_picture(FFmpeg::FFmpegVideoEncoder* encoder, i32 width, i32 height, u8 bit_depth, bool subsampled_x, bool subsampled_y, u8 const* planes, size_t size)
+{
+    VideoFrameMetadata metadata;
+    metadata.size = { width, height };
+    metadata.bit_depth = bit_depth;
+    metadata.subsampling = { subsampled_x, subsampled_y };
+    auto result = encoder->load_picture(metadata, { planes, size });
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    return nullptr;
+}
+
+DecoderError* ladybird_media_video_encoder_encode(FFmpeg::FFmpegVideoEncoder* encoder, LadybirdMediaDuration timestamp, bool as_keyframe, void* context, void (*receive_frame)(void*, bool, LadybirdMediaBytes))
+{
+    auto result = encoder->encode_loaded_picture(AK::SharedMemoryCodec<AK::Duration>::decode(timestamp).value(), as_keyframe);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    if (auto frame = result.release_value(); frame.has_value())
+        receive_frame(context, frame->is_keyframe, { frame->data.data(), frame->data.size() });
+    return nullptr;
+}
+
+void ladybird_media_video_encoder_destroy(FFmpeg::FFmpegVideoEncoder* encoder)
+{
+    delete encoder;
 }

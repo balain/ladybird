@@ -11,7 +11,6 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -26,6 +25,7 @@
 #include <LibWeb/HTML/TimeRanges.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
+#include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -55,22 +55,17 @@ MediaControls::MediaControls(HTMLMediaElement& host, HTMLMediaElement& media_ele
 MediaControls::~MediaControls()
 {
     if (m_media_element)
-        m_media_element->remove_playback_debug_info_listener(*this);
+        remove_playback_debug_info_listener(*m_media_element, *this);
     remove_event_listeners();
-    if (m_host)
-        m_host->set_shadow_root(nullptr);
-}
-
-void MediaControls::visit_edges(GC::Cell::Visitor& visitor)
-{
-    (void)visitor;
+    if (auto host = m_host.ptr())
+        DOM::RustFFI::rust_dom_remove_shadow_root(host.ptr());
 }
 
 void MediaControls::update_visibility()
 {
     auto& host = *m_host;
 
-    m_dom->container->class_list()->toggle("controls-hidden"_utf16, !host.should_expose_user_interface());
+    m_dom->container->class_list()->toggle("controls-hidden"_utf16, !should_expose_media_user_interface(host));
     m_dom->container->class_list()->toggle("picture-in-picture"_utf16, host.is_picture_in_picture_element());
     update_placeholder_visibility();
     update_statistics_visibility();
@@ -87,9 +82,7 @@ void MediaControls::create_shadow_tree()
 
     bool is_video = is<HTMLVideoElement>(host);
 
-    auto shadow_root = DOM::ShadowRoot::create(document, host, Web::DOM::ShadowRootMode::Closed);
-    shadow_root->set_user_agent_internal(true);
-    host.set_shadow_root(shadow_root);
+    auto& shadow_root = as<DOM::ShadowRoot>(*DOM::RustFFI::rust_dom_create_user_agent_shadow_root(&host));
 
     auto options = MediaControlsDOM::Options::None;
     if (is_video) {
@@ -99,7 +92,7 @@ void MediaControls::create_shadow_tree()
         if (&host == m_media_element.ptr().ptr())
             options |= MediaControlsDOM::Options::Fullscreen;
     }
-    m_dom = MediaControlsDOM(document, *shadow_root, options);
+    m_dom = MediaControlsDOM(document, shadow_root, options);
 
     if (is_video)
         m_dom->container->class_list()->add("video"_utf16);
@@ -246,11 +239,11 @@ void MediaControls::set_up_event_listeners()
         self.update_volume_and_mute_indicator();
         return true;
     });
-    add_event_listener(media_settings_object, *media_element.audio_tracks()->event_target(), HTML::EventNames::addtrack, [](MediaControls& self) {
+    add_event_listener(media_settings_object, *media_audio_tracks(media_element)->event_target(), HTML::EventNames::addtrack, [](MediaControls& self) {
         self.update_volume_and_mute_indicator();
         return true;
     });
-    add_event_listener(media_settings_object, *media_element.audio_tracks()->event_target(), HTML::EventNames::removetrack, [](MediaControls& self) {
+    add_event_listener(media_settings_object, *media_audio_tracks(media_element)->event_target(), HTML::EventNames::removetrack, [](MediaControls& self) {
         self.update_volume_and_mute_indicator();
         return true;
     });
@@ -260,7 +253,7 @@ void MediaControls::set_up_event_listeners()
         self.update_timestamp();
         self.update_volume_and_mute_indicator();
         if (self.m_media_element)
-            self.m_media_element->clear_playback_debug_info();
+            clear_playback_debug_info(*self.m_media_element);
         self.refresh_statistics();
         return true;
     });
@@ -280,7 +273,7 @@ void MediaControls::set_up_event_listeners()
             // Hiding the statistics can destroy these controls, so it waits until this event has been dispatched.
             auto& host = *self.m_host;
             Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(host.heap(), GC::captures(GC::Ref { host }), [](auto& host) {
-                host->set_showing_statistics(false);
+                set_media_showing_statistics(*host, false);
             }));
             return true;
         });
@@ -330,15 +323,15 @@ void MediaControls::set_up_event_listeners()
         auto progress = compute_timeline_progress(event, *self.m_dom->timeline_element);
 
         self.m_scrubbing_timeline = Scrubbing::WhilePaused;
-        if (!self.m_media_element->paused()) {
-            self.m_media_element->pause();
+        if (!is_media_paused(*self.m_media_element)) {
+            pause_media(*self.m_media_element);
             self.m_scrubbing_timeline = Scrubbing::WhilePlaying;
         }
 
         self.m_pending_scrub_seek_time = range->time_at(progress);
         self.submit_pending_scrub_seek();
         self.set_timeline_progress(progress);
-        self.set_timestamp(range->time_at(progress), self.m_media_element->duration());
+        self.set_timestamp(range->time_at(progress), media_duration(*self.m_media_element));
 
         auto& settings_object = HTML::relevant_settings_object(*self.m_host);
         auto& window = relevant_window(*self.m_host);
@@ -356,7 +349,7 @@ void MediaControls::set_up_event_listeners()
 
             self.seek_while_scrubbing(range->time_at(progress));
             self.set_timeline_progress(progress);
-            self.set_timestamp(range->time_at(progress), self.m_media_element->duration());
+            self.set_timestamp(range->time_at(progress), media_duration(*self.m_media_element));
             return true;
         });
 
@@ -372,8 +365,8 @@ void MediaControls::set_up_event_listeners()
             if (auto range = self.timeline_range(); range.has_value())
                 self.set_current_time(range->time_at(compute_timeline_progress(event, *self.m_dom->timeline_element)));
 
-            if (was_playing && !self.m_media_element->ended())
-                self.m_media_element->play_from_user_interaction();
+            if (was_playing && !has_media_ended(*self.m_media_element))
+                play_media_from_user_interaction(*self.m_media_element);
 
             self.update_play_pause_icon();
 
@@ -387,7 +380,7 @@ void MediaControls::set_up_event_listeners()
     // Speaker button
     add_event_listener(settings_object, *m_dom->mute_button, UIEvents::EventNames::click, [](MediaControls& self) {
         VERIFY(self.m_media_element);
-        self.m_media_element->set_muted(!self.m_media_element->muted());
+        set_media_muted(*self.m_media_element, !is_media_muted(*self.m_media_element));
         return true;
     });
 
@@ -504,7 +497,7 @@ void MediaControls::set_up_event_listeners()
 
         VERIFY(self.m_media_element);
 
-        if (!self.m_host->should_expose_user_interface())
+        if (!should_expose_media_user_interface(*self.m_host))
             return false;
         if (self.is_in_statistics(self.m_host->document().focused_area()))
             return false;
@@ -527,16 +520,16 @@ void MediaControls::set_up_event_listeners()
             break;
         }
         case UIEvents::KeyCode::Key_Right:
-            self.set_current_time(self.m_media_element->current_time() + arrow_time_step);
+            self.set_current_time(media_current_time(*self.m_media_element) + arrow_time_step);
             break;
         case UIEvents::KeyCode::Key_Left:
-            self.set_current_time(self.m_media_element->current_time() - arrow_time_step);
+            self.set_current_time(media_current_time(*self.m_media_element) - arrow_time_step);
             break;
         case UIEvents::KeyCode::Key_Up:
-            self.set_volume(self.m_media_element->volume() + arrow_volume_step);
+            self.set_volume(media_volume(*self.m_media_element) + arrow_volume_step);
             break;
         case UIEvents::KeyCode::Key_Down:
-            self.set_volume(self.m_media_element->volume() - arrow_volume_step);
+            self.set_volume(media_volume(*self.m_media_element) - arrow_volume_step);
             break;
         case UIEvents::KeyCode::Key_M:
             self.toggle_mute();
@@ -558,16 +551,16 @@ void MediaControls::toggle_playback()
 {
     if (m_scrubbing_timeline != Scrubbing::No)
         return;
-    if (m_media_element->paused())
-        m_media_element->play_from_user_interaction();
+    if (is_media_paused(*m_media_element))
+        play_media_from_user_interaction(*m_media_element);
     else
-        m_media_element->pause();
+        pause_media(*m_media_element);
     show_controls();
 }
 
 void MediaControls::set_current_time(double time)
 {
-    m_media_element->seek_from_media_controls(time);
+    seek_from_media_controls(*m_media_element, time);
     update_timeline();
     update_timestamp();
     show_controls();
@@ -576,7 +569,7 @@ void MediaControls::set_current_time(double time)
 void MediaControls::seek_while_scrubbing(double time)
 {
     m_pending_scrub_seek_time = time;
-    if (m_media_element->seeking())
+    if (is_media_seeking(*m_media_element))
         return;
     submit_pending_scrub_seek();
 }
@@ -603,21 +596,21 @@ void MediaControls::submit_pending_scrub_seek()
 void MediaControls::set_volume(double volume)
 {
     volume = clamp(volume, 0.0, 1.0);
-    MUST(m_media_element->set_volume(volume));
-    m_media_element->set_muted(false);
+    set_media_volume(*m_media_element, volume);
+    set_media_muted(*m_media_element, false);
     show_controls();
 }
 
 void MediaControls::toggle_mute()
 {
-    m_media_element->set_muted(!m_media_element->muted());
+    set_media_muted(*m_media_element, !is_media_muted(*m_media_element));
     show_controls();
 }
 
 void MediaControls::toggle_fullscreen()
 {
     VERIFY(m_host);
-    m_host->toggle_fullscreen();
+    toggle_media_fullscreen(*m_host);
 }
 
 void MediaControls::update_play_pause_icon()
@@ -628,7 +621,7 @@ void MediaControls::update_play_pause_icon()
     auto paused = [&] {
         if (m_scrubbing_timeline != Scrubbing::No)
             return m_scrubbing_timeline == Scrubbing::WhilePaused;
-        return m_media_element->paused();
+        return is_media_paused(*m_media_element);
     }();
 
     m_dom->play_pause_icon->class_list()->toggle("playing"_utf16, !paused);
@@ -643,7 +636,7 @@ Optional<MediaControls::TimelineRange> MediaControls::timeline_range() const
 {
     VERIFY(m_media_element);
 
-    auto seekable = m_media_element->seekable();
+    auto seekable = media_seekable(*m_media_element);
     if (seekable->length() == 0)
         return {};
 
@@ -669,11 +662,11 @@ void MediaControls::update_timeline()
     if (m_scrubbing_timeline == Scrubbing::No) {
         double progress = 0.0;
         if (range.has_value())
-            progress = clamp(range->progress_at(m_media_element->current_time()), 0.0, 1.0);
+            progress = clamp(range->progress_at(media_current_time(*m_media_element)), 0.0, 1.0);
         set_timeline_progress(progress);
     }
 
-    auto buffered = m_media_element->buffered();
+    auto buffered = media_buffered(*m_media_element);
     auto range_count = buffered->length();
     if (!range.has_value())
         range_count = 0;
@@ -687,7 +680,7 @@ void MediaControls::update_timeline()
     while (m_buffered_ranges.size() < range_count) {
         auto element = MUST(DOM::create_element(m_host->document(), HTML::TagNames::div, Namespace::HTML));
         element->class_list()->toggle("timeline-buffered"_utf16, true);
-        MUST(element->style()->set_property(CSS::PropertyID::Display, "block"_utf16));
+        element->style()->set_property(CSS::PropertyID::Display, "block"_utf16);
         m_dom->timeline_track->insert_before(element, nullptr);
         m_buffered_ranges.empend(*element);
     }
@@ -706,8 +699,8 @@ void MediaControls::update_timeline()
         auto style = buffered_range.element->style();
         auto left_text = format_percent(left);
         auto width_text = format_percent(width);
-        MUST(style->set_property(CSS::PropertyID::Left, left_text.utf16_view()));
-        MUST(style->set_property(CSS::PropertyID::Width, width_text.utf16_view()));
+        style->set_property(CSS::PropertyID::Left, left_text.utf16_view());
+        style->set_property(CSS::PropertyID::Width, width_text.utf16_view());
     }
 }
 
@@ -719,7 +712,7 @@ void MediaControls::set_timeline_progress(double progress)
         return;
 
     auto progress_text = format_percent(progress);
-    MUST(m_dom->timeline_fill->style()->set_property(CSS::PropertyID::Width, progress_text.utf16_view()));
+    m_dom->timeline_fill->style()->set_property(CSS::PropertyID::Width, progress_text.utf16_view());
     m_last_timeline_progress = progress;
 }
 
@@ -729,14 +722,14 @@ bool MediaControls::timeline_is_shown() const
 {
     if (!is<HTMLVideoElement>(*m_host))
         return true;
-    return m_control_bar_is_shown && m_host->should_expose_user_interface();
+    return m_control_bar_is_shown && should_expose_media_user_interface(*m_host);
 }
 
 void MediaControls::request_timeline_update()
 {
     if (m_request_animation_frame_id != 0)
         return;
-    if (!m_media_element->potentially_playing() || !timeline_is_shown())
+    if (!is_media_potentially_playing(*m_media_element) || !timeline_is_shown())
         return;
 
     auto& window = relevant_window(*m_host);
@@ -770,8 +763,8 @@ void MediaControls::update_timestamp()
 
     double time = static_cast<double>(m_last_timestamp_time);
     if (m_scrubbing_timeline == Scrubbing::No)
-        time = m_media_element->current_time();
-    set_timestamp(time, m_media_element->duration());
+        time = media_current_time(*m_media_element);
+    set_timestamp(time, media_duration(*m_media_element));
 }
 
 void MediaControls::set_timestamp(double time, double duration)
@@ -811,15 +804,15 @@ void MediaControls::update_volume_and_mute_indicator()
     VERIFY(m_dom->volume_fill);
     VERIFY(m_dom->mute_button);
 
-    auto volume = m_media_element->volume();
-    auto has_audio = m_media_element->audio_tracks()->length() > 0;
-    auto muted = !has_audio || m_media_element->muted();
+    auto volume = media_volume(*m_media_element);
+    auto has_audio = media_audio_tracks(*m_media_element)->length() > 0;
+    auto muted = !has_audio || is_media_muted(*m_media_element);
 
     if (muted) {
-        MUST(m_dom->volume_fill->style()->set_property(CSS::PropertyID::Width, "0"_utf16));
+        m_dom->volume_fill->style()->set_property(CSS::PropertyID::Width, "0"_utf16);
     } else {
         auto percentage = format_percent(volume);
-        MUST(m_dom->volume_fill->style()->set_property(CSS::PropertyID::Width, percentage.utf16_view()));
+        m_dom->volume_fill->style()->set_property(CSS::PropertyID::Width, percentage.utf16_view());
     }
 
     auto new_volume_icon_state = [&] {
@@ -880,7 +873,7 @@ void MediaControls::update_placeholder_visibility()
         return;
 
     auto display = should_show_placeholder() ? u"flex"sv : u"none"sv;
-    MUST(m_dom->placeholder_circle->style()->set_property(CSS::PropertyID::Display, display));
+    m_dom->placeholder_circle->style()->set_property(CSS::PropertyID::Display, display);
 }
 
 bool MediaControls::should_show_placeholder() const
@@ -892,7 +885,7 @@ bool MediaControls::should_show_placeholder() const
         return false;
 
     auto const& video_element = as<HTMLVideoElement>(*m_media_element);
-    return video_element.current_representation() != HTMLVideoElement::Representation::VideoFrame;
+    return current_video_representation(video_element) != DOM::RustFFI::VideoRepresentation::VideoFrame;
 }
 
 static Utf16View visible_class()
@@ -956,7 +949,7 @@ void MediaControls::control_bar_visibility_did_change()
 
 void MediaControls::update_statistics_visibility()
 {
-    auto is_showing_statistics = m_host->is_showing_statistics();
+    auto is_showing_statistics = is_media_showing_statistics(*m_host);
     m_dom->container->class_list()->toggle("statistics-shown"_utf16, is_showing_statistics);
     if (is_showing_statistics) {
         if (m_statistics_sections.is_empty())
@@ -969,9 +962,9 @@ void MediaControls::update_statistics_visibility()
     if (!m_media_element)
         return;
     if (is_showing_statistics)
-        m_media_element->add_playback_debug_info_listener(*this);
+        add_playback_debug_info_listener(*m_media_element, *this);
     else
-        m_media_element->remove_playback_debug_info_listener(*this);
+        remove_playback_debug_info_listener(*m_media_element, *this);
 }
 
 void MediaControls::playback_debug_info_reported()
@@ -981,7 +974,7 @@ void MediaControls::playback_debug_info_reported()
 
 void MediaControls::refresh_statistics()
 {
-    if (!m_dom->statistics_panel || !m_host->is_showing_statistics() || !m_media_element)
+    if (!m_dom->statistics_panel || !is_media_showing_statistics(*m_host) || !m_media_element)
         return;
     show_statistics(describe_media_statistics(*m_media_element));
 }

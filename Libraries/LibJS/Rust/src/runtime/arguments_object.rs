@@ -21,7 +21,7 @@ use crate::layout::value::Value;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, allocate_object,
+    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -110,12 +110,12 @@ impl ParameterMap {
 }
 
 pub static ARGUMENTS_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: ArgumentsObject::internal_get_own_property,
-    internal_define_own_property: ArgumentsObject::internal_define_own_property,
-    internal_get: ArgumentsObject::internal_get,
+    internal_get_own_property: Some(ArgumentsObject::internal_get_own_property),
+    internal_define_own_property: Some(ArgumentsObject::internal_define_own_property),
+    internal_get: Some(ArgumentsObject::internal_get),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number(),
-    internal_set: ArgumentsObject::internal_set,
-    internal_delete: ArgumentsObject::internal_delete,
+    internal_set: Some(ArgumentsObject::internal_set),
+    internal_delete: Some(ArgumentsObject::internal_delete),
     ..ORDINARY_OBJECT_METHODS
 };
 
@@ -235,7 +235,7 @@ impl ArgumentsObject {
         receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let arguments_object = as_arguments_object(object);
 
         // 1. If SameValue(args, Receiver) is false, then

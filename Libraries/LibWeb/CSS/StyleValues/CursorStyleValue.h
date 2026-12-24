@@ -11,6 +11,7 @@
 #include <LibGfx/Cursor.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
 
 namespace Web::Layout::RustFFI {
 
@@ -30,9 +31,6 @@ private:
     friend class StyleValue;
 
     explicit CursorStyleValue(StyleValueFFI::StyleValueData const*);
-
-    ValueComparingRefPtr<StyleValue const> x() const { return wrap_rust_child_or_null(m_value->cursor._0->x); }
-    ValueComparingRefPtr<StyleValue const> y() const { return wrap_rust_child_or_null(m_value->cursor._0->y); }
 
     mutable Optional<Color> m_cached_bitmap_color;
     mutable Optional<PreferredColorScheme> m_cached_bitmap_color_scheme;

@@ -11,12 +11,12 @@ use ak::Utf16String;
 use libgc_api::Trace;
 
 use crate::embedding::host::host_object::host_object_has_impure_lookup_internal_methods;
-use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
+use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
-use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::heap_function::create_heap_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::NullableMember;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
@@ -25,21 +25,34 @@ use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::TypeError;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
-use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
+use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, allocate_object};
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
 use crate::runtime::promise_jobs::{
-    ThenAction, create_promise_reaction_job, create_promise_resolve_thenable_job, perform_promise_resolve_thenable,
+    PromiseJob, ThenAction, create_promise_resolve_thenable_job, perform_promise_resolve_thenable,
 };
-use crate::runtime::promise_reaction::{PromiseReaction, PromiseReactionType};
+use crate::runtime::promise_reaction::{PromiseReaction, PromiseReactionHandlers, PromiseReactionType, ThenFunctions};
 use crate::runtime::promise_resolving_function::PromiseResolvingFunction;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
+use crate::runtime::shape::Shape;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::value::same_value;
 
 // 27.2.4.7.1 PromiseResolve ( C, x ), https://tc39.es/ecma262/#sec-promise-resolve
 pub fn promise_resolve(vm: &Vm, constructor: Gc<Object>, value: Value) -> ThrowCompletionOr<Gc<Object>> {
     let realm = vm.current_realm().expect("there is a current realm");
+
+    // OPTIMIZATION: See try_promise_resolve().
+    if let Some(promise) = try_promise_resolve(
+        vm,
+        realm,
+        Value::from_object(constructor),
+        value,
+        FastPathCaller::Builtin,
+    ) {
+        return Ok(promise);
+    }
 
     // 1. If IsPromise(x) is true, then
     if value.is_object()
@@ -54,11 +67,11 @@ pub fn promise_resolve(vm: &Vm, constructor: Gc<Object>, value: Value) -> ThrowC
         }
     }
 
-    // OPTIMIZATION: Resolving an intrinsic Promise with a primitive cannot invoke user code, and the capability's resolving
-    //               functions do not escape. Create and fulfill the Promise directly instead of allocating those functions.
-    if constructor == realm.intrinsics().promise_constructor(vm).upcast() && !value.is_object() {
+    // OPTIMIZATION: The resolving functions of the capability of an intrinsic Promise do not escape, so the promise is
+    //               created and resolved directly instead of allocating them.
+    if constructor == realm.intrinsics().promise_constructor(vm).upcast() {
         let promise = Promise::create(vm, realm);
-        promise.fulfill(vm, value);
+        promise.resolve(vm, value);
         return Ok(promise.upcast());
     }
 
@@ -70,6 +83,100 @@ pub fn promise_resolve(vm: &Vm, constructor: Gc<Object>, value: Value) -> ThrowC
 
     // 4. Return promiseCapability.[[Promise]].
     Ok(promise_capability.promise())
+}
+
+/// Who takes a fast path of promises.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FastPathCaller {
+    /// A builtin, in its native frame, which may start watching the intrinsics of its realm.
+    Builtin,
+    /// A JIT helper, which runs in the frame of the code that calls the builtin, and only asks what the realm knows of
+    /// its intrinsics: starting to watch them changes their shapes, and helpers make no shapes. Neither may it make the
+    /// shape of new promises.
+    JitHelper,
+}
+
+impl FastPathCaller {
+    #[inline]
+    fn promise_species_is_unchanged(self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        match self {
+            FastPathCaller::Builtin => realm_watchpoints::promise_species_is_unchanged(vm, realm),
+            FastPathCaller::JitHelper => realm_watchpoints::promise_species_is_known_unchanged(realm),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn promise_then_is_unchanged(self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        match self {
+            FastPathCaller::Builtin => realm_watchpoints::promise_then_is_unchanged(vm, realm),
+            FastPathCaller::JitHelper => realm_watchpoints::promise_then_is_known_unchanged(realm),
+        }
+    }
+
+    /// A new promise of the realm, which a JIT helper only makes once the realm has the shape of new promises.
+    #[inline]
+    fn new_promise(self, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Promise>> {
+        if self == FastPathCaller::JitHelper {
+            realm.intrinsics().new_promise_shape_if_created()?;
+        }
+        Some(Promise::create(vm, realm))
+    }
+}
+
+/// Whether `promise` has the shape that `realm` gives new promises, while SpeciesConstructor(promise, %Promise%) gives
+/// %Promise% for promises of the realm without an own constructor. That shape has no own properties and
+/// %Promise.prototype% as its prototype, so Get of the promise's "constructor" and "then" run no code.
+#[inline]
+pub(crate) fn is_plain_promise(vm: &Vm, realm: Gc<Realm>, promise: &Promise, caller: FastPathCaller) -> bool {
+    // NB: Cheapest test first.
+    Some(promise.shape()) == realm.intrinsics().new_promise_shape_if_created()
+        && caller.promise_species_is_unchanged(vm, realm)
+}
+
+/// is_plain_promise() of a promise that PerformPromiseThen adds reactions to. A JIT helper declines a rejected promise
+/// that nothing has handled: PerformPromiseThen performs HostPromiseRejectionTracker(promise, "handle") for it, which
+/// looks at the running execution context, and that is not the builtin's without its native frame.
+#[inline]
+pub(crate) fn is_plain_promise_to_then(vm: &Vm, realm: Gc<Realm>, promise: &Promise, caller: FastPathCaller) -> bool {
+    is_plain_promise(vm, realm, promise, caller)
+        && !(caller == FastPathCaller::JitHelper && promise.state() == PromiseState::Rejected && !promise.is_handled())
+}
+
+/// The promise `value` is, if it is one.
+#[inline]
+pub(crate) fn as_promise(value: Value) -> Option<Gc<Promise>> {
+    if !value.is_object() {
+        return None;
+    }
+    value.as_object().downcast::<Promise>()
+}
+
+/// PromiseResolve(C, x) where C is %Promise% of `realm` and the steps run no code: x itself for a promise that
+/// is_plain_promise() holds for, whose constructor is C, else a new promise fulfilled with x, for a primitive x and an
+/// object whose "then" the special property cache knows is no function. None, having done nothing, otherwise.
+#[inline(always)]
+pub(crate) fn try_promise_resolve(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    constructor: Value,
+    value: Value,
+    caller: FastPathCaller,
+) -> Option<Gc<Object>> {
+    if !constructor.is_object() || constructor.as_object() != realm.intrinsics().promise_constructor(vm).upcast() {
+        return None;
+    }
+    if value.is_object() {
+        let object = value.as_object();
+        if let Some(promise) = object.downcast::<Promise>() {
+            return is_plain_promise(vm, realm, &promise, caller).then(|| promise.upcast());
+        }
+        if special_property_cache::known(&object, SpecialPropertyKey::Then).is_none_or(|then| then.is_function()) {
+            return None;
+        }
+    }
+    let promise = caller.new_promise(vm, realm)?;
+    promise.fulfill_without_reactions(value);
+    Some(promise.upcast())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +324,7 @@ pub fn safe_promise_resolve(
         .downcast::<PromiseResolvingFunction>()
         .expect("the capability has the resolve function of a Promise");
     if resolve_function.mark_already_resolved() {
-        vm.host_enqueue_promise_job()(vm, deferred_steps, Some(promise.shape().realm()));
+        vm.host_enqueue_promise_job()(vm, PromiseJob::Function(deferred_steps), Some(promise.shape().realm()));
     }
     Ok(Value::UNDEFINED)
 }
@@ -252,27 +359,14 @@ pub struct Promise {
     /// Whether something may resolve the promise: resolving functions CreateResolvingFunctions made for it, or the
     /// direct resolve() of a promise nothing else resolves.
     has_resolver: Cell<bool>,
+    /// [[PromiseFulfillReactions]] and [[PromiseRejectReactions]], as a list that starts at the reactions added last.
+    reactions: NullableMember<PromiseReaction>,
     result: Cell<Value>, // [[PromiseResult]]
-    #[gc(owned = "only the mutator changes the reactions, and only the promise's destructor frees them")]
-    fulfill_reactions: GcRefCell<Vec<Gc<PromiseReaction>>>, // [[PromiseFulfillReactions]]
-    #[gc(owned = "only the mutator changes the reactions, and only the promise's destructor frees them")]
-    reject_reactions: GcRefCell<Vec<Gc<PromiseReaction>>>, // [[PromiseRejectReactions]]
 }
 
-define_cell!(
-    Promise,
-    Object,
-    extends: [Object],
-    external_memory_size: external_memory_size
-);
+const _: () = assert!(size_of::<Promise>() == 48);
 
-// Promise::external_memory_size(), which counts the reactions in place of the storage Object counts.
-impl ExternalMemorySize for Promise {
-    fn external_memory_size(&self) -> usize {
-        self.fulfill_reactions.borrow().capacity() * size_of::<Gc<PromiseReaction>>()
-            + self.reject_reactions.borrow().capacity() * size_of::<Gc<PromiseReaction>>()
-    }
-}
+define_cell!(Promise, Object, extends: [Object]);
 
 impl Deref for Promise {
     type Target = Object;
@@ -284,26 +378,23 @@ impl Deref for Promise {
 
 impl Promise {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<Promise> {
-        realm.create_object(vm, |defer_gc| {
-            Promise::new(defer_gc, vm, realm, realm.intrinsics().promise_prototype(vm))
-        })
+        let shape = realm.intrinsics().new_promise_shape(vm);
+        // NB: Promises have nothing to initialize.
+        allocate_object(vm, |_| Promise::new_with_shape(shape))
     }
 
     pub fn new(_: &DeferGc<'_>, vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Promise {
+        Self::new_with_shape(Object::shape_for_new_object_with_prototype(vm, realm, Some(prototype)))
+    }
+
+    fn new_with_shape(shape: Gc<Shape>) -> Promise {
         Promise {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(prototype),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
+            base: Object::new_with_shape(Self::CLASS, shape, MayInterfereWithIndexedPropertyAccess::No),
             state: Cell::new(PromiseState::Pending),
             is_handled: Cell::new(false),
             has_resolver: Cell::new(false),
+            reactions: NullableMember::null(),
             result: Cell::new(Value::UNDEFINED),
-            fulfill_reactions: GcRefCell::new(Vec::new()),
-            reject_reactions: GcRefCell::new(Vec::new()),
         }
     }
 
@@ -526,6 +617,15 @@ impl Promise {
         Value::UNDEFINED
     }
 
+    /// FulfillPromise for a promise that has no reactions, and that nothing else resolves.
+    pub fn fulfill_without_reactions(&self, value: Value) {
+        assert!(self.state.get() == PromiseState::Pending);
+        assert!(self.reactions.get().is_none() && !self.has_resolver.get());
+        self.has_resolver.set(true);
+        self.result.set(value);
+        self.state.set(PromiseState::Fulfilled);
+    }
+
     // 27.2.1.4 FulfillPromise ( promise, value ), https://tc39.es/ecma262/#sec-fulfillpromise
     pub fn fulfill(&self, vm: &Vm, value: Value) {
         // 1. Assert: The value of promise.[[PromiseState]] is pending.
@@ -545,8 +645,6 @@ impl Promise {
 
         // 7. Perform TriggerPromiseReactions(reactions, value).
         self.trigger_reactions(vm);
-        drop(self.fulfill_reactions.replace(Vec::new()));
-        drop(self.reject_reactions.replace(Vec::new()));
 
         // 8. Return unused.
     }
@@ -578,8 +676,6 @@ impl Promise {
 
         // 8. Perform TriggerPromiseReactions(reactions, reason).
         self.trigger_reactions(vm);
-        drop(self.fulfill_reactions.replace(Vec::new()));
-        drop(self.reject_reactions.replace(Vec::new()));
 
         // 9. Return unused.
     }
@@ -587,19 +683,29 @@ impl Promise {
     // 27.2.1.8 TriggerPromiseReactions ( reactions, argument ), https://tc39.es/ecma262/#sec-triggerpromisereactions
     fn trigger_reactions(&self, vm: &Vm) {
         assert!(self.is_settled());
-        let reactions = if self.state.get() == PromiseState::Fulfilled {
-            &self.fulfill_reactions
+        let reaction_type = if self.state.get() == PromiseState::Fulfilled {
+            PromiseReactionType::Fulfill
         } else {
-            &self.reject_reactions
+            PromiseReactionType::Reject
         };
 
+        // NB: The list starts at the reactions added last, and the jobs are enqueued in the order they were added in.
+        let mut reactions = None;
+        let mut added_before = self.reactions.get();
+        self.reactions.set(None);
+        while let Some(reaction) = added_before {
+            added_before = reaction.next();
+            reaction.set_next(reactions);
+            reactions = Some(reaction);
+        }
+
         // 1. For each element reaction of reactions, do
-        let reaction_count = reactions.borrow().len();
-        for index in 0..reaction_count {
-            let reaction = reactions.borrow()[index];
+        while let Some(reaction) = reactions {
+            reactions = reaction.next();
+            reaction.set_next(None);
 
             // a. Let job be NewPromiseReactionJob(reaction, argument).
-            let job = create_promise_reaction_job(vm, reaction, self.result.get());
+            let job = reaction.job(vm, reaction_type, self.result.get());
 
             // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
             vm.host_enqueue_promise_job()(vm, job.job, job.realm);
@@ -608,7 +714,6 @@ impl Promise {
         // 2. Return unused.
     }
 
-    // 27.2.5.4.1 PerformPromiseThen ( promise, onFulfilled, onRejected [ , resultCapability ] ), https://tc39.es/ecma262/#sec-performpromisethen
     pub fn perform_then(
         &self,
         vm: &Vm,
@@ -616,58 +721,78 @@ impl Promise {
         on_rejected: Value,
         result_capability: Option<Gc<PromiseCapability>>,
     ) -> Value {
+        let functions = ThenFunctions::Values {
+            on_fulfilled,
+            on_rejected,
+        };
+        self.perform_then_with(vm, functions, result_capability)
+    }
+
+    // 27.2.5.4.1 PerformPromiseThen ( promise, onFulfilled, onRejected [ , resultCapability ] ), https://tc39.es/ecma262/#sec-performpromisethen
+    pub fn perform_then_with(
+        &self,
+        vm: &Vm,
+        functions: ThenFunctions,
+        result_capability: Option<Gc<PromiseCapability>>,
+    ) -> Value {
+        let state = self.state.get();
+
         // 1. Assert: IsPromise(promise) is true.
         // 2. If resultCapability is not present, then
         //     a. Set resultCapability to undefined.
 
-        // OPTIMIZATION: A settled promise only uses one of these reactions. Create both reactions for a pending promise, but
-        //               defer their creation until the promise state determines which ones are needed.
-        let create_fulfill_reaction = || {
-            // 3. If IsCallable(onFulfilled) is false, then
-            //     a. Let onFulfilledJobCallback be empty.
-            // 4. Else,
-            //     a. Let onFulfilledJobCallback be HostMakeJobCallback(onFulfilled).
-            let on_fulfilled_job_callback = on_fulfilled
-                .is_function()
-                .then(|| vm.host_make_job_callback()(vm, on_fulfilled.as_function()));
+        let handlers = match functions {
+            ThenFunctions::Values {
+                on_fulfilled,
+                on_rejected,
+            } => {
+                let make_job_callback = |function: Value| {
+                    function
+                        .is_function()
+                        .then(|| vm.host_make_job_callback()(vm, function.as_function()))
+                };
 
-            // 7. Let fulfillReaction be the PromiseReaction Record { [[Capability]]: resultCapability, [[Type]]: fulfill, [[Handler]]: onFulfilledJobCallback }.
-            PromiseReaction::create(
-                vm,
-                PromiseReactionType::Fulfill,
-                result_capability,
-                on_fulfilled_job_callback,
-            )
+                // OPTIMIZATION: A settled promise only uses the handler of one of its reactions.
+                // 3. If IsCallable(onFulfilled) is false, then
+                //     a. Let onFulfilledJobCallback be empty.
+                // 4. Else,
+                //     a. Let onFulfilledJobCallback be HostMakeJobCallback(onFulfilled).
+                let on_fulfilled_job_callback = if state == PromiseState::Rejected {
+                    None
+                } else {
+                    make_job_callback(on_fulfilled)
+                };
+
+                // 5. If IsCallable(onRejected) is false, then
+                //     a. Let onRejectedJobCallback be empty.
+                // 6. Else,
+                //     a. Let onRejectedJobCallback be HostMakeJobCallback(onRejected).
+                let on_rejected_job_callback = if state == PromiseState::Fulfilled {
+                    None
+                } else {
+                    make_job_callback(on_rejected)
+                };
+
+                PromiseReactionHandlers::JobCallbacks {
+                    on_fulfilled: NullableMember::new(on_fulfilled_job_callback),
+                    on_rejected: NullableMember::new(on_rejected_job_callback),
+                }
+            }
+            ThenFunctions::OfAwait(handlers) => handlers,
         };
 
-        let create_reject_reaction = || {
-            // 5. If IsCallable(onRejected) is false, then
-            //     a. Let onRejectedJobCallback be empty.
-            // 6. Else,
-            //     a. Let onRejectedJobCallback be HostMakeJobCallback(onRejected).
-            let on_rejected_job_callback = on_rejected
-                .is_function()
-                .then(|| vm.host_make_job_callback()(vm, on_rejected.as_function()));
+        // 7. Let fulfillReaction be the PromiseReaction Record { [[Capability]]: resultCapability, [[Type]]: fulfill, [[Handler]]: onFulfilledJobCallback }.
+        // 8. Let rejectReaction be the PromiseReaction Record { [[Capability]]: resultCapability, [[Type]]: reject, [[Handler]]: onRejectedJobCallback }.
+        // NB: One cell holds both reactions of a pending promise, and the job of a settled promise holds its reaction.
 
-            // 8. Let rejectReaction be the PromiseReaction Record { [[Capability]]: resultCapability, [[Type]]: reject, [[Handler]]: onRejectedJobCallback }.
-            PromiseReaction::create(
-                vm,
-                PromiseReactionType::Reject,
-                result_capability,
-                on_rejected_job_callback,
-            )
-        };
-
-        match self.state.get() {
+        match state {
             // 9. If promise.[[PromiseState]] is pending, then
             PromiseState::Pending => {
                 // a. Append fulfillReaction as the last element of the List that is promise.[[PromiseFulfillReactions]].
-                let fulfill_reaction = create_fulfill_reaction();
-                self.fulfill_reactions.borrow_mut(vm).push(fulfill_reaction);
-
                 // b. Append rejectReaction as the last element of the List that is promise.[[PromiseRejectReactions]].
-                let reject_reaction = create_reject_reaction();
-                self.reject_reactions.borrow_mut(vm).push(reject_reaction);
+                let reaction = PromiseReaction::create(vm, result_capability, handlers);
+                reaction.set_next(self.reactions.get());
+                self.reactions.set(Some(reaction));
             }
             // 10. Else if promise.[[PromiseState]] is fulfilled, then
             PromiseState::Fulfilled => {
@@ -675,8 +800,7 @@ impl Promise {
                 let value = self.result.get();
 
                 // b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
-                let fulfill_reaction = create_fulfill_reaction();
-                let fulfill_job = create_promise_reaction_job(vm, fulfill_reaction, value);
+                let fulfill_job = handlers.job(vm, result_capability, PromiseReactionType::Fulfill, value);
 
                 // c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
                 vm.host_enqueue_promise_job()(vm, fulfill_job.job, fulfill_job.realm);
@@ -694,8 +818,7 @@ impl Promise {
                 }
 
                 // d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
-                let reject_reaction = create_reject_reaction();
-                let reject_job = create_promise_reaction_job(vm, reject_reaction, reason);
+                let reject_job = handlers.job(vm, result_capability, PromiseReactionType::Reject, reason);
 
                 // e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
                 vm.host_enqueue_promise_job()(vm, reject_job.job, reject_job.realm);

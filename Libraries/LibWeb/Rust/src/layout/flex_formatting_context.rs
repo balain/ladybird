@@ -273,6 +273,8 @@ impl FlexLineItems {
 struct FlexLine {
     items: FlexLineItems,
     cross_size: CssPixels,
+    /// The offset align_all_flex_lines() gives the items of the line, which places its center.
+    cross_center: CssPixels,
     has_baseline_aligned_items: bool,
     remaining_free_space: Option<CssPixels>,
     growth_state: formatting_context::FlexLayoutGrowthState,
@@ -283,6 +285,7 @@ impl Default for FlexLine {
         Self {
             items: FlexLineItems::default(),
             cross_size: CssPixels::default(),
+            cross_center: CssPixels::default(),
             has_baseline_aligned_items: false,
             remaining_free_space: None,
             growth_state: formatting_context::FlexLayoutGrowthState::Growing,
@@ -2476,9 +2479,15 @@ impl<'pass> FlexFormattingContext<'pass> {
     }
 
     fn style_aligns_by_last_baseline(&self, style: StyleValues<'_>) -> bool {
-        // NB: The items of a legacy webkit box align as its -webkit-box-align says, which has no last baseline. Across
-        //     the horizontal axis, items align by their first baseline.
-        if self.is_legacy_webkit_box() || self.cross_axis_is_horizontal() {
+        // NB: The items of a legacy webkit box align as its -webkit-box-align says, which has no last baseline.
+        if self.is_legacy_webkit_box() {
+            return false;
+        }
+        // NB: Across a horizontal cross axis, only an item in a vertical writing mode, whose baselines run along that
+        //     axis, aligns by its last baseline. Other items take its fallback alignment.
+        if self.cross_axis_is_horizontal()
+            && (self.run.pass.frame.is_transposed() || style.writing_mode() == writing_mode::HORIZONTAL_TB)
+        {
             return false;
         }
         if style.align_self() == align_self::AUTO {
@@ -3251,6 +3260,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             // https://drafts.csswg.org/css-flexbox-1/#flex-lines
             // 'align-content' does not apply to single-line flex containers, so place the line at cross-start.
             let center = self.flex_lines[0].cross_size / 2;
+            self.flex_lines[0].cross_center = center;
             for item_position in 0..self.flex_lines[0].items.len() {
                 let index = self.flex_lines[0].items.at(item_position);
                 self.flex_items[index].cross_offset += center;
@@ -3301,6 +3311,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             } else {
                 start + self.flex_lines[line_index].cross_size / 2
             };
+            self.flex_lines[line_index].cross_center = center;
             for item_position in 0..self.flex_lines[line_index].items.len() {
                 let index = self.flex_lines[line_index].items.at(item_position);
                 self.flex_items[index].cross_offset += center;
@@ -3357,12 +3368,6 @@ impl<'pass> FlexFormattingContext<'pass> {
         {
             return None;
         }
-        // NB: The measurement lays the item out with an indefinite block size, which an item with a definite cross size
-        //     may lay out differently (a percentage block size inside it resolves only against the definite size), so
-        //     such an item sizes the line by its outer size.
-        if self.has_definite_cross_size(index) {
-            return None;
-        }
         let item = &self.flex_items[index];
         let mut metrics = self.flex_item_details[index].cells;
         Self::size_item_cells_for_its_run(
@@ -3379,22 +3384,29 @@ impl<'pass> FlexFormattingContext<'pass> {
                 metrics.margin_box_top(collapsed) + item.hypothetical_cross_size + metrics.border_box_bottom(collapsed),
             );
         }
-        let baseline_set = if self.item_aligns_by_last_baseline(index) {
-            formatting_context::BaselineSet::Last
-        } else {
-            formatting_context::BaselineSet::First
-        };
+        let baseline_set = self.item_baseline_set_in_frame(index);
         // NB: Where the measurement gives no baselines to go by, the item's laid-out baseline may still come from its
         //     contents (a size-contained box keeps them), so it sizes the line by its outer size. So does an item the
         //     measurement lays out at another block size than its hypothetical cross size (where a minimum size or an
         //     aspect ratio sizes it), as its contents may then lay out differently.
+        // NB: An item with a definite cross size lays out at it, as a percentage block size inside it resolves only
+        //     against the definite size.
+        let definite_cross_size = self
+            .has_definite_cross_size(index)
+            .then_some(item.hypothetical_cross_size);
         let (content_baselines, measured_block_size) = self.sizing().content_baselines_at_inline_size(
             item.box_,
             item.main_size?,
+            definite_cross_size,
             self.item_containing_block_constraints(),
         )?;
-        if measured_block_size != item.hypothetical_cross_size {
+        if definite_cross_size.is_none() && measured_block_size != item.hypothetical_cross_size {
             return None;
+        }
+        if baseline_set == formatting_context::BaselineSet::Last
+            && let Some(baseline) = self.scroll_container_last_baseline_with(index, content_baselines, &metrics)
+        {
+            return Some(baseline);
         }
         Some(formatting_context::box_baseline_with_content_baselines(
             &self.run.pass,
@@ -3425,10 +3437,44 @@ impl<'pass> FlexFormattingContext<'pass> {
     // INTEROP: The cross-start edge of a wrap-reverse container is its bottom, so its first-baseline items align at the
     //          bottom and its last-baseline items at the top, as in other engines.
     fn item_baseline_group_aligns_at_end(&self, index: usize) -> bool {
+        // https://drafts.csswg.org/css-align-3/#baseline-sharing-group
+        // NB: Across a horizontal cross axis, an item in an orthogonal flow has its baselines at the physical side its
+        //     block-start or block-end edge is on. Items whose baselines are on the same side share a group, whether
+        //     they align by their first or their last ones, which item_baseline_aligns_at_right_edge() tells apart.
+        if self.cross_axis_is_horizontal()
+            && !self.run.pass.frame.is_transposed()
+            && self.item_establishes_orthogonal_flow(index)
+        {
+            return false;
+        }
         let wrap_reverse = self.used_flex_wrap() == flex_wrap::WRAP_REVERSE
-            && !self.cross_axis_is_horizontal()
-            && !self.run.pass.frame.is_transposed();
-        self.item_aligns_by_last_baseline(index) != wrap_reverse
+            && (!self.cross_axis_is_horizontal() || self.run.pass.frame.is_transposed());
+        // NB: An item whose block flow runs against the container's has its first baselines at its cross-end side.
+        (self.item_aligns_by_last_baseline(index) != wrap_reverse) != self.item_block_flow_is_opposite(index)
+    }
+
+    /// Whether the item's block flow runs against the container's, which puts its first baselines at its cross-end side.
+    fn item_block_flow_is_opposite(&self, index: usize) -> bool {
+        let block_flow_is_right_to_left =
+            |writing_mode: u8| matches!(writing_mode, writing_mode::VERTICAL_RL | writing_mode::SIDEWAYS_RL);
+        // NB: Only an item whose writing mode is vertical, as the container's is, has a block flow that can run against
+        //     it.
+        let item_writing_mode = self.flex_item_details[index].inputs.style.writing_mode();
+        let container_writing_mode = self.container.style.writing_mode();
+        !self.item_establishes_orthogonal_flow(index)
+            && item_writing_mode != writing_mode::HORIZONTAL_TB
+            && container_writing_mode != writing_mode::HORIZONTAL_TB
+            && block_flow_is_right_to_left(item_writing_mode) != block_flow_is_right_to_left(container_writing_mode)
+    }
+
+    /// The baseline set that picks the item's baseline: its own, or for an item whose block flow runs against the
+    /// container's, whose lines are in the reverse order in the container's frame, the other one.
+    fn item_baseline_set_in_frame(&self, index: usize) -> formatting_context::BaselineSet {
+        if self.item_aligns_by_last_baseline(index) != self.item_block_flow_is_opposite(index) {
+            formatting_context::BaselineSet::Last
+        } else {
+            formatting_context::BaselineSet::First
+        }
     }
 
     fn item_establishes_orthogonal_flow(&self, index: usize) -> bool {
@@ -3443,7 +3489,9 @@ impl<'pass> FlexFormattingContext<'pass> {
         item.alignment_facts.alignment.position == SelfPosition::Baseline
             && !item.margins.cross_before_is_auto
             && !item.margins.cross_after_is_auto
-            && (!self.item_baseline_is_synthesized(index) || !self.run.pass.frame.is_transposed())
+            && (!self.item_baseline_is_synthesized(index)
+                || !self.run.pass.frame.is_transposed()
+                || self.cross_axis_is_horizontal())
     }
 
     /// Whether the item is placed flush against the right edge of the line, aligned with the other items there by the
@@ -3458,7 +3506,12 @@ impl<'pass> FlexFormattingContext<'pass> {
             return false;
         }
         if self.item_establishes_orthogonal_flow(index) {
-            self.flex_item_details[index].inputs.style.block_axis_is_reverse()
+            // NB: A first-baseline group aligns at the block-start side of its items, and a last-baseline one at their
+            //     block-end side.
+            // A wrap-reverse container mirrors where the groups are placed.
+            (self.flex_item_details[index].inputs.style.block_axis_is_reverse()
+                != self.item_aligns_by_last_baseline(index))
+                != (self.used_flex_wrap() == flex_wrap::WRAP_REVERSE)
         } else {
             self.cross_axis_is_reverse()
         }
@@ -3482,11 +3535,29 @@ impl<'pass> FlexFormattingContext<'pass> {
             // its baselines.
             let collapsed = metrics.uses_collapsing_borders_model();
             let margin_box_left = metrics.margin_left() + metrics.border_box_left(collapsed);
-            return match extras.orthogonal_flow_baselines.and_then(|baselines| baselines.first) {
+            let aligns_by_last_baseline = self.item_aligns_by_last_baseline(index);
+            let baseline = extras.orthogonal_flow_baselines.and_then(|baselines| {
+                if aligns_by_last_baseline {
+                    baselines.last
+                } else {
+                    baselines.first
+                }
+            });
+            return match baseline {
                 Some(baseline) => margin_box_left + baseline,
                 // https://drafts.csswg.org/css-align-3/#synthesize-baseline
                 // The alphabetic baseline is synthesized from the line-under edge of the border box: its left edge
                 // across the physical horizontal axis, and its bottom edge across the physical vertical one.
+                // NB: Where the dominant baseline is central, it is synthesized halfway between the border box edges.
+                None if self.run.pass.frame.is_transposed()
+                    && formatting_context::dominant_baseline_is_central(self.style(self.run.box_)) =>
+                {
+                    metrics.margin_left()
+                        + (metrics.border_box_left(collapsed)
+                            + metrics.content_inline_size()
+                            + metrics.border_box_right(collapsed))
+                            / 2
+                }
                 None if self.run.pass.frame.is_transposed() => {
                     margin_box_left + metrics.content_inline_size() + metrics.border_box_right(collapsed)
                 }
@@ -3499,11 +3570,7 @@ impl<'pass> FlexFormattingContext<'pass> {
                 + metrics.content_block_size()
                 + metrics.border_box_bottom(collapsed);
         }
-        let baseline_set = if self.item_aligns_by_last_baseline(index) {
-            formatting_context::BaselineSet::Last
-        } else {
-            formatting_context::BaselineSet::First
-        };
+        let baseline_set = self.item_baseline_set_in_frame(index);
         let box_ = self.flex_items[index].box_;
         let (baseline, source) = formatting_context::box_baseline_and_source(
             &self.run.pass,
@@ -3512,12 +3579,12 @@ impl<'pass> FlexFormattingContext<'pass> {
             baseline_set,
             extras.content_baselines,
         );
-        if !self.run.pass.frame.is_transposed() {
-            return baseline;
-        }
         if baseline_set == formatting_context::BaselineSet::Last
             && let Some(baseline) = self.scroll_container_last_baseline(index)
         {
+            return baseline;
+        }
+        if !self.run.pass.frame.is_transposed() {
             return baseline;
         }
         // https://drafts.csswg.org/css-writing-modes-4/#line-orientation
@@ -3547,27 +3614,38 @@ impl<'pass> FlexFormattingContext<'pass> {
         }
     }
 
-    /// For an item that is a scroll container in a vertical container, the last baseline of its contents, from its
-    /// margin-box block-start edge, both to align by and to give the container.
+    /// For an item that is a scroll container, the last baseline of its contents, from its margin-box block-start edge,
+    /// both to align by and to give the container.
     fn scroll_container_last_baseline(&self, index: usize) -> Option<CssPixels> {
+        let extras = &self.flex_item_details[index];
+        self.scroll_container_last_baseline_with(index, extras.content_baselines, &extras.cells)
+    }
+
+    /// The last baseline `scroll_container_last_baseline` gives an item whose contents give it `content_baselines`, at
+    /// the size `metrics` gives it.
+    fn scroll_container_last_baseline_with(
+        &self,
+        index: usize,
+        content_baselines: formatting_context::DerivedBaselines,
+        metrics: &impl BoxMetricCells,
+    ) -> Option<CssPixels> {
         let box_ = self.flex_items[index].box_;
         let extras = &self.flex_item_details[index];
-        let last = extras.content_baselines.last?;
-        // INTEROP: In a vertical flex container, other engines align a scroll container by the last baseline of its
-        //          contents, rather than by its block-end margin edge.
+        let last = content_baselines.last?;
+        // INTEROP: Like other engines, a scroll container is aligned by the last baseline of its contents, rather than
+        //          by its block-end margin edge. A flex item is no block-level or inline-level box, which the legacy
+        //          rule for scroll containers covers.
         // FIXME: So would a line-clamp container, by its last line before the clamp point, but its content baselines
         //        don't stop there yet.
-        if !self.run.pass.frame.is_transposed()
-            || !self.facts(box_).is_scroll_container()
+        if !self.facts(box_).is_scroll_container()
             || block_formatting_context::is_line_clamp_container(&self.facts(box_))
         {
             return None;
         }
-        let metrics = &extras.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         // https://drafts.csswg.org/css-writing-modes-4/#line-orientation
         let last = if extras.inputs.style.writing_mode() == writing_mode::VERTICAL_LR {
-            last + extras.content_baselines.last_mirror_shift
+            last + content_baselines.last_mirror_shift
         } else {
             last
         };
@@ -3640,10 +3718,29 @@ impl<'pass> FlexFormattingContext<'pass> {
                 .map(|participant| self.flex_items[participant.0].outer_cross_size() - participant.2)
                 .max()
                 .unwrap_or_default();
-            let mut last_baseline_items: Vec<usize> = participants
+            // NB: The groups that move as a whole where they overflow the line at its cross-start edge: the one at the
+            //     cross-end edge, and across a horizontal cross axis, the orthogonal one at the right edge.
+            let mut end_group: Vec<usize> = participants
                 .iter()
                 .map(|participant| participant.0)
                 .filter(|&index| self.item_baseline_group_aligns_at_end(index))
+                .collect();
+            let right_edge_group: Vec<usize> = participants
+                .iter()
+                .map(|participant| participant.0)
+                .filter(|&index| {
+                    self.item_establishes_orthogonal_flow(index) && self.item_baseline_aligns_at_right_edge(index)
+                })
+                .collect();
+            let left_edge_group: Vec<usize> = participants
+                .iter()
+                .map(|participant| participant.0)
+                .filter(|&index| {
+                    self.cross_axis_is_horizontal()
+                        && !self.run.pass.frame.is_transposed()
+                        && self.item_establishes_orthogonal_flow(index)
+                        && !self.item_baseline_aligns_at_right_edge(index)
+                })
                 .collect();
             for (index, at_right_edge, baseline) in participants {
                 if self.item_baseline_group_aligns_at_end(index) {
@@ -3659,23 +3756,62 @@ impl<'pass> FlexFormattingContext<'pass> {
                 }
             }
             // https://drafts.csswg.org/css-align-3/#overflow-values
-            // NB: The fallback alignment of last baseline is safe, so a last-baseline group that overflows the line at its
+            // NB: The fallback alignment of baseline alignment is safe, so a group that overflows the line at its
             //     cross-start edge is moved, as a whole, to that edge.
-            let half_line = line_cross_size / 2;
+            // NB: Across a horizontal cross axis, the lines are aligned already, so the start of this one is half its
+            //     cross size before its center. Otherwise the items are still placed around the center of their line.
+            let line_start = if self.cross_axis_is_horizontal() && !self.run.pass.frame.is_transposed() {
+                self.flex_lines[line_index].cross_center - line_cross_size / 2
+            } else {
+                -(line_cross_size / 2)
+            };
             // NB: The bottom-aligned first-baseline group of a wrap-reverse container is at its cross-start edge
             //     already.
-            last_baseline_items.retain(|&index| self.item_aligns_by_last_baseline(index));
-            let overflow_at_start = last_baseline_items
-                .iter()
-                .map(|&index| {
-                    let item = &self.flex_items[index];
-                    item.cross_offset - item.margins.cross_before - item.borders_and_padding.cross_before + half_line
-                })
-                .min()
-                .unwrap_or_default();
-            if overflow_at_start < CssPixels::default() {
-                for &index in &last_baseline_items {
-                    self.flex_items[index].cross_offset -= overflow_at_start;
+            let wrap_reverse = self.used_flex_wrap() == flex_wrap::WRAP_REVERSE;
+            end_group.retain(|&index| !wrap_reverse || self.item_aligns_by_last_baseline(index));
+            let reversed_horizontal_cross_axis =
+                self.cross_axis_is_horizontal() && !self.run.pass.frame.is_transposed() && self.cross_axis_is_reverse();
+            // NB: Where the horizontal cross axis is reversed, its cross-start edge is the right edge of the line, which
+            //     every group, the orthogonal one at the left edge included, is kept from overflowing.
+            let (groups_from_start, groups_from_end) = if reversed_horizontal_cross_axis {
+                (Vec::new(), vec![end_group, right_edge_group, left_edge_group])
+            } else {
+                (vec![end_group, right_edge_group], Vec::new())
+            };
+            for group in groups_from_start {
+                let overflow_at_start = group
+                    .iter()
+                    .map(|&index| {
+                        let item = &self.flex_items[index];
+                        item.cross_offset
+                            - item.margins.cross_before
+                            - item.borders_and_padding.cross_before
+                            - line_start
+                    })
+                    .min()
+                    .unwrap_or_default();
+                if overflow_at_start < CssPixels::default() {
+                    for &index in &group {
+                        self.flex_items[index].cross_offset -= overflow_at_start;
+                    }
+                }
+            }
+            let line_end = line_start + line_cross_size;
+            for group in groups_from_end {
+                let overflow_at_end = group
+                    .iter()
+                    .map(|&index| {
+                        let item = &self.flex_items[index];
+                        item.cross_offset - item.margins.cross_before - item.borders_and_padding.cross_before
+                            + item.outer_cross_size()
+                            - line_end
+                    })
+                    .max()
+                    .unwrap_or_default();
+                if overflow_at_end > CssPixels::default() {
+                    for &index in &group {
+                        self.flex_items[index].cross_offset -= overflow_at_end;
+                    }
                 }
             }
         }
@@ -3968,11 +4104,7 @@ impl<'pass> FlexFormattingContext<'pass> {
                 .percentage_block_insets_of_root_children_have_definite_basis(&self.container_cells),
         );
         debug_assert_eq!(plan.fc_type, formatting_context::FormattingContextType::Block);
-        Some(formatting_context::ChildRunShape {
-            node,
-            key: fc_run_cache::LayoutRequest::new(&self.run.pass, plan.fc_type, plan.input, cells),
-            root_containing_block: plan.root_containing_block,
-        })
+        Some(plan.into_shape(&self.run.pass, node, cells))
     }
 
     /// Whether the table box in the wrapper of item `index` has a block size of its own that gives its rows a minimum,
@@ -4209,11 +4341,11 @@ impl<'pass> FlexFormattingContext<'pass> {
                     flex_basis: if style.flex_basis_is_content() {
                         "content".to_string()
                     } else {
-                        crate::css::serialize::serialize_computed_size(style.flex_basis())
+                        style.flex_basis().serialize()
                     },
-                    main_size_property: crate::css::serialize::serialize_computed_size(main_size_property),
-                    main_min_size_property: crate::css::serialize::serialize_computed_size(main_min_size_property),
-                    main_max_size_property: crate::css::serialize::serialize_computed_size(main_max_size_property),
+                    main_size_property: main_size_property.serialize(),
+                    main_min_size_property: main_min_size_property.serialize(),
+                    main_max_size_property: main_max_size_property.serialize(),
                     flex_grow: self.flex_item_details[index].inputs.flex_grow_factor,
                     flex_shrink: self.flex_item_details[index].inputs.flex_shrink_factor,
                 });
@@ -5339,21 +5471,22 @@ impl<'pass> FlexFormattingContext<'pass> {
         //    container's main-axis baseline is the baseline of those flex items.
         // https://drafts.csswg.org/css-align-3/#baseline-export
         // NB: The first baseline set comes from the first-baseline group if there is one, and the last baseline set
-        //     from the last-baseline group. Only the first baseline set falls back to the other group. Either way,
-        //     an item gives the baseline its group aligns by.
-        let participant_in_group = |aligns_by_last_baseline: bool| {
+        //     from the last-baseline group. Each falls back to the other group. Either way, an item gives the baseline
+        //     its group aligns by.
+        // NB: An item whose block flow runs against the container's belongs to the group of the other baseline set, as
+        //     its lines are in reverse order in the container's frame.
+        let participant_in_group = |set: formatting_context::BaselineSet| {
             items.iter().find(|&index| {
-                self.item_participates_in_baseline_alignment(index)
-                    && self.item_aligns_by_last_baseline(index) == aligns_by_last_baseline
+                self.item_participates_in_baseline_alignment(index) && self.item_baseline_set_in_frame(index) == set
             })
         };
-        let participating = if baseline_set == formatting_context::BaselineSet::First {
-            participant_in_group(false)
-                .map(|index| (index, formatting_context::BaselineSet::First))
-                .or_else(|| participant_in_group(true).map(|index| (index, formatting_context::BaselineSet::Last)))
-        } else {
-            participant_in_group(true).map(|index| (index, formatting_context::BaselineSet::Last))
+        let other_set = match baseline_set {
+            formatting_context::BaselineSet::First => formatting_context::BaselineSet::Last,
+            formatting_context::BaselineSet::Last => formatting_context::BaselineSet::First,
         };
+        let participating = participant_in_group(baseline_set)
+            .map(|index| (index, baseline_set))
+            .or_else(|| participant_in_group(other_set).map(|index| (index, other_set)));
         // 2. Otherwise, the flex container's first (last) main-axis baseline set is generated from the alignment
         //    baseline of the startmost (endmost) flex item. If that item has no alignment baseline, then one is first
         //    synthesized from its border edges.

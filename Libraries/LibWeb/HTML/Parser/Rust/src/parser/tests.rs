@@ -27,7 +27,7 @@ impl ScriptCreatedParser {
         test_host::reset();
         let mut parser = Self {
             parser: TreeConstruction::default(),
-            tokenizer: HtmlTokenizer::new(Vec::<u8>::new()),
+            tokenizer: HtmlTokenizer::new(Utf16View::Latin1(&[])),
         };
         parser.tokenizer().set_input_stream_closed(false);
         parser.tokenizer().update_insertion_point();
@@ -75,7 +75,9 @@ impl ScriptCreatedParser {
     fn close(&mut self) {
         self.tokenizer().insert_eof();
         self.run(false);
-        unsafe { TreeConstruction::pop_all_open_elements(&raw mut self.parser, &TEST_HOST) };
+        unsafe {
+            TreeConstruction::pop_all_open_elements(&raw mut self.parser, &TEST_HOST, test_host::fake_parser_host())
+        };
     }
 }
 

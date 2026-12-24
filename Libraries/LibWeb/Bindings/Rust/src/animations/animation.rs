@@ -21,8 +21,8 @@ use libweb_rust::AnimationRecordRef;
 use libweb_rust::web_animations::{
     AnimationException, AnimationInterfaceKind, AnimationProcedure, AttachmentRangeEdgeValue, CssAnimationFlag,
     EffectRecordRef, HostEffect, HostEffectKind, PROPERTY_ID_ANIMATION_RANGE_END, PROPERTY_ID_ANIMATION_RANGE_START,
-    PendingAnimationEvent, PlaybackEventType, StyleValue, attachment_range_edge_from_computed_value,
-    numeric_type_matches_time, parse_property_value, style_value_as_host_ptr, style_value_from_host,
+    PendingAnimationEvent, PlaybackEventType, absolutize_style_value, attachment_range_edge_from_computed_value,
+    numeric_type_matches_time, parse_property_value, style_value_has_relative_length,
 };
 
 use super::animation_effect::{AnyAnimationEffect, effect_object};
@@ -58,7 +58,6 @@ unsafe extern "C" {
         pseudo_element: u8,
         scope: StyleUpdateScope,
     );
-    fn web_animation_absolutize_style_value(document: *mut c_void, value: *const c_void) -> *const c_void;
     fn web_animation_append_pending_playback_event(
         document: *mut c_void,
         animation: *const c_void,
@@ -518,6 +517,7 @@ impl Animation {
         Ok(self
             .record
             .timeline()
+            .filter(libweb_rust::web_animations::TimelineRecordRef::is_exposed_to_script)
             .map(|timeline| timeline_object_of_record(cx.vm(), &timeline)))
     }
 
@@ -552,7 +552,10 @@ impl Animation {
         // If all of the following conditions are true:
         //  - The animation is associated with a progress-based timeline, and
         //  - time is not a CSSNumericValue with percent units:
+        // AD-HOC: An unresolved time is valid for a progress-based timeline too, as other engines agree. The callers
+        //         handle it as their procedures say.
         if progress_based
+            && time.is_some()
             && !numeric_type
                 .as_ref()
                 .is_some_and(|numeric_type| numeric_type.matches_percentage())
@@ -692,8 +695,8 @@ impl Animation {
         self.set_range_edge(cx, value, true)
     }
 
-    fn set_range_edge(&self, _: &BrandedCallContext<'_>, value: TimelineRangeValue, is_end: bool) -> WebIdlResult<()> {
-        let edge = parse_timeline_range_edge(document_of_realm(self.realm), value, is_end)?;
+    fn set_range_edge(&self, cx: &BrandedCallContext<'_>, value: TimelineRangeValue, is_end: bool) -> WebIdlResult<()> {
+        let edge = parse_timeline_range_edge(cx, document_of_realm(self.realm), value, is_end)?;
         self.record.set_range_edge(is_end, edge, perform_host_effect);
         // AD-HOC: Like the timeline, a range edge script sets takes precedence over the animation-range-start or
         //         animation-range-end property from then on, as WPT expects
@@ -1004,6 +1007,7 @@ fn invalid_timeline_range() -> Exception {
 /// The edge `value` gives as the start of an attachment range, or as its end where `is_end`, for the host's
 /// `DOM::Document` `document`.
 pub(crate) fn parse_timeline_range_edge(
+    cx: &BrandedCallContext<'_>,
     document: NonNull<c_void>,
     value: TimelineRangeValue,
     is_end: bool,
@@ -1021,16 +1025,21 @@ pub(crate) fn parse_timeline_range_edge(
     let parse = |text: &Utf16String| -> WebIdlResult<AttachmentRangeEdgeValue> {
         let parsed = parse_property_value(property, text).ok_or_else(invalid_timeline_range)?;
         // NB: Arbitrary substitution functions and CSS-wide keywords have nothing to substitute or inherit from here.
-        if parsed.is_css_wide_keyword() || parsed.is_unresolved() || parsed.is_pending_substitution() {
+        // AD-HOC: Relative lengths are not allowed, as they have no element to resolve against. This matches other
+        //         engines. See https://github.com/w3c/csswg-drafts/issues/13852
+        if parsed.is_css_wide_keyword()
+            || parsed.is_unresolved()
+            || parsed.is_pending_substitution()
+            || style_value_has_relative_length(&parsed)
+        {
             return Err(invalid_timeline_range());
         }
-        // SAFETY: The document and the value are live, and the host hands over a reference to the absolutized value.
-        let computed: StyleValue = unsafe {
-            style_value_from_host(web_animation_absolutize_style_value(
-                document.as_ptr(),
-                style_value_as_host_ptr(&parsed),
-            ))
-        };
+        // SAFETY: The document is live, and a node.
+        let computed = absolutize_style_value(
+            cx,
+            unsafe { document.cast::<libweb_rust::dom::node::NodeCell>().as_ref() },
+            &parsed,
+        );
         attachment_range_edge_from_computed_value(&computed, is_end).ok_or_else(invalid_timeline_range)
     };
     let normal = || Utf16String::from_ascii(b"normal");
@@ -1075,19 +1084,6 @@ pub unsafe extern "C" fn web_animation_object_settings_object(animation: *const 
     existing_animation_object(&animation).map_or(core::ptr::null_mut(), |object| {
         settings_object_of_realm(Vm::of_this_thread(), object.realm).as_ptr()
     })
-}
-
-/// The bytes of the object of the animation and of the object of its associated effect, or zero where the animation has
-/// no object.
-///
-/// # Safety
-///
-/// `animation` must be an animation the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_animation_object_memory_size(animation: *const c_void) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let animation = unsafe { AnimationRecordRef::retained_from_host(animation) };
-    existing_animation_object(&animation).map_or(0, Animation::memory_size)
 }
 
 /// Performs what a procedure asked of the object of the animation `effect` names, where it has one: settles one of its
@@ -1218,7 +1214,7 @@ fn dispatch_pending_time_event(
         let cx = crate::bindings::world::on_main_thread(vm);
         let document =
             libweb_rust::dom::bindings::node_document(cx, element.cast::<libweb_rust::dom::node::NodeCell>().as_ref());
-        CppDocument::from_raw(core::ptr::from_ref(document).cast_mut().cast())
+        CppDocument::from_raw(core::ptr::from_ref(document.cell()).cast_mut().cast())
     }
     .window()
     .is_some();

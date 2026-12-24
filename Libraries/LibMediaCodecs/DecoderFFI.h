@@ -9,10 +9,18 @@
 #include <AK/SharedMemoryValue.h>
 #include <AK/Time.h>
 #include <AK/Types.h>
+#include <LibMediaCodecs/AudioBlock.h>
 #include <LibMediaCodecs/Color/ColorMetadata.h>
 #include <LibMediaCodecs/DecoderError.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/VideoFramePool.h>
+
+namespace Media::FFmpeg {
+
+class FFmpegAudioEncoder;
+class FFmpegVideoEncoder;
+
+}
 
 // What Rust calls in LibMediaCodecs. Libraries/LibMediaCodecs/Rust/src/ffi.rs declares the same structures and functions.
 
@@ -80,7 +88,7 @@ MEDIACODECS_API Media::DecoderErrorCategory ladybird_media_decoder_error_consume
 MEDIACODECS_API void ladybird_media_video_frame_storage_release(Media::VideoFrameStorage const*);
 
 // Returns one reference to a new pool, or null.
-MEDIACODECS_API Media::VideoFramePool* ladybird_media_video_frame_pool_create(size_t byte_budget);
+MEDIACODECS_API Media::VideoFramePool* ladybird_media_video_frame_pool_create(size_t byte_budget, u32 max_slot_count);
 // May be called on any thread.
 MEDIACODECS_API void ladybird_media_video_frame_pool_release(Media::VideoFramePool const*);
 MEDIACODECS_API void ladybird_media_video_frame_pool_set_slot_freed_callback(Media::VideoFramePool*, LadybirdMediaStorageFreedCallback);
@@ -88,6 +96,17 @@ MEDIACODECS_API void ladybird_media_video_frame_pool_set_slot_freed_callback(Med
 MEDIACODECS_API bool ladybird_media_video_frame_pool_try_acquire(Media::VideoFramePool*, size_t byte_count, LadybirdMediaVideoFramePoolSlot*);
 MEDIACODECS_API void ladybird_media_video_frame_pool_shed_storage(Media::VideoFramePool*);
 MEDIACODECS_API u32 ladybird_media_video_frame_pool_held_slot_count(Media::VideoFramePool const*);
+MEDIACODECS_API bool ladybird_media_write_bgra_as_i420(i32 width, i32 height, u8 const* pixels, size_t byte_count, size_t pitch, u8* slot, size_t slot_size);
+
+MEDIACODECS_API Media::DecoderError* ladybird_media_audio_encoder_create(Media::CodecID, Audio::SampleSpecification const*, int bitrate, Media::FFmpeg::FFmpegAudioEncoder**, int* frame_size);
+MEDIACODECS_API Media::DecoderError* ladybird_media_audio_encoder_encode(Media::FFmpeg::FFmpegAudioEncoder*, Media::AudioBlock const*, void* context, void (*receive_packet)(void*, LadybirdMediaBytes));
+MEDIACODECS_API void ladybird_media_audio_encoder_destroy(Media::FFmpeg::FFmpegAudioEncoder*);
+
+MEDIACODECS_API Media::DecoderError* ladybird_media_video_encoder_create(Media::CodecID, u32 width, u32 height, int bitrate, Media::FFmpeg::FFmpegVideoEncoder**);
+MEDIACODECS_API Media::DecoderError* ladybird_media_video_encoder_load_picture(Media::FFmpeg::FFmpegVideoEncoder*, i32 width, i32 height, u8 bit_depth, bool subsampled_x, bool subsampled_y, u8 const* planes, size_t size);
+// Calls receive_frame only if the encoder produced a frame.
+MEDIACODECS_API Media::DecoderError* ladybird_media_video_encoder_encode(Media::FFmpeg::FFmpegVideoEncoder*, LadybirdMediaDuration, bool as_keyframe, void* context, void (*receive_frame)(void*, bool is_keyframe, LadybirdMediaBytes));
+MEDIACODECS_API void ladybird_media_video_encoder_destroy(Media::FFmpeg::FFmpegVideoEncoder*);
 }
 
 namespace Media {

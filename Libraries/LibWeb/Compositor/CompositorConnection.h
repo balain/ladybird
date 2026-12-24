@@ -21,12 +21,16 @@
 #include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionToServer.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibIPC/ThreadSafeMessagePoster.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Export.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
+
+class RenderClockClientEndpoint;
 
 namespace Compositing::RustFFI {
 
@@ -46,6 +50,12 @@ enum class RasterizationOutcome : u8;
 
 namespace Web::Compositor {
 
+// An image a display list draws, which Rust holds while C++ reads this. One of the pointers is null.
+struct FfiDrawnImage {
+    Gfx::DecodedImageFrame const* frame;
+    EncodedImage const* encoded_image;
+};
+
 // Shared memory made for a message that Rust writes and posts.
 struct FfiSharedBuffer {
     u8* data;
@@ -53,6 +63,15 @@ struct FfiSharedBuffer {
     // A descriptor of the memory of its own, which the caller takes over.
     Core::Handle::NativeType descriptor;
     void* owner;
+};
+
+struct AnimatedImageState {
+    bool is_animating { false };
+    u32 frame_index { 0 };
+    u32 shown_frame_index { 0 };
+    u32 loops_completed { 0 };
+    bool is_open_in_decoder { false };
+    Gfx::IntSize shown_frame_size;
 };
 
 class WEB_API CompositorConnection final
@@ -69,11 +88,7 @@ public:
     void destroy_context(Web::CompositorContextId);
     // Has the Paint thread present frames through this connection from now on.
     void hand_poster_to_paint_thread();
-    void add_animated_image(u64 frame_id, AnimatedImageRegistration const&);
-    void remove_animated_image(u64 frame_id);
-    void start_animated_image(u64 frame_id);
-    void stop_animated_image(u64 frame_id);
-    AnimatedImageState animated_image_state_for_testing(u64 frame_id);
+    AnimatedImageState animated_image_state_for_testing(EncodedImage const&);
     void add_video_sink(Compositing::VideoSinkHandle, NonnullRefPtr<Compositing::VideoFramePresentationPage>);
     void remove_video_sink(Compositing::VideoSinkHandle);
     void release_video_frame_hold(Compositing::VideoSinkHandle, u64 generation);
@@ -85,10 +100,7 @@ public:
     bool register_image_frames(ReadonlySpan<Gfx::DecodedImageFrame const*>);
     bool can_send_message_to_compositor() const;
     u64 serial() const { return m_serial; }
-    Optional<Web::Compositor::PlaceholderCanvasLink> allocate_placeholder_canvas();
-    void release_placeholder_canvas(Compositing::CanvasId);
     void commit_placeholder_canvas(Web::Compositor::PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
-    Web::Compositor::PlaceholderCanvasPixels get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect);
     // Has the compositor rasterize `image` into `target`, and waits for it to.
     bool rasterize_image(Layout::RustFFI::FfiImageRasterization const&, NonnullRefPtr<Gfx::Bitmap> target);
     // Has the compositor rasterize the recording the document of the host took in last into `target`, which holds the
@@ -99,9 +111,6 @@ public:
     Optional<Gfx::FloatRect> drag_image_for_testing(Web::CompositorContextId, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
     void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation);
     void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation);
-    Compositing::WheelEventAnswer take_wheel_event_from_main_thread(Web::CompositorContextId, Web::MouseEvent const&, Compositing::AsyncScrollOperationTracking, Compositing::WheelEventRouting);
-    Compositing::WheelEventAnswer wheel_event_let_through(Web::CompositorContextId, Compositing::WheelStepLetThrough const&, Compositing::AsyncScrollOperationTracking);
-    void wheel_event_canceled(Web::CompositorContextId, u64 wheel_gesture_id);
     String scroll_state_for_testing(Web::CompositorContextId, Web::AsyncScrollNodeStableID stretched_scroller);
     void synchronize_for_testing();
     Optional<Compositing::FirstWheelStepRouteForTesting> route_first_wheel_step_for_testing(Web::CompositorContextId, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels);
@@ -121,11 +130,19 @@ public:
 
     void ensure_video_presentation_channel();
     void ensure_image_decoder_channel();
+    // Whether the compositor decodes anything over that channel. A compositor that is lost does not.
+    void ask_whether_image_decoder_is_in_use(Function<void(bool is_in_use)> on_answer);
+    // Has the compositor decode the image, at the reduction unless a display list draws it, and tells whether it could.
+    void decode_still_image(EncodedImage const&, u8 reduction_denominator, Function<void(bool is_decoded)> on_done);
+    Gfx::IntSize still_image_pixels_for_testing(u64 image_id);
+    bool still_images_await_pixels_for_testing();
+    u64 discard_pixels_of_still_images_for_testing(bool includes_needed_pixels);
+    void set_delay_before_decoding_still_images_smaller_for_testing(Optional<u32> delay_in_milliseconds);
     // Takes up the render clock channel the Browser made between this process and the Compositor, which delivers
     // display ticks over it from then on.
-    void attach_render_clock(IPC::TransportHandle);
+    void attach_render_clock(IPC::ChannelEnd<RenderClockClientEndpoint> const&);
     Function<void(Web::PageId page_id, Web::MouseEvent)> on_mouse_event;
-    Function<void(Web::PageId page_id, Web::KeyEvent)> on_key_event;
+    Function<void(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)> on_keyboard_scroll_finished;
     Function<void(Web::PageId page_id, Web::PinchEvent)> on_pinch_event;
     Function<void()> on_compositor_lost;
     // Asks the Browser to connect this process's media server to the Compositor.
@@ -135,17 +152,15 @@ private:
     virtual void die() override;
 
     virtual void mouse_event(u64 page_id, Web::MouseEvent) override;
-    virtual void key_event(u64 page_id, Web::KeyEvent) override;
+    virtual void did_finish_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll) override;
     virtual void pinch_event(u64 page_id, Web::PinchEvent) override;
     virtual void request_rendering_update() override;
     virtual void rendering_opportunity(Web::CompositorContextId, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) override;
     virtual void async_scroll_updates(Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates) override;
     virtual void animated_content_moved_under_pointer(Web::CompositorContextId, i64 frame_time_nanoseconds) override;
-    virtual void raster_scale_of_embedding_changed(Web::CompositorContextId, double raster_scale) override;
+    virtual void request_image_decoder_channel() override;
     bool did_rasterize(Layout::RustFFI::RasterizationOutcome);
-    virtual void video_sink_is_up_to_date(u64 token) override;
-    virtual void paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId>) override;
-    virtual void remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId) override;
+    virtual void paint_contexts_for_screenshot(Vector<Web::CompositorContextId>, IPC::Reply<>) override;
     virtual void did_lose_compositor() override;
     virtual void placeholder_canvas_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean) override;
     virtual void overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility>) override;
@@ -155,12 +170,12 @@ private:
     // Posts to the transport from any thread: the Paint thread presents through it, and Rust posts what it encodes.
     NonnullRefPtr<IPC::ThreadSafeMessagePoster> m_poster;
 
-    HashMap<Compositing::ScreenshotRequestId, Function<void()>> m_remote_descendant_preparations;
+    IPC::ReplyScope m_remote_descendant_preparations;
+    IPC::ReplyScope m_still_image_decodes;
     // What the compositor process scrolled since the last rendering update adopted it, per context.
     HashMap<Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates> m_pending_async_scroll_updates;
     Atomic<u64> m_next_rasterization_token { 1 };
     u64 m_serial { 0 };
-    u64 m_next_video_sink_up_to_date_token { 1 };
     bool m_has_lost_compositor { false };
     // The media server whose presentation channel the Compositor holds; a replacement server needs a new channel.
     Optional<u64> m_video_presentation_channel_media_client_generation;

@@ -488,6 +488,7 @@ mod tests {
     use crate::css::parser::syntax_parser::parse_shared_stylesheet;
     use crate::css::parser::value_parser::ParseContext;
     use crate::css::rule::RulePayload;
+    use crate::css::style::sheet_fonts::FontRule;
     use crate::css::style_sheet::rust_style_sheet_create;
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -559,25 +560,12 @@ mod tests {
         assert_eq!(snapshot(source.rules()), before);
     }
 
-    fn with_media_width<T>(width: f64, visit: impl FnOnce(MediaEnvironment<'_>) -> T) -> T {
-        use crate::css::parser::query_parser::{
-            FfiMediaFeatureValue, FfiMediaFeatureValueKind, QueryKind, resolve_query_feature,
+    fn with_media_width<T>(width: i32, visit: impl FnOnce(MediaEnvironment<'_>) -> T) -> T {
+        let features = crate::css::media_features::MediaFeatureEnvironment {
+            inner_width: width,
+            ..Default::default()
         };
-        let name: Vec<_> = "width".encode_utf16().collect();
-        let id = usize::from(resolve_query_feature(QueryKind::Media, &name).unwrap().0);
-        let mut values = vec![
-            FfiMediaFeatureValue {
-                kind: FfiMediaFeatureValueKind::Absent,
-                keyword: 0,
-                value: 0.0,
-                second_value: 0.0
-            };
-            id + 1
-        ];
-        values[id].kind = FfiMediaFeatureValueKind::Length;
-        values[id].value = width;
-        let environment = FfiMediaEnvironment::new(&values, None);
-        visit(environment.borrow())
+        visit(FfiMediaEnvironment::new(Some(&features)).borrow())
     }
 
     fn media_at(sheet: &NativeStyleSheet, path: &[usize]) -> MediaList {
@@ -613,27 +601,27 @@ mod tests {
                     .any_changed
             })
         };
-        assert!(!evaluate(&source, 50.0));
+        assert!(!evaluate(&source, 50));
         assert!(!outer.matches());
         assert!(!inner.matches());
         assert!(!unsupported.matches());
         assert!(supported.matches());
         assert!(scoped.matches());
         assert!(function.matches());
-        assert!(evaluate(&source, 150.0));
+        assert!(evaluate(&source, 150));
         assert!(outer.matches());
         assert!(!inner.matches());
-        assert!(!evaluate(&source, 150.0));
-        assert!(evaluate(&source, 250.0));
+        assert!(!evaluate(&source, 150));
+        assert!(evaluate(&source, 250));
         assert!(inner.matches());
-        assert!(evaluate(&source, 50.0));
+        assert!(evaluate(&source, 50));
         assert!(!outer.matches());
         // An inactive ancestor leaves its descendants' last evaluation untouched.
         assert!(inner.matches());
-        assert!(!evaluate(&other, 250.0));
+        assert!(!evaluate(&other, 250));
         assert!(!outer.matches());
-        assert!(evaluate(&source, 250.0));
-        assert!(!evaluate(&source, 250.0));
+        assert!(evaluate(&source, 250));
+        assert!(!evaluate(&source, 250));
     }
 
     #[test]
@@ -643,14 +631,14 @@ mod tests {
         let affected = source.rules().rule_at(1).child_rules().unwrap().rule_at(0).identity;
         let mut first = crate::css::style_sheet::NativeMediaEvaluationState::default();
         let mut second = crate::css::style_sheet::NativeMediaEvaluationState::default();
-        with_media_width(150.0, |environment| {
+        with_media_width(150, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut first, &mut |_, _| {})
                     .any_changed
             );
         });
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut second, &mut |_, _| {})
@@ -658,7 +646,7 @@ mod tests {
             );
             source.visit_conditions(environment, true, &mut |_, _| {});
         });
-        with_media_width(150.0, |environment| {
+        with_media_width(150, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut first, &mut |_, _| panic!(
@@ -667,7 +655,7 @@ mod tests {
                     .any_changed
             );
         });
-        for (state, width, expected) in [(&mut first, 50.0, false), (&mut second, 150.0, true)] {
+        for (state, width, expected) in [(&mut first, 50, false), (&mut second, 150, true)] {
             let mut published = Vec::new();
             with_media_width(width, |environment| {
                 let result = source.evaluate_media_queries(environment, state, &mut |identity, holds| {
@@ -690,14 +678,14 @@ mod tests {
             "@media (min-width: 100px) { @font-face { font-family: Test; src: url(test.woff); } @layer gated { .target {} } }",
         );
         let mut state = crate::css::style_sheet::NativeMediaEvaluationState::default();
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut state, &mut |_, _| {})
                     .any_changed
             );
         });
-        for width in [150.0, 50.0] {
+        for width in [150, 50] {
             with_media_width(width, |environment| {
                 let result = source.evaluate_media_queries(environment, &mut state, &mut |_, _| {});
                 assert!(result.any_changed);
@@ -714,7 +702,7 @@ mod tests {
         let child = sheet("@media (min-width: 100px) { .target {} }");
         let target = child.rules().rule_at(0).child_rules().unwrap().rule_at(0).identity;
         let mut state = crate::css::style_sheet::NativeMediaEvaluationState::default();
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut state, &mut |_, _| {})
@@ -722,7 +710,7 @@ mod tests {
             );
         });
         source.set_import(source.rules().rule_at(0).identity, Some(child.clone()));
-        with_media_width(150.0, |environment| {
+        with_media_width(150, |environment| {
             let mut published = Vec::new();
             let result = source.evaluate_media_queries(environment, &mut state, &mut |identity, holds| {
                 published.push((identity, holds))
@@ -741,14 +729,14 @@ mod tests {
         );
         source.set_import(source.rules().rule_at(0).identity, Some(child.clone()));
         let mut state = crate::css::style_sheet::NativeMediaEvaluationState::default();
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut state, &mut |_, _| {})
                     .any_changed
             );
         });
-        for width in [150.0, 50.0] {
+        for width in [150, 50] {
             with_media_width(width, |environment| {
                 let result = source.evaluate_media_queries(environment, &mut state, &mut |_, _| {});
                 assert!(result.any_changed);
@@ -771,7 +759,7 @@ mod tests {
         }
         let mut media_state = crate::css::style_sheet::NativeMediaEvaluationState::default();
         let media = children.each_ref().map(|child| media_at(child, &[0]));
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut media_state, &mut |_, _| {})
@@ -779,7 +767,7 @@ mod tests {
             )
         });
         assert!(media.iter().all(|list| !list.matches()));
-        with_media_width(150.0, |environment| {
+        with_media_width(150, |environment| {
             assert!(
                 source
                     .evaluate_media_queries(environment, &mut media_state, &mut |_, _| {})
@@ -834,14 +822,14 @@ mod tests {
                 (conditions, import_conditions)
             })
         };
-        assert_eq!(visit(true, 150.0).1, [false, false, false]);
-        with_media_width(150.0, |environment| assert!(imported_media.evaluate(environment)));
-        let (conditions, gates) = visit(true, 150.0);
+        assert_eq!(visit(true, 150).1, [false, false, false]);
+        with_media_width(150, |environment| assert!(imported_media.evaluate(environment)));
+        let (conditions, gates) = visit(true, 150);
         assert_eq!(conditions, [true, true, true, true, true, true, false, true, true]);
         assert_eq!(gates, [true, false, false]);
         let mut media_state = crate::css::style_sheet::NativeMediaEvaluationState::default();
         // Condition publication does not establish the first media-change detection baseline.
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut media_state, &mut |_, _| {})
@@ -849,16 +837,16 @@ mod tests {
             )
         });
         assert_eq!(
-            visit(true, 50.0).0,
+            visit(true, 50).0,
             [true, true, true, true, false, false, false, false, false]
         );
-        visit(true, 150.0);
-        let (conditions, gates) = visit(false, 50.0);
+        visit(true, 150);
+        let (conditions, gates) = visit(false, 50);
         assert_eq!(conditions, [false; 9]);
         assert_eq!(gates, [false; 3]);
         // Publication in another environment must not change the invalidation baseline.
         assert!(outer.matches());
-        with_media_width(50.0, |environment| {
+        with_media_width(50, |environment| {
             assert!(
                 !source
                     .evaluate_media_queries(environment, &mut media_state, &mut |_, _| {})
@@ -918,9 +906,9 @@ mod tests {
                 qualified("根.終", &[])
             ]
         );
-        crate::css::rule::rust_rule_list_remove(source.rules(), 0);
+        source.rules().remove(0);
         assert_eq!(name(&source.rules().rule_at(0)), imported_name);
-        crate::css::rule::rust_rule_list_clear(source.rules());
+        source.rules().clear();
         assert_eq!(name(&anonymous), anonymous_name);
     }
 
@@ -965,7 +953,6 @@ mod tests {
 
     #[test]
     fn ancestor_lifetimes_follow_detachment_and_reparenting() {
-        use crate::css::rule::rust_rule_list_clear;
         fn ancestors(rule: &NativeRule) -> Vec<Rc<NativeRule>> {
             let mut result = Vec::new();
             let mut parent = rule.parent();
@@ -990,7 +977,7 @@ mod tests {
             NativeRuleType::Media,
             NativeRuleType::LayerBlock,
         ]));
-        rust_rule_list_clear(roots);
+        roots.clear();
         assert_eq!(ancestors(&leaf).len(), 3);
         drop(retained);
         assert!(ancestors(&leaf).is_empty());
@@ -999,13 +986,13 @@ mod tests {
         let reparented = ancestors(&leaf);
         assert_eq!(reparented.len(), 1);
         assert_eq!(reparented[0].identity, destination.identity);
-        rust_rule_list_clear(children);
+        children.clear();
         assert!(ancestors(&leaf).is_empty());
     }
 
     #[test]
     fn cssom_access_only_materializes_requested_rules_and_preserves_detached_identities() {
-        use crate::css::rule::{RULE_OWNER_ALLOCATIONS, rule_list_identity_at, rust_rule_list_clear};
+        use crate::css::rule::{RULE_OWNER_ALLOCATIONS, rule_list_identity_at};
 
         let source = sheet(
             "@media all { .first { color: red; } .second { color: blue; } }
@@ -1037,12 +1024,12 @@ mod tests {
         let frames = keyframes.child_rules().unwrap();
         let frame = frames.rule_at(1);
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), before + 4);
-        assert!(frames.rules.borrow().is_none());
-        assert_eq!(frames.exposed_rules.borrow().len(), 1);
-        assert!(list.rules.borrow().is_none());
-        assert!(children.rules.borrow().is_none());
+        assert!(!frames.is_materialized());
+        assert_eq!(frames.exposed_rule_count(), 1);
+        assert!(!list.is_materialized());
+        assert!(!children.is_materialized());
 
-        rust_rule_list_clear(list);
+        list.clear();
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), before + 4);
         assert!(media.parent().is_none());
         assert!(keyframes.parent().is_none());
@@ -1052,9 +1039,7 @@ mod tests {
 
     #[test]
     fn replacement_keeps_new_rules_shared_and_detaches_only_exposed_old_rules() {
-        use crate::css::rule::{
-            RULE_OWNER_ALLOCATIONS, rule_list_identity_at, rust_rule_list_remove_imports, rust_rule_list_replace,
-        };
+        use crate::css::rule::{RULE_OWNER_ALLOCATIONS, rule_list_identity_at};
 
         let old = sheet("@media all { .old { color: red; } .unread { color: blue; } } .other { width: 1px; }");
         let media = old.rules().rule_at(0);
@@ -1062,22 +1047,22 @@ mod tests {
         let replacement = sheet("@media all { .new { color: green; } } .last { width: 2px; }");
         let expected_identity = rule_list_identity_at(replacement.rules(), 0);
         let before = RULE_OWNER_ALLOCATIONS.get();
-        rust_rule_list_remove_imports(replacement.rules());
-        rust_rule_list_replace(old.rules(), replacement.rules());
+        replacement.rules().remove_imports();
+        old.rules().replace(replacement.rules());
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), before);
-        assert!(old.rules().rules.borrow().is_none());
-        assert!(replacement.rules().rules.borrow().is_none());
+        assert!(!old.rules().is_materialized());
+        assert!(!replacement.rules().is_materialized());
         assert!(media.parent().is_none());
         assert_eq!(child.parent().unwrap().identity, media.identity);
         let new_media = old.rules().rule_at(0);
         assert_eq!(new_media.identity, expected_identity);
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), before + 1);
-        assert!(new_media.child_rules().unwrap().rules.borrow().is_none());
+        assert!(!new_media.child_rules().unwrap().is_materialized());
     }
 
     #[test]
     fn shared_rule_traversal_preserves_identities_without_materializing_owners() {
-        use crate::css::rule::{RuleRef, rust_rule_list_count, rust_rule_list_visit_images};
+        use crate::css::rule::{read::RuleRef, rust_rule_list_count};
         use std::ops::ControlFlow;
 
         fn collect(rule: RuleRef<'_>, result: &mut Vec<(u64, u16)>) {
@@ -1095,10 +1080,6 @@ mod tests {
             });
             result
         }
-        unsafe extern "C" fn image(context: *mut c_void, _: *const c_void) {
-            unsafe { *context.cast::<usize>() += 1 };
-        }
-
         let source = sheet(
             "@namespace 色 url(urn:color); .対象 { background-image: url(image.png);
             @media all { color: red; & > .子 { width: 1px; } } }
@@ -1114,17 +1095,14 @@ mod tests {
         let mut namespaces = 0;
         rules.for_each_namespace(|_| namespaces += 1);
         assert_eq!(namespaces, 1);
-        let mut images = 0_usize;
-        unsafe { rust_rule_list_visit_images(rules, (&raw mut images).cast(), image) };
-        assert_eq!(images, 1);
-        let environment = FfiMediaEnvironment::new(&[], None);
+        let environment = FfiMediaEnvironment::new(None);
         let mut media_state = crate::css::style_sheet::NativeMediaEvaluationState::default();
         assert!(
             !source
                 .evaluate_media_queries(environment.borrow(), &mut media_state, &mut |_, _| {})
                 .any_changed
         );
-        assert!(rules.rules.borrow().is_none());
+        assert!(!rules.is_materialized());
 
         rules.materialized_rules();
         assert_eq!(identities(rules), before);
@@ -1231,7 +1209,7 @@ mod tests {
             host: host.host(),
             sheet: compiled_sheet,
         };
-        let environment = FfiMediaEnvironment::new(&[], None);
+        let environment = FfiMediaEnvironment::new(None);
         let borrowed_environment = environment.borrow();
         let mut media_state = crate::css::style_sheet::NativeMediaEvaluationState::default();
         assert!(
@@ -1335,18 +1313,12 @@ mod tests {
                     definitions.properties.set(definitions.properties.get() + 1);
                 }
                 NativeRuleType::CounterStyle | NativeRuleType::FontFace => {
-                    let descriptors =
-                        unsafe { Box::from_raw(crate::css::rule::read::rust_rule_view_descriptors(rule)) };
-                    assert_eq!(descriptors.data().descriptors.len(), 2);
+                    assert_eq!(rule.rule.descriptors().unwrap().descriptors.len(), 2);
                     definitions.descriptors.set(definitions.descriptors.get() + 1);
                 }
                 NativeRuleType::FontFeatureValues => {
-                    let data =
-                        unsafe { Arc::from_raw(crate::css::rule::read::rust_rule_view_font_feature_values(rule)) };
-                    assert_eq!(
-                        crate::css::font_feature_values::rust_font_feature_values_data_family_count(&data),
-                        1
-                    );
+                    let data = rule.rule.font_feature_values().unwrap();
+                    assert_eq!(data.families.len(), 1);
                     definitions.font_features.set(definitions.font_features.get() + 1);
                 }
                 _ => {}
@@ -1366,33 +1338,16 @@ mod tests {
         assert_eq!(definitions.functions.borrow().len(), 1);
         assert_eq!(definitions.descriptors.get(), 2);
         assert_eq!(definitions.font_features.get(), 1);
-        let font_definitions = Definitions::default();
-        unsafe extern "C" fn font_definition(context: *const c_void, rule: &NativeRuleView<'_>) {
-            unsafe { definition(context, rule, FfiUtf16View::default()) };
-        }
-        unsafe {
-            crate::css::rule::read::rust_rule_list_visit_font_rules(
-                source.rules(),
-                (&raw const font_definitions).cast(),
-                font_definition,
-            );
-        }
-        assert_eq!(font_definitions.descriptors.get(), 1);
-        assert_eq!(font_definitions.font_features.get(), 1);
-        let _ = source.rules().visit_descendant_rules(&mut |rule| {
-            if rule.rule_type() == NativeRuleType::FontFace {
-                let descriptors = unsafe {
-                    Box::from_raw(crate::css::rule::read::rust_rule_list_descriptor_snapshot(
-                        source.rules(),
-                        rule.identity(),
-                    ))
-                };
-                assert_eq!(descriptors.data().descriptors.len(), 2);
+        let font_rules = crate::css::style::sheet_fonts::font_rules(&source);
+        assert_eq!(font_rules.len(), 2);
+        for rule in font_rules {
+            match rule {
+                FontRule::FontFace { descriptors, .. } => assert!(descriptors.are_valid()),
+                FontRule::FontValues(families) => assert_eq!(families.len(), 1),
             }
-            std::ops::ControlFlow::Continue(())
-        });
-        assert!(source.rules().rules.borrow().is_none());
-        assert!(child.rules().rules.borrow().is_none());
+        }
+        assert!(!source.rules().is_materialized());
+        assert!(!child.rules().is_materialized());
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), rule_owners);
         assert_eq!(DECLARATION_OWNER_ALLOCATIONS.get(), declaration_owners);
         assert_eq!(
@@ -1405,9 +1360,9 @@ mod tests {
         let layer = source.rules().rule_at(1);
         let style = layer.child_rules().unwrap().rule_at(0);
         assert_eq!(RULE_OWNER_ALLOCATIONS.get(), rule_owners + 2);
-        assert!(source.rules().rules.borrow().is_none());
-        assert!(layer.child_rules().unwrap().rules.borrow().is_none());
-        assert!(style.child_rules().unwrap().rules.borrow().is_none());
+        assert!(!source.rules().is_materialized());
+        assert!(!layer.child_rules().unwrap().is_materialized());
+        assert!(!style.child_rules().unwrap().is_materialized());
         let exposed_host = crate::render_state::TestHost::new();
         let exposed_sheet = add_sheet(&exposed_host);
         let exposed_publication = NativeStylePublication {
@@ -1492,12 +1447,12 @@ mod tests {
 
     #[test]
     fn namespace_parse_context_outlives_the_native_sheet_on_a_worker() {
-        use crate::css::rule::{rust_rule_list_clear, rust_rule_list_namespace_context};
+        use crate::css::rule::rust_rule_list_namespace_context;
         use std::sync::Arc;
         let sheet = sheet("@namespace 色 url(urn:color); @namespace 色 url(urn:other);");
         let namespaces = unsafe { Arc::from_raw(rust_rule_list_namespace_context(sheet.rules())) };
         assert_eq!(namespaces.prefixes.len(), 1);
-        rust_rule_list_clear(sheet.rules());
+        sheet.rules().clear();
         drop(sheet);
         std::thread::spawn(move || {
             let context = ParseContext {
@@ -1541,20 +1496,20 @@ mod tests {
 
     #[test]
     fn native_removal_validation_preserves_the_rule_list() {
-        use crate::css::rule::{RuleRemovalResult, rust_rule_list_remove};
+        use crate::css::rule::RuleRemovalResult;
         let sheet = sheet("@namespace p url(urn:p); div {}");
         let rules = sheet.rules();
         assert_eq!(rules.validate_removal(2), RuleRemovalResult::IndexSizeError);
         assert_eq!(rules.validate_removal(0), RuleRemovalResult::InvalidStateError);
         assert_eq!(rules.materialized_rules().len(), 2);
         assert_eq!(rules.validate_removal(1), RuleRemovalResult::Success);
-        rust_rule_list_remove(rules, 1);
+        rules.remove(1);
         assert_eq!(rules.validate_removal(0), RuleRemovalResult::Success);
     }
 
     #[test]
     fn function_mutation_context_follows_native_membership() {
-        use crate::css::rule::{containing_function, rust_rule_list_clear};
+        use crate::css::rule::containing_function;
         let sheet = sheet("@function --f() { @media all { result: 1px; } }");
         let function = sheet.rules().materialized_rules()[0].clone();
         let body = function.child_rules().unwrap();
@@ -1568,7 +1523,7 @@ mod tests {
         assert_eq!(containing_function(&function), Rc::as_ptr(&function));
         assert_eq!(containing_function(&group), Rc::as_ptr(&function));
         assert_eq!(containing_function(&declarations), Rc::as_ptr(&function));
-        rust_rule_list_clear(body);
+        body.clear();
         assert!(containing_function(&group).is_null());
         assert!(containing_function(&declarations).is_null());
     }
@@ -1615,7 +1570,7 @@ mod tests {
             implicit_scope_root: &|_| 13,
             visit_rule: &visit,
         };
-        style_sheet_visit_compilation(sheet, identity, purpose, FfiMediaEnvironment::new(&[], None), callbacks);
+        style_sheet_visit_compilation(sheet, identity, purpose, FfiMediaEnvironment::new(None), callbacks);
         collection.rules.into_inner()
     }
 
@@ -1685,37 +1640,28 @@ mod tests {
 
     #[test]
     fn keyframe_children_share_declarations_and_track_native_membership() {
-        use crate::css::declaration_block::rust_declaration_block_identity;
-        use crate::css::rule::{rust_rule_declarations, rust_rule_list_clear, rust_rule_list_remove};
         let sheet = sheet("@keyframes 色 { from { opacity: 0.25; } to { opacity: 0.75; } }");
         let rule = sheet.rules().materialized_rules()[0].clone();
         let children = rule.child_rules().unwrap();
         let first = children.materialized_rules()[0].clone();
         assert_eq!(first.declaration_owner_identity(), Some(rule.identity));
-        let native = unsafe { Box::from_raw(rust_rule_declarations(&first)) };
-        let animation = unsafe { Box::from_raw(rust_rule_declarations(&children.rule_at(0))) };
-        assert_eq!(
-            rust_declaration_block_identity(&native),
-            rust_declaration_block_identity(&animation)
-        );
-        rust_rule_list_remove(children, 0);
+        let native = first.declaration_block().unwrap().clone();
+        let animation = children.rule_at(0).declaration_block().unwrap().clone();
+        assert!(native.shares_owner_with(&animation));
+        children.remove(0);
         assert_eq!(first.declaration_owner_identity(), None);
         assert_eq!(children.materialized_rules().len(), 1);
         children.insert(1, first.clone());
         assert_eq!(first.declaration_owner_identity(), Some(rule.identity));
-        let reinserted = unsafe { Box::from_raw(rust_rule_declarations(&children.rule_at(1))) };
-        assert_eq!(
-            rust_declaration_block_identity(&native),
-            rust_declaration_block_identity(&reinserted)
-        );
-        rust_rule_list_clear(children);
+        let reinserted = children.rule_at(1).declaration_block().unwrap().clone();
+        assert!(native.shares_owner_with(&reinserted));
+        children.clear();
         assert_eq!(children.materialized_rules().len(), 0);
         assert_eq!(first.declaration_owner_identity(), None);
     }
 
     #[test]
     fn native_rule_identity_survives_tree_edits() {
-        use crate::css::rule::{rust_rule_list_clear, rust_rule_list_remove, rust_rule_list_replace};
         let source = ".先頭 {} @media all { .兄弟 {} @supports (display: grid) { .対象 { width: 13px } } }";
         let first = sheet(source);
         let second = sheet(source);
@@ -1734,19 +1680,19 @@ mod tests {
         assert_eq!(path(rules, target.identity), [1, 1, 0]);
         assert!(path(other, target.identity).is_empty());
         assert!(path(rules, 0).is_empty());
-        rust_rule_list_remove(rules, 0);
+        rules.remove(0);
         assert_eq!(path(rules, target.identity), [0, 1, 0]);
-        rust_rule_list_remove(children, 0);
+        children.remove(0);
         assert_eq!(path(rules, target.identity), [0, 0, 0]);
-        rust_rule_list_remove(descendants, 0);
+        descendants.remove(0);
         assert!(path(rules, target.identity).is_empty());
         descendants.insert(0, target.clone());
         assert_eq!(path(rules, target.identity), [0, 0, 0]);
-        rust_rule_list_clear(rules);
+        rules.clear();
         assert!(path(rules, target.identity).is_empty());
         rules.insert(0, media.clone());
         assert_eq!(path(rules, target.identity), [0, 0, 0]);
-        rust_rule_list_replace(rules, other);
+        rules.replace(other);
         assert!(path(rules, target.identity).is_empty());
     }
 }

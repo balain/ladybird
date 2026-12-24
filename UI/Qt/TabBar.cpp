@@ -921,6 +921,10 @@ TabBar::TabBar(TabWidget* tab_widget)
         // NB: A selection that moves because its tab closed fades from the picture of the closing tab, if there is one.
         m_previously_selected_tab = selected_tab;
         selected_tab = tab;
+
+        if (selected_tab != m_previously_selected_tab)
+            emit selection_changed();
+
         if ((!m_previously_selected_tab && !m_closing_tab.has_value()) || !isVisible()) {
             m_selection_animation->stop();
             m_selection_progress = 1.0;
@@ -1634,18 +1638,19 @@ void TabBar::paintEvent(QPaintEvent*)
                 tabs_with_cut_titles.set(tab);
             if (title_size.width() > contents_rect.width()) {
                 QRect fade_rect(contents_rect.right() + 1 - TAB_TITLE_FADE_WIDTH, contents_rect.top(), TAB_TITLE_FADE_WIDTH, contents_rect.height());
-                // The fading end gets a clip of its own below, which intersects the tab's clip rather than this one.
-                painter.save();
-                painter.setClipRect(contents_rect.adjusted(0, 0, -TAB_TITLE_FADE_WIDTH, 0), Qt::IntersectClip);
-                painter.drawStaticText(title_position, title_text);
-                painter.restore();
+                if (contents_rect.width() > TAB_TITLE_FADE_WIDTH) {
+                    // The fading end gets a clip of its own below, which intersects the tab's clip rather than this one.
+                    painter.save();
+                    painter.setClipRect(contents_rect.adjusted(0, 0, -TAB_TITLE_FADE_WIDTH, 0), Qt::IntersectClip);
+                    painter.drawStaticText(title_position, title_text);
+                    painter.restore();
+                }
 
                 // NB: Qt draws text with a gradient pen far more slowly than with a solid one, so only the fading end is
                 //     drawn offscreen and faded out there.
-                auto device_pixel_ratio = devicePixelRatioF();
-                // NB: Round up, so the image covers all of the fade at a fractional pixel ratio. It is clipped to it.
-                QImage fade_image(QSize(ceil(fade_rect.width() * device_pixel_ratio), ceil(fade_rect.height() * device_pixel_ratio)), QImage::Format_ARGB32_Premultiplied);
-                fade_image.setDevicePixelRatio(device_pixel_ratio);
+                auto device_transform = painter.deviceTransform();
+                auto image_rect = device_transform.mapRect(QRectF(fade_rect)).toAlignedRect();
+                QImage fade_image(image_rect.size(), QImage::Format_ARGB32_Premultiplied);
                 // NB: An image takes Qt's default DPI, which can differ from this tab bar's, and a painter lays static
                 //     text out again for a font of another DPI. Give the image this tab bar's DPI, or the glyphs of the
                 //     fading end land at other places than those of the rest of the title.
@@ -1654,19 +1659,24 @@ void TabBar::paintEvent(QPaintEvent*)
                 fade_image.fill(Qt::transparent);
                 {
                     QPainter fade_painter(&fade_image);
+                    // Translate by whole device pixels. Converting the offset to logical pixels and back can change
+                    // which subpixel position Qt picks for a glyph.
+                    fade_painter.setTransform(device_transform * QTransform::fromTranslate(-image_rect.x(), -image_rect.y()));
                     fade_painter.setFont(title_font);
                     fade_painter.setPen(tab_text_color);
-                    fade_painter.drawStaticText(title_position - QPointF(fade_rect.topLeft()), title_text);
+                    fade_painter.drawStaticText(title_position, title_text);
 
-                    QLinearGradient fade(0, 0, fade_rect.width(), 0);
+                    QLinearGradient fade(fade_rect.left(), 0, fade_rect.left() + fade_rect.width(), 0);
                     fade.setColorAt(0.0, Qt::black);
                     fade.setColorAt(1.0, Qt::transparent);
                     fade_painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
-                    fade_painter.fillRect(QRect(QPoint(), fade_rect.size()), fade);
+                    fade_painter.fillRect(fade_rect, fade);
                 }
                 // NB: A title narrower than the fade starts fading at its start, never over the icon before it.
                 painter.setClipRect(fade_rect.intersected(contents_rect), Qt::IntersectClip);
-                painter.drawImage(fade_rect.topLeft(), fade_image);
+                fade_image.setDevicePixelRatio(device_transform.m11());
+                auto image_origin = device_transform.inverted().map(QPointF(image_rect.topLeft()));
+                painter.drawImage(image_origin, fade_image);
             } else {
                 painter.setClipRect(contents_rect, Qt::IntersectClip);
                 painter.drawStaticText(title_position, title_text);
@@ -1839,7 +1849,7 @@ void TabBar::mouseMoveEvent(QMouseEvent* event)
 
     if (m_pressed_tab && event->buttons().testFlag(Qt::LeftButton)) {
         auto pressed_tab_index = m_tab_widget ? m_tab_widget->index_of(m_pressed_tab) : -1;
-        if (pressed_tab_index < 0) {
+        if (pressed_tab_index < 0 || pressed_tab_index != currentIndex()) {
             m_pressed_tab = nullptr;
         } else if ((event->pos() - m_drag_start_position).manhattanLength() >= TAB_DRAG_START_DISTANCE) {
             start_tab_drag(pressed_tab_index);
@@ -2634,10 +2644,12 @@ void TabBar::start_strip_drag(int index)
 
     m_strip_drag_card->show();
     m_strip_drag_card->raise();
-    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, [this] {
+    auto cancel = [this] {
         end_strip_drag();
         clear_drop_preview();
-    });
+    };
+    connect(this, &TabBar::selection_changed, m_strip_drag_card, cancel);
+    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, AK::move(cancel));
     QApplication::instance()->installEventFilter(m_strip_drag_cancellation_filter);
 
     update_tab_button_geometry();
@@ -2860,13 +2872,14 @@ void TabBar::update_capture_indicators()
         return;
 
     auto indicators_changed = false;
-    auto update_indicators = [&](HashMap<Tab const*, TabCaptureIndicator*>& indicators, TabCaptureIndicator::Device device, WebView::TabIndicator tab_indicator) {
+    for (auto device : WebView::CAPTURE_DEVICES) {
         HashTable<Tab const*> capturing_tabs;
         for (int index = 0; index < count(); ++index) {
-            if (auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr; tab && tab->is_loaded() && tab->view().tab_indicator_visible(tab_indicator))
+            if (auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr; tab && tab->is_loaded() && tab->view().tab_indicator_visible(WebView::tab_indicator_of(device)))
                 capturing_tabs.set(tab);
         }
 
+        auto& indicators = m_capture_indicators.ensure(device);
         indicators.remove_all_matching([&](Tab const* tab, TabCaptureIndicator* indicator) {
             if (capturing_tabs.contains(tab))
                 return false;
@@ -2882,9 +2895,7 @@ void TabBar::update_capture_indicators()
                 indicators_changed = true;
             }
         }
-    };
-    update_indicators(m_microphone_indicators, TabCaptureIndicator::Device::Microphone, WebView::TabIndicator::UsingMicrophone);
-    update_indicators(m_camera_indicators, TabCaptureIndicator::Device::Camera, WebView::TabIndicator::UsingCamera);
+    }
 
     // NB: A horizontal tab with a microphone or a camera has a larger minimum width, and a pinned one with them and a
     //     speaker is wider (see tabSizeHint()).
@@ -2898,25 +2909,25 @@ void TabBar::update_capture_indicators()
     update();
 }
 
-TabCaptureIndicator* TabBar::microphone_indicator(int index) const
+TabCaptureIndicator* TabBar::capture_indicator(int index, WebView::CaptureDevice device) const
 {
     auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
     if (!tab)
         return nullptr;
-    return m_microphone_indicators.get(tab).value_or(nullptr);
-}
-
-TabCaptureIndicator* TabBar::camera_indicator(int index) const
-{
-    auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
-    if (!tab)
+    auto indicators = m_capture_indicators.get(device);
+    if (!indicators.has_value())
         return nullptr;
-    return m_camera_indicators.get(tab).value_or(nullptr);
+    return indicators->get(tab).value_or(nullptr);
 }
 
 int TabBar::capture_indicator_count(int index) const
 {
-    return (microphone_indicator(index) ? 1 : 0) + (camera_indicator(index) ? 1 : 0);
+    auto indicator_count = 0;
+    for (auto device : WebView::CAPTURE_DEVICES) {
+        if (capture_indicator(index, device))
+            ++indicator_count;
+    }
+    return indicator_count;
 }
 
 // The width of the tabs, which the bar reaches past on the page's side, where the selected tab joins the page's frame.
@@ -3844,6 +3855,7 @@ Tab* TabWidget::replace_tab(int index, Tab* widget)
     if (m_tab_bar->currentIndex() >= 0)
         m_stacked_widget->setCurrentIndex(m_tab_bar->currentIndex());
     m_tab_bar->did_replace_tab(*old_widget, *widget);
+    emit tab_replaced(*old_widget, *widget);
 
     m_tab_bar->update();
     m_tab_bar->update_loading_ring_animation();
@@ -3897,6 +3909,7 @@ void TabWidget::did_get_view_of(Tab& tab)
 //     host of another window or goes away. The page area would be empty otherwise until another tab is shown in it.
 void TabWidget::forget_view_of(Tab& tab)
 {
+    dismiss_context_menu(*tab.context_menu());
     if (tab.is_loaded())
         tab.view().removeEventFilter(this);
     disconnect(&tab, &Tab::loaded, this, nullptr);
@@ -6252,20 +6265,21 @@ void TabBarButton::paintEvent(QPaintEvent*)
     painter.drawPixmap(QStyle::alignedRect(layoutDirection(), Qt::AlignCenter, iconSize(), rect()).topLeft(), icon_pixmap);
 }
 
-TabCaptureIndicator::TabCaptureIndicator(Device device, QWidget* parent)
+TabCaptureIndicator::TabCaptureIndicator(WebView::CaptureDevice device, QWidget* parent)
     : QLabel(parent)
-    , m_device(device)
 {
     switch (device) {
-    case Device::Microphone:
+    case WebView::CaptureDevice::Microphone:
         setObjectName("LadybirdTabMicrophone");
         setToolTip("Using your microphone");
         setAccessibleName("Using your microphone");
+        m_icon = ChromeIcon::Microphone;
         break;
-    case Device::Camera:
+    case WebView::CaptureDevice::Camera:
         setObjectName("LadybirdTabCamera");
         setToolTip("Using your camera");
         setAccessibleName("Using your camera");
+        m_icon = ChromeIcon::Camera;
         break;
     }
     setFocusPolicy(Qt::NoFocus);
@@ -6312,8 +6326,7 @@ void TabCaptureIndicator::paintEvent(QPaintEvent*)
     auto const& chrome = Theme::chrome(*this);
     auto takes_icon_color = m_placement != TabBarButton::Placement::Tab && ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Active;
     QRect glyph_rect { (width() - glyph_size) / 2, (height() - glyph_size) / 2, glyph_size, glyph_size };
-    auto icon = m_device == Device::Camera ? ChromeIcon::Camera : ChromeIcon::Microphone;
-    create_chrome_icon(icon, takes_icon_color ? chrome.icon : chrome.muted).paint(&painter, glyph_rect);
+    create_chrome_icon(m_icon, takes_icon_color ? chrome.icon : chrome.muted).paint(&painter, glyph_rect);
 }
 
 }

@@ -10,108 +10,70 @@ use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use libcompositing_rust::display_list::canvas_2d_recorder::PendingBatch;
 use libcompositing_rust::display_list::commands::{CanvasId, FontResourceId, ImageFrameResourceId};
 use libcompositing_rust::ipc_types::Compositing_Canvas2DCommandStreamSegment;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::UpdateCanvas2dStream;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::image_frame::ImageFrameHandle;
+use libipc_rust::wire::{Decode, EndpointMessage, MessageHeader};
 
 use super::host::VideoFrameHold;
+use super::pending_segments::PendingSegments;
 use crate::compositor_connection::CompositorConnection;
 
 #[derive(Default)]
 pub(crate) struct Canvas2DStream {
     pending: Batch,
-    // OPTIMIZATION: The tapes of the segments of a batch make room for as many bytes as the last batch that was sent
-    //               held, up to a limit, so that they do not grow and move again and again as the records of canvases
-    //               that keep drawing come in.
+    /// The number of bytes that the tapes of the last batch that was sent held.
     tape_capacity_hint: usize,
-}
-
-/// The most room that the tapes of the segments of a batch make for the records to come.
-const LARGEST_TAPE_CAPACITY_HINT: usize = 64 * 1024;
-
-struct PendingSegment {
-    connection_serial: u64,
-    segment: Compositing_Canvas2DCommandStreamSegment,
 }
 
 #[derive(Default)]
 struct Batch {
-    segments: Vec<PendingSegment>,
+    segments: PendingSegments,
     command_count: usize,
+    tape_size: usize,
     fonts: HashMap<u64, FontHandle>,
     image_frames: HashMap<u64, ImageFrameHandle>,
     video_frame_holds: Vec<VideoFrameHold>,
-    /// The room that the tapes of the segments of the batch took when they started.
-    reserved_tape_capacity: usize,
 }
 
 impl Batch {
     fn put_back_ahead(&mut self, mut earlier: Batch) {
         let later = std::mem::take(self);
-        earlier.segments.extend(later.segments);
+        earlier.segments.append(later.segments);
         earlier.command_count += later.command_count;
+        earlier.tape_size += later.tape_size;
         earlier.fonts.extend(later.fonts);
         earlier.image_frames.extend(later.image_frames);
         earlier.video_frame_holds.extend(later.video_frame_holds);
-        earlier.reserved_tape_capacity += later.reserved_tape_capacity;
         *self = earlier;
     }
 }
 
 impl Canvas2DStream {
-    pub(crate) fn append_command(&mut self, connection_serial: u64, canvas_id: CanvasId, record: &[u8]) {
-        // A presented segment must keep its position in the stream, so recording after a present marker starts a new
-        // segment for the same canvas.
-        let segments = &mut self.pending.segments;
-        match segments.last_mut() {
-            Some(pending)
-                if pending.connection_serial == connection_serial
-                    && pending.segment.canvas_id == canvas_id
-                    && !pending.segment.present =>
-            {
-                pending.segment.tape.extend_from_slice(record);
-            }
-            _ => {
-                let capacity = self
-                    .tape_capacity_hint
-                    .saturating_sub(self.pending.reserved_tape_capacity)
-                    .max(record.len());
-                self.pending.reserved_tape_capacity += capacity;
-                let mut tape = Vec::with_capacity(capacity);
-                tape.extend_from_slice(record);
-                segments.push(PendingSegment {
-                    connection_serial,
-                    segment: Compositing_Canvas2DCommandStreamSegment {
-                        canvas_id,
-                        tape,
-                        present: false,
-                    },
-                });
-            }
-        }
-        self.pending.command_count += 1;
+    /// Appends a command for the canvas, which reads the pixels of `canvas_read`, if any.
+    pub(crate) fn append_command(
+        &mut self,
+        connection_serial: u64,
+        canvas_id: CanvasId,
+        record: &[u8],
+        canvas_read: Option<CanvasId>,
+    ) {
+        let batch = &mut self.pending;
+        let canvas = (connection_serial, canvas_id);
+        let canvas_read = canvas_read.map(|canvas_read| (connection_serial, canvas_read));
+        batch
+            .segments
+            .append_command(canvas, record, canvas_read, self.tape_capacity_hint);
+        batch.command_count += 1;
+        batch.tape_size += record.len();
     }
 
-    /// Marks the canvas as presentable at this point of the stream.
+    /// Marks the canvas as presentable once the commands that the stream holds for it are played.
     pub(crate) fn record_present(&mut self, connection_serial: u64, canvas_id: CanvasId) {
-        let segments = &mut self.pending.segments;
-        match segments.last_mut() {
-            Some(pending)
-                if pending.connection_serial == connection_serial && pending.segment.canvas_id == canvas_id =>
-            {
-                pending.segment.present = true;
-            }
-            _ => segments.push(PendingSegment {
-                connection_serial,
-                segment: Compositing_Canvas2DCommandStreamSegment {
-                    canvas_id,
-                    tape: Vec::new(),
-                    present: true,
-                },
-            }),
-        }
+        self.pending.segments.record_present((connection_serial, canvas_id));
     }
 
     pub(crate) fn add_font(&mut self, font: &FontHandle) -> FontResourceId {
@@ -134,9 +96,12 @@ impl Canvas2DStream {
         holds.push(hold.clone());
     }
 
-    /// The number of records that the stream holds for every canvas.
-    pub(crate) fn pending_command_count(&self) -> usize {
-        self.pending.command_count
+    pub(crate) fn pending_batch(&self) -> PendingBatch {
+        PendingBatch {
+            command_count: self.pending.command_count,
+            tape_size: self.pending.tape_size,
+            image_frame_count: self.pending.image_frames.len(),
+        }
     }
 }
 
@@ -156,17 +121,11 @@ pub(crate) fn flush(stream: &RefCell<Canvas2DStream>, connection: CompositorConn
     //     Compositor hands out again. So the records of canvases of an older connection are dropped, and those of a
     //     newer one wait for it.
     let connection_serial = connection.serial();
-    if batch
-        .segments
-        .iter()
-        .any(|pending| pending.connection_serial > connection_serial)
-    {
+    if batch.segments.some_are_of_connection_after(connection_serial) {
         stream.borrow_mut().pending.put_back_ahead(batch);
         return;
     }
-    batch
-        .segments
-        .retain(|pending| pending.connection_serial == connection_serial);
+    batch.segments.keep_only_those_of_connection(connection_serial);
     if batch.segments.is_empty() {
         return;
     }
@@ -176,15 +135,28 @@ pub(crate) fn flush(stream: &RefCell<Canvas2DStream>, connection: CompositorConn
         stream.borrow_mut().pending.put_back_ahead(batch);
         return;
     }
-    let batch_size: usize = batch.segments.iter().map(|pending| pending.segment.tape.len()).sum();
-    stream.borrow_mut().tape_capacity_hint = batch_size.min(LARGEST_TAPE_CAPACITY_HINT);
+    stream.borrow_mut().tape_capacity_hint = batch.tape_size;
     let message = UpdateCanvas2dStream {
-        segments: std::mem::take(&mut batch.segments)
-            .into_iter()
-            .map(|pending| pending.segment)
-            .collect(),
+        segments: std::mem::take(&mut batch.segments).into_segments(),
     };
-    if !connection.post_or_lose_compositor(&poster, message) {
+    // OPTIMIZATION: Leave room for the present flag after each tape to avoid moving the whole message.
+    //               The batch size can include tapes discarded when the compositor reconnected.
+    let capacity = message
+        .segments
+        .iter()
+        .try_fold(
+            MessageHeader::SIZE + UpdateCanvas2dStream::MIN_ENCODED_SIZE,
+            |size, segment| {
+                size.checked_add(Compositing_Canvas2DCommandStreamSegment::MIN_ENCODED_SIZE)?
+                    .checked_add(segment.tape.len())
+            },
+        )
+        .unwrap_or(0);
+    let (bytes, attachments) = message
+        .encode_message_with_capacity(capacity)
+        .expect("a message to the compositor encodes");
+    if !poster.try_post_encoded(&bytes, attachments) {
+        connection.lose_compositor();
         return;
     }
     for hold in &batch.video_frame_holds {

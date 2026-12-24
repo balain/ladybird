@@ -13,6 +13,7 @@
 mod adopt;
 mod auto_scrolls;
 mod exports;
+pub(crate) mod for_pointers;
 mod gestures;
 mod perform;
 mod requests;
@@ -38,14 +39,16 @@ use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::box_description::FfiAsyncScrollNodeStableId as StableId;
 use libweb_rust::dom::cssom_view::{self, ScrollBox, ScrollBoxLookup, ScrollLayoutUpdate};
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::visual_viewport::DocumentVisualViewport;
 
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::InterfaceCell;
+use crate::bindings::interface::{Ref, cell_from_abi};
 use crate::bindings::promise::queue_a_microtask;
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
 use crate::css::visual_viewport::VisualViewport;
+use crate::dom::document::CppDocument;
 use crate::platform::timer::CppTimer;
 use libjs_rust::api::{Realm, Value};
 use smallvec::SmallVec;
@@ -163,7 +166,6 @@ unsafe extern "C" {
     /// document has no navigable.
     fn web_navigable_scrolling_of_document(document: *mut c_void) -> *mut c_void;
     fn web_navigable_scrolling_update_hover(navigable: *mut c_void);
-    fn web_navigable_scrolling_decode_images_of_shown_documents_at_sizes_drawn(navigable: *mut c_void);
     /// Reads what the synthetic pseudo-element scroll node `id` has scrolled to into `offset`, or with `store`, stores
     /// `offset` as that and answers whether that moved it. False if the pseudo-element does not exist.
     fn web_navigable_scrolling_pseudo_element_scroll_offset(
@@ -181,6 +183,53 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
         NonNull::new(unsafe { web_navigable_scrolling_of_document((&raw const *document).cast_mut().cast()) })?;
     // SAFETY: LibWeb answers the live cell of the scrolls of the navigable.
     Some(unsafe { Gc::from_non_null(scrolling.cast()) })
+}
+
+/// Adds a promise to each wheel scroll in flight of the navigable of `document`, which it resolves as it ends, and hands
+/// it to `wait`.
+pub(crate) fn wait_for_wheel_scrolls(document: &CppDocument, wait: &mut dyn FnMut(StoredPromise)) {
+    if let Some(scrolling) = scrolling_of_document(document.cell()) {
+        let _call_in = scrolling.call_in(None);
+        scrolling.wait_for_wheel_scrolls(wait);
+    }
+}
+
+/// Resolves the promise as the scroll with the ID that the compositor makes in `scrolling` ends, or at once if that has
+/// ended or none of the documents is in the navigable that scrolls, which is gone then.
+pub(crate) fn wait_for_async_scroll_operation(
+    vm: &Vm,
+    documents: &[CppDocument],
+    scrolling: NonNull<c_void>,
+    operation_id: u64,
+    promise: StoredPromise,
+) {
+    let scrolling = documents
+        .iter()
+        .filter_map(|document| scrolling_of_document(document.cell()))
+        .find(|candidate| candidate.as_ptr().cast() == scrolling.as_ptr());
+    let Some(scrolling) = scrolling else {
+        return queue_resolution_of(vm, promise);
+    };
+    let _call_in = scrolling.call_in(None);
+    let ended = scrolling
+        .state
+        .borrow_mut()
+        .async_scroll_operations_with_expected_wait
+        .remove(&operation_id);
+    if ended == Some(true) {
+        return queue_resolution_of(vm, promise);
+    }
+
+    // The compositor may have reported the scroll it started for this operation already, which registered it here.
+    scrolling.ensure_pending_async_scroll_operation(operation_id, |pending| pending.promises.push(promise));
+}
+
+/// Has `document` painted again, with a frame that shows it, if it has a navigable.
+pub(crate) fn request_repaint(document: &CppDocument) {
+    if let Some(navigable) = document.navigable() {
+        // SAFETY: The navigable and the document are live.
+        unsafe { web_navigable_scrolling_request_frame(navigable.as_ptr(), document.as_ptr(), true, true) };
+    }
 }
 
 fn on_main_thread() -> OnMainThreadByContract {
@@ -231,7 +280,7 @@ enum SnapPositionSelection {
 ///     is fired once at the end, if any of them moved it.
 #[derive(Trace)]
 struct ScrollSequence {
-    target: CppCell,
+    target: ScrollEventTarget,
     #[gc(untraced)]
     stable_node_id: StableId,
     moved: bool,
@@ -517,11 +566,10 @@ fn create(vm: &Vm, navigable: CppCell, active_document: Option<Document>) -> Scr
     })
 }
 
-/// A document of the navigable, which this keeps alive, with its visual viewport.
+/// A document of the navigable, which this keeps alive.
 #[derive(Clone, Trace)]
 struct Document {
     cell: CppCell,
-    visual_viewport: CppCell,
 }
 
 impl Document {
@@ -546,16 +594,24 @@ impl Document {
         StableId::of(self.id(), NodeKind::VisualViewport)
     }
 
-    fn visual_viewport(&self) -> crate::bindings::interface::Ref<VisualViewport> {
-        // SAFETY: The visual viewport is live, an object of the interface.
-        unsafe { InterfaceCell::from_raw(self.visual_viewport.as_ptr()) }.object::<VisualViewport>()
+    fn visual_viewport(&self) -> DocumentVisualViewport {
+        DocumentVisualViewport::of(on_main_thread(), self.node())
+    }
+
+    /// The target of the scroll events of the visual viewport, or none where script never asked for its VisualViewport.
+    fn visual_viewport_event_target(&self) -> Option<CppCell> {
+        let object = self.visual_viewport().object()?;
+        // SAFETY: The document holds a VisualViewport only, which it keeps alive along with its event target.
+        unsafe {
+            let object: Ref<VisualViewport> = cell_from_abi(object.as_ptr());
+            Some(CppCell::from_raw(object.event_target().as_ptr()))
+        }
     }
 
     fn document_element(&self) -> Option<CppCell> {
-        // SAFETY: The document is live.
-        let element = unsafe { libweb_rust::dom::bindings::document_element(on_main_thread(), self.node()) }?;
+        let element = libweb_rust::dom::bindings::document_element(on_main_thread(), self.node())?;
         // SAFETY: The element is live.
-        Some(unsafe { CppCell::from_raw((&raw const *element).cast_mut().cast()) })
+        Some(unsafe { CppCell::from_raw(core::ptr::from_ref(element.cell()).cast_mut().cast()) })
     }
 
     /// The relevant realm of the document, which names its main world.
@@ -576,18 +632,30 @@ impl Document {
     }
 
     /// Whether `target`, the target of the scroll events of a box, is in the document.
-    fn target_is_in_document(&self, target: &CppCell) -> bool {
-        target.as_ptr() == self.ptr()
-            || target.as_ptr() == self.visual_viewport().event_target().as_ptr()
-            || NonNull::new(target.as_ptr())
-                // SAFETY: The target is live.
-                .is_some_and(|target| unsafe {
-                    cssom_view::is_element_in_document(on_main_thread(), self.node(), target)
-                })
+    fn target_is_in_document(&self, target: &ScrollEventTarget) -> bool {
+        match target {
+            ScrollEventTarget::VisualViewportOf(document) => document.as_ptr() == self.ptr(),
+            ScrollEventTarget::Node(node) => {
+                node.as_ptr() == self.ptr()
+                    || NonNull::new(node.as_ptr())
+                        // SAFETY: The target is live.
+                        .is_some_and(|node| unsafe {
+                            cssom_view::is_element_in_document(on_main_thread(), self.node(), node)
+                        })
+            }
+        }
     }
 
     /// Appends (`target`, "scrollend") to the pending scroll events of the document, and answers whether it did.
-    fn append_scrollend_event(&self, target: &CppCell) -> bool {
+    fn append_scrollend_event(&self, target: &ScrollEventTarget) -> bool {
+        let target = match target {
+            ScrollEventTarget::Node(node) => node.clone(),
+            // NB: Nothing listens for the events of a visual viewport whose object does not exist.
+            ScrollEventTarget::VisualViewportOf(_) => match self.visual_viewport_event_target() {
+                Some(target) => target,
+                None => return false,
+            },
+        };
         // SAFETY: The target is live.
         let target = unsafe {
             &*target
@@ -630,18 +698,28 @@ impl Document {
         Some(self.scroll_box(id, lookup)?.scroll_range())
     }
 
-    fn scroll_event_target(&self, id: StableId) -> Option<CppCell> {
-        let target = match id.kind {
-            _ if id.is_of_a_viewport() && id.node_id != self.id() => return None,
-            NodeKind::Viewport => return Some(self.cell.clone()),
-            NodeKind::VisualViewport => NonNull::new(self.visual_viewport().event_target().as_ptr())?,
+    fn scroll_event_target(&self, id: StableId) -> Option<ScrollEventTarget> {
+        match id.kind {
+            _ if id.is_of_a_viewport() && id.node_id != self.id() => None,
+            NodeKind::Viewport => Some(ScrollEventTarget::Node(self.cell.clone())),
+            NodeKind::VisualViewport => Some(ScrollEventTarget::VisualViewportOf(self.cell.clone())),
             NodeKind::Element | NodeKind::PseudoElement => {
-                cssom_view::scroll_event_target_of_element(on_main_thread(), self.node(), id.node_id)?
+                let target = cssom_view::scroll_event_target_of_element(on_main_thread(), self.node(), id.node_id)?;
+                // SAFETY: The target is live.
+                Some(ScrollEventTarget::Node(unsafe { CppCell::from_raw(target.as_ptr()) }))
             }
-        };
-        // SAFETY: The target is live.
-        Some(unsafe { CppCell::from_raw(target.as_ptr()) })
+        }
     }
+}
+
+/// The target of the scroll events of a box.
+#[derive(Clone, Trace)]
+enum ScrollEventTarget {
+    /// The document, for its viewport, or an element.
+    Node(CppCell),
+    /// The VisualViewport of the document, which exists only once script asks for it, and is looked up once an event is
+    /// due.
+    VisualViewportOf(CppCell),
 }
 
 fn queue_resolution_of(vm: &Vm, promise: StoredPromise) {
@@ -953,7 +1031,7 @@ impl NavigableScrolling {
                 stored
             }
             NodeKind::VisualViewport => {
-                let visual_viewport = document.visual_viewport();
+                let mut visual_viewport = document.visual_viewport();
                 let delta = subtract(offset, visual_viewport.offset());
                 // The visual viewport appends its "scroll" event and asks for the repaint itself.
                 !delta.is_zero() && {

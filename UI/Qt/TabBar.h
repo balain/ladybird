@@ -18,6 +18,7 @@
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/NotificationBar.h>
@@ -130,6 +131,10 @@ public:
     int drop_index_at(QPoint const&) const;
     void update_drop_preview(QPoint const&);
     void hide_drop_preview();
+
+signals:
+    // The active tab changed, even if the index stayed the same.
+    void selection_changed();
 
 private:
     virtual QSize sizeHint() const override;
@@ -244,8 +249,9 @@ private:
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
     void update_tab_button_geometry();
-    TabCaptureIndicator* microphone_indicator(int index) const;
-    TabCaptureIndicator* camera_indicator(int index) const;
+    TabCaptureIndicator* capture_indicator(int index, WebView::CaptureDevice) const;
+    TabCaptureIndicator* microphone_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Microphone); }
+    TabCaptureIndicator* camera_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Camera); }
     int capture_indicator_count(int index) const;
     int horizontal_tab_min_width(int index) const;
     int horizontal_pinned_tab_width(int index) const;
@@ -302,8 +308,7 @@ private:
     int m_settled_tab_count { 0 };
 
     QVariantAnimation* m_loading_ring_animation { nullptr };
-    HashMap<Tab const*, TabCaptureIndicator*> m_microphone_indicators;
-    HashMap<Tab const*, TabCaptureIndicator*> m_camera_indicators;
+    HashMap<WebView::CaptureDevice, HashMap<Tab const*, TabCaptureIndicator*>> m_capture_indicators;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.
@@ -410,6 +415,7 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    void tab_replaced(Tab& old_tab, Tab& new_tab);
     // A tab was added to the tab strip or taken out of it.
     void tabs_changed();
 
@@ -627,8 +633,8 @@ private:
     QVariantAnimation* m_reveal_animation { nullptr };
 };
 
-// Shows that a tab's page is using the microphone or the camera. It is not a control, so a press on it goes to the tab
-// beneath.
+// Shows that a tab's page is capturing from a device, such as the microphone. It is not a control, so a press on it goes
+// to the tab beneath.
 // NB: It is a label so that assistive technology reads it as text.
 class TabCaptureIndicator final : public QLabel {
     Q_OBJECT
@@ -636,18 +642,13 @@ class TabCaptureIndicator final : public QLabel {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    enum class Device : u8 {
-        Microphone,
-        Camera,
-    };
-
-    TabCaptureIndicator(Device, QWidget* parent);
+    TabCaptureIndicator(WebView::CaptureDevice, QWidget* parent);
     void set_placement(TabBarButton::Placement);
 
 private:
     virtual void paintEvent(QPaintEvent*) override;
 
-    Device m_device;
+    ChromeIcon m_icon;
     TabBarButton::Placement m_placement { TabBarButton::Placement::Tab };
 };
 

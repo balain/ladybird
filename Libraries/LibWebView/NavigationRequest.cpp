@@ -11,7 +11,6 @@
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
-#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -22,75 +21,13 @@
 
 namespace WebView {
 
-static bool is_potentially_trustworthy(URL::Origin const& origin)
+// https://whatpr.org/html/13110/webappapis.html#secure-context
+static Web::Fetch::Infrastructure::ClientContext::IsSecureContext is_secure_context(URL::URL const& top_level_creation_url, Optional<URL::Origin> const& top_level_origin)
 {
-    return Web::SecureContexts::is_origin_potentially_trustworthy(origin) == Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#secure-context
-static Web::Fetch::Infrastructure::ClientContext::IsSecureContext is_secure_context(URL::URL const& top_level_creation_url)
-{
-    // 2. If environment's top-level creation URL's scheme is "data", then return false.
-    if (top_level_creation_url.scheme() == "data"sv)
-        return Web::Fetch::Infrastructure::ClientContext::IsSecureContext::No;
-
-    // 3. If the result of Is url potentially trustworthy? given environment's top-level creation URL is "Potentially
-    //    Trustworthy", then return true.
-    if (Web::SecureContexts::is_url_potentially_trustworthy(top_level_creation_url) == Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy)
+    // NB: These environments are not for workers or worklets, so only the steps that LibWebCommon runs apply.
+    if (Web::HTML::is_secure_context(top_level_creation_url, top_level_origin))
         return Web::Fetch::Infrastructure::ClientContext::IsSecureContext::Yes;
-
-    // 4. Return false.
     return Web::Fetch::Infrastructure::ClientContext::IsSecureContext::No;
-}
-
-// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#document-requests
-static URL::Origin site_for_cookies(CanonicalNavigable const& navigable)
-{
-    auto origin_for_cookies = [](CanonicalNavigable const& navigable) {
-        auto const& document = navigable.active_document();
-        if (has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin))
-            return navigable.active_document_url().origin();
-        return document.origin();
-    };
-
-    // 1. Let top-document be the active document in document's navigable's top-level traversable.
-    // 2. Let top-origin be the origin of top-document's URI if top-document's sandboxed origin browsing context flag
-    //    is set, and top-document's origin otherwise.
-    auto top_origin = origin_for_cookies(navigable.top_level_traversable());
-
-    // 3. Let documents be a list consisting of the active documents of document's inclusive ancestor navigables.
-    // 4. For each item in documents:
-    for (auto const* item = &navigable; item; item = item->parent()) {
-        // 1. Let origin be the origin of item's URI if item's sandboxed origin browsing context flag is set, and
-        //    item's origin otherwise.
-        // 2. If origin is not same-site with top-origin, return an origin set to an opaque origin.
-        if (!origin_for_cookies(*item).is_same_site(top_origin))
-            return URL::Origin::create_opaque();
-    }
-
-    // 5. Return top-origin.
-    return top_origin;
-}
-
-// https://w3c.github.io/webappsec-mixed-content/#categorize-settings-object
-static Web::MixedContent::ProhibitsMixedSecurityContexts does_settings_prohibit_mixed_security_contexts(CanonicalNavigable const& navigable)
-{
-    // 1. If settings' origin is a potentially trustworthy origin, then return "Prohibits Mixed Security Contexts".
-    if (is_potentially_trustworthy(navigable.active_document().origin()))
-        return Web::MixedContent::ProhibitsMixedSecurityContexts::ProhibitsMixedSecurityContexts;
-
-    // 2. If settings' global object is a window, then:
-    //    1. Set document to settings' global object's associated Document.
-    //    2. For each navigable navigable in document's ancestor navigables:
-    for (auto const* ancestor = navigable.parent(); ancestor; ancestor = ancestor->parent()) {
-        // 1. If navigable's active document's origin is a potentially trustworthy origin, then return "Prohibits Mixed
-        //    Security Contexts".
-        if (is_potentially_trustworthy(ancestor->active_document().origin()))
-            return Web::MixedContent::ProhibitsMixedSecurityContexts::ProhibitsMixedSecurityContexts;
-    }
-
-    // 3. Return "Does Not Restrict Mixed Security Contexts".
-    return Web::MixedContent::ProhibitsMixedSecurityContexts::DoesNotRestrictMixedSecurityContexts;
 }
 
 // NB: Values the UI process does not record come from the source snapshot params.
@@ -108,7 +45,7 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
 
     return make_ref_counted<Web::Fetch::Infrastructure::ClientContextSnapshot>(Web::Fetch::Infrastructure::ClientContext {
         .origin = document.origin(),
-        .site_for_cookies = site_for_cookies(source_navigable),
+        .site_for_cookies = settings_object.site_for_cookies(),
         .environment = {
             .creation_url = document.creation_url(),
             .top_level_creation_url = top_level_creation_url,
@@ -119,10 +56,10 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         .is_window_of_a_decoded_svg_image = Web::Fetch::Infrastructure::ClientContext::IsWindowOfADecodedSVGImage::No,
         .is_part_of_the_browser = Web::HTML::is_url_of_an_about_page_of_the_browser(document.creation_url()) ? Web::Fetch::Infrastructure::ClientContext::IsPartOfTheBrowser::Yes : Web::Fetch::Infrastructure::ClientContext::IsPartOfTheBrowser::No,
         .is_service_worker = Web::Fetch::Infrastructure::ClientContext::IsServiceWorker::No,
-        .has_cross_site_ancestor = source_navigable.active_document_has_cross_site_ancestor() ? Web::Fetch::Infrastructure::HasCrossSiteAncestor::Yes : Web::Fetch::Infrastructure::HasCrossSiteAncestor::No,
+        .has_cross_site_ancestor = settings_object.has_cross_site_ancestor() ? Web::Fetch::Infrastructure::HasCrossSiteAncestor::Yes : Web::Fetch::Infrastructure::HasCrossSiteAncestor::No,
         .cross_origin_isolated_capability = fetch_client.cross_origin_isolated_capability,
-        .is_secure_context = is_secure_context(*top_level_creation_url),
-        .prohibits_mixed_security_contexts = does_settings_prohibit_mixed_security_contexts(source_navigable),
+        .is_secure_context = settings_object.is_secure_context() ? Web::Fetch::Infrastructure::ClientContext::IsSecureContext::Yes : Web::Fetch::Infrastructure::ClientContext::IsSecureContext::No,
+        .prohibits_mixed_security_contexts = settings_object.prohibits_mixed_security_contexts(),
         .cache_mode_while_loading = HTTP::CacheMode::Default,
         .time_origin = fetch_client.time_origin,
         .navigable_id = source_navigable.id(),
@@ -132,7 +69,8 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         // A navigation request is not a subresource request, which alone reads this.
         .active_service_worker = {},
         .referrer_source = move(referrer_source),
-        .content_blocker_source_url = source_navigable.active_document_url(),
+        .content_blocker_source_url = source_navigable.fallback_base_url_of_active_document(source_navigable.active_document_url()),
+        .web_request_document_url = source_navigable.active_document_url(),
         .keepalive_quota_accountant = Web::Fetch::Infrastructure::KeepaliveQuotaAccountant::create(),
     });
 }
@@ -144,7 +82,6 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
     auto const& document_state = entry.document_state;
     auto const& source_snapshot_params = population_request.source_snapshot_params;
     auto const& fetch_client = source_snapshot_params.fetch_client;
-    auto const& hosted_state = navigable.hosted_state();
     auto const& navigation_id = population_request.navigation_id;
     if (fetch_client.has_value() && !source_client_context)
         return Error::from_string_literal("The UI process has no record of the fetch client");
@@ -249,8 +186,9 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
     // AD-HOC: While a document loads bypassing the HTTP cache, or using it without revalidation, so do the documents
     //         of its child navigables. Bypassing the cache wins over a history traversal of the child navigable too.
     //         The container state carries the mode when the container document is in another process.
-    if (hosted_state.has_value() && navigable.parent()) {
-        auto container_cache_mode = hosted_state->container.document_cache_mode_while_loading;
+    auto container = navigable.container();
+    if (container.has_value()) {
+        auto container_cache_mode = container->node_document_cache_mode_while_loading;
         if (request->cache_mode() == HTTP::CacheMode::Default
             || (request->cache_mode() == HTTP::CacheMode::ForceCache && container_cache_mode == HTTP::CacheMode::Reload))
             request->set_cache_mode(container_cache_mode);
@@ -274,9 +212,8 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
         request->set_form_submission(true);
 
     // 10. If navigable's container is non-null:
-    auto const* container_state = hosted_state.has_value() && navigable.parent() ? &hosted_state->container : nullptr;
-    if (container_state && container_state->local_name.has_value()) {
-        auto const& local_name = *container_state->local_name;
+    if (container.has_value() && container->element.local_name.has_value()) {
+        auto const& local_name = *container->element.local_name;
 
         // 1. If the navigable's container has a browsing context scope origin, then set request's origin to that browsing context scope origin.
         // FIXME: From "browsing context scope origin": This definition is broken and needs investigation to see what it was intended to express: see issue #4703.
@@ -306,7 +243,7 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
         //         to, rather than that of the source document, which isn't the container document when, e.g., the
         //         navigable's own document navigates it. See https://github.com/w3c/webappsec-csp/issues/624.
         request->set_child_navigable_navigation(Web::Fetch::Infrastructure::Request::ChildNavigableNavigation {
-            .container_document_csp_list = Web::ContentSecurityPolicy::PolicyList { container_state->document_policy_container.csp_list },
+            .container_document_csp_list = Web::ContentSecurityPolicy::PolicyList { container->node_document_policy_container().csp_list },
         });
     }
 
@@ -380,10 +317,10 @@ NavigationReservedClient create_a_navigation_reserved_client(CanonicalNavigable 
     if (parent) {
         environment.parent = Context::Parent {
             .active_document_origin = parent->active_document().origin(),
-            .active_document_has_cross_site_ancestor = parent->active_document_has_cross_site_ancestor() ? Web::Fetch::Infrastructure::HasCrossSiteAncestor::Yes : Web::Fetch::Infrastructure::HasCrossSiteAncestor::No,
+            .active_document_has_cross_site_ancestor = parent->active_document().relevant_global_object().relevant_settings_object().has_cross_site_ancestor() ? Web::Fetch::Infrastructure::HasCrossSiteAncestor::Yes : Web::Fetch::Infrastructure::HasCrossSiteAncestor::No,
         };
     }
-    auto is_secure = is_secure_context(*top_level_creation_url);
+    auto is_secure = is_secure_context(*top_level_creation_url, top_level_origin);
     auto id = Web::HTML::EnvironmentId::generate();
     return NavigationReservedClient {
         .id = id,

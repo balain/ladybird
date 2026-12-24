@@ -27,6 +27,25 @@ describe("Appending stores in JIT code", () => {
         expect(array).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
     });
 
+    test("a non-writable length allows filling a hole but prevents the next append", () => {
+        function put(array, index, value) {
+            "use strict";
+            array[index] = value;
+        }
+
+        for (let i = 0; i < iterations; ++i) {
+            const array = new Array(1);
+            put(array, 1, i);
+            expect(array.length).toBe(2);
+            expect(0 in array).toBeFalse();
+            Object.defineProperty(array, "length", { writable: false });
+            put(array, 0, "filled");
+            expect(array).toEqual(["filled", i]);
+            expect(() => put(array, 2, i)).toThrow(TypeError);
+            expect(array.length).toBe(2);
+        }
+    });
+
     test("stores past the length leave holes", () => {
         for (let i = 0; i < iterations; ++i) fill(4);
         const array = fill(2);
@@ -133,4 +152,31 @@ describe("Appending stores in JIT code", () => {
 
         expect(fill(4)).toEqual([0, 1, 2, 3]);
     });
+});
+
+test("loop entry checks handle arrays with no indexed storage", () => {
+    function last(array, count) {
+        let value;
+        for (let i = 0; i < count; ++i) value = array[i];
+        return value;
+    }
+
+    for (let i = 0; i < 100; ++i) expect(last([1, 2], 2)).toBe(2);
+
+    const empty = [];
+    empty.name = 42;
+    expect(last(empty, 0)).toBeUndefined();
+    expect(last(empty, 1)).toBeUndefined();
+    const seen = [];
+    Object.setPrototypeOf(empty, {
+        get 0() {
+            seen.push(this);
+            return 17;
+        },
+    });
+    expect(last(empty, 0)).toBeUndefined();
+    expect(seen).toHaveLength(0);
+    expect(last(empty, 1)).toBe(17);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(empty);
 });

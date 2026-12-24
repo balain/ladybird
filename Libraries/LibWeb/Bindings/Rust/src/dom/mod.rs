@@ -37,6 +37,8 @@ pub(crate) mod document_or_shadow_root;
 #[cfg(not(test))]
 pub(crate) mod document_type;
 #[cfg(not(test))]
+pub(crate) mod dom_event_listener;
+#[cfg(not(test))]
 pub(crate) mod dom_implementation;
 #[cfg(not(test))]
 pub(crate) mod dom_token_list;
@@ -48,6 +50,8 @@ pub(crate) mod event;
 pub(crate) mod event_handler_processing;
 #[cfg(not(test))]
 pub(crate) mod event_handlers;
+#[cfg(not(test))]
+pub(crate) mod event_hooks;
 #[cfg(not(test))]
 pub(crate) mod event_listener_invocation;
 #[cfg(not(test))]

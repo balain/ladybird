@@ -12,11 +12,13 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::member::NullableMember;
+use crate::layout::host_class::JSHostClass;
+use crate::layout::member::{Member, NullableMember};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::construct;
 use crate::runtime::accessor::Accessor;
@@ -171,6 +173,20 @@ use crate::runtime::wrap_for_valid_iterator_prototype::WrapForValidIteratorProto
 use crate::source_code::SourceCode;
 
 pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer = raw_native!(GlobalObject::is_nan);
+pub(crate) static IS_FINITE_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::is_finite);
+/// %parseInt%, which is also `Number.parseInt`, and which JIT code calls inline.
+pub(crate) static PARSE_INT_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::parse_int);
+
+/// The root shape of the host objects of a host class whose own lookup answers for names (see
+/// `Intrinsics::shape_for_new_host_object_answering_for_names()`).
+#[derive(Trace)]
+struct HostClassRootShape {
+    #[gc(untraced = "the address of a host class table, which is static")]
+    host_class: usize,
+    root: Member<Shape>,
+}
 
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
@@ -184,6 +200,10 @@ macro_rules! define_intrinsics {
         }
 
         impl Intrinsics {
+            #[cfg_attr(
+                ladybird_gc_lints,
+                expect(gc_container_on_stack, reason = "new intrinsics have no root shapes of host classes yet")
+            )]
             fn new(realm: Gc<Realm>) -> Self {
                 Self {
                     header: CellHeader::for_class(Self::CLASS),
@@ -200,6 +220,14 @@ define_intrinsics! {
     new_object_shape: NullableMember<Shape>,
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
+    new_promise_shape: NullableMember<Shape>,
+    // NB: Two objects share a shape only if their own lookups answer for the same names. Property lookup caches apply
+    //     what they found for one object to every object of its shape, so an object whose own lookup answers for a
+    //     name itself, before its prototype chain does, must not share a shape with an object that left that name to
+    //     its prototype chain. Each class of such objects starts from a root shape of its own, which no object of
+    //     another class reaches.
+    typed_array_root_shape: NullableMember<Shape>,
+    host_class_root_shapes: GcRefCell<Vec<HostClassRootShape>>,
     bound_function_shape: NullableMember<Shape>,
     proxy_object_shape: NullableMember<Shape>,
 
@@ -950,7 +978,7 @@ impl Intrinsics {
         }
         let function = RawNativeFunction::create(
             vm,
-            raw_native!(array_species_create_abstract_operation),
+            ARRAY_SPECIES_CREATE_FUNCTION,
             2,
             &PropertyKey::from(Utf16FlyString::from_utf8("ArraySpeciesCreate")),
             Some(self.realm),
@@ -964,6 +992,10 @@ impl Intrinsics {
     }
 }
 
+/// The function behind `ArraySpeciesCreate()` in builtin files.
+pub(crate) static ARRAY_SPECIES_CREATE_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(array_species_create_abstract_operation);
+
 /// The largest array whose elements ArraySpeciesCreate() in builtin files makes room for up front.
 const MAX_RESERVED_SPECIES_CAPACITY: u32 = 1 << 16;
 
@@ -972,14 +1004,19 @@ fn array_species_create_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> 
     let original_array = vm.argument(0).as_object();
     let length = vm.argument(1).as_f64() as u64;
     let array = array_species_create(vm, &original_array, length)?;
-    // OPTIMIZATION: Array.prototype.map fills in the elements of the array it creates in order, so its storage gets
-    //               room for them up front, unless that is a lot of memory for an array that may be mostly holes.
+    reserve_species_array_elements(&array, length);
+    Ok(Value::from_object(array))
+}
+
+/// OPTIMIZATION: Array.prototype.map fills in the elements of the array it creates in order, so its storage gets room
+///               for them up front, unless that is a lot of memory for an array that may be mostly holes.
+#[inline]
+pub(crate) fn reserve_species_array_elements(array: &Object, length: u64) {
     if let Ok(capacity) = u32::try_from(length)
         && capacity <= MAX_RESERVED_SPECIES_CAPACITY
     {
         array.reserve_indexed_elements(capacity);
     }
-    Ok(Value::from_object(array))
 }
 
 impl Intrinsics {
@@ -997,6 +1034,11 @@ impl Intrinsics {
             self.console_object.set(Some(ConsoleObject::create(vm, self.realm)));
         }
         self.console_object.get().expect("the console object was just created")
+    }
+
+    /// The default collator, if the realm has made it (see `default_collator()`).
+    pub fn made_default_collator(&self) -> Option<Gc<Collator>> {
+        self.default_collator.get()
     }
 
     pub fn default_collator(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
@@ -1295,12 +1337,7 @@ impl Intrinsics {
             .upcast(),
         ));
         let global_object_functions = [
-            (
-                &self.is_finite_function,
-                raw_native!(GlobalObject::is_finite),
-                1,
-                &names.isFinite,
-            ),
+            (&self.is_finite_function, IS_FINITE_FUNCTION, 1, &names.isFinite),
             (&self.is_nan_function, IS_NAN_FUNCTION, 1, &names.isNaN),
             (
                 &self.parse_float_function,
@@ -1308,12 +1345,7 @@ impl Intrinsics {
                 1,
                 &names.parseFloat,
             ),
-            (
-                &self.parse_int_function,
-                raw_native!(GlobalObject::parse_int),
-                2,
-                &names.parseInt,
-            ),
+            (&self.parse_int_function, PARSE_INT_FUNCTION, 2, &names.parseInt),
             (
                 &self.decode_uri_function,
                 raw_native!(GlobalObject::decode_uri),
@@ -1547,6 +1579,8 @@ impl Intrinsics {
     /// The shape of a RegExp object with %RegExp.prototype% and its "lastIndex" property, which is looked up the first
     /// time a regular expression literal is evaluated. It is the shape the transitions of a RegExp object that the
     /// RegExp constructor creates end up at, so the objects of both share it.
+    // NB: Inlined into RegExpBuiltinExec, which asks on every call.
+    #[inline]
     pub fn new_regexp_object_shape(&self, vm: &Vm) -> Gc<Shape> {
         if let Some(shape) = self.new_regexp_object_shape.get() {
             return shape;
@@ -1559,9 +1593,79 @@ impl Intrinsics {
         shape
     }
 
+    /// The shape of new_regexp_object_shape(), if it has been made.
+    #[inline(always)]
+    pub fn new_regexp_object_shape_if_made(&self) -> Option<Gc<Shape>> {
+        self.new_regexp_object_shape.get()
+    }
+
+    pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.new_promise_shape.get() {
+            return shape;
+        }
+        let shape = self
+            .empty_object_shape()
+            .create_prototype_transition(vm, Some(self.promise_prototype(vm)));
+        self.new_promise_shape.set(Some(shape));
+        shape
+    }
+
+    /// The shape of a new typed array with `prototype`. Typed arrays of every kind answer for all canonical numeric
+    /// strings themselves, whatever their prototype chain holds, so they start from a root shape of their own (see
+    /// the NB at `typed_array_root_shape`).
+    pub fn shape_for_new_typed_array(&self, vm: &Vm, prototype: Gc<Object>) -> Gc<Shape> {
+        let root = self.typed_array_root_shape.get().unwrap_or_else(|| {
+            let root = Shape::create(vm, self.realm);
+            self.typed_array_root_shape.set(Some(root));
+            root
+        });
+        root.create_prototype_transition(vm, Some(prototype))
+    }
+
+    /// The shape of a new host object of `host_class`, whose own lookup answers for names itself, with `prototype`.
+    /// Host classes answer for different names, like DOMStringMap for those of data- attributes and HTMLFormElement
+    /// for those of its controls, so each of them starts from a root shape of its own (see the NB at
+    /// `typed_array_root_shape`).
+    pub(crate) fn shape_for_new_host_object_answering_for_names(
+        &self,
+        vm: &Vm,
+        host_class: &'static JSHostClass,
+        prototype: Option<Gc<Object>>,
+    ) -> Gc<Shape> {
+        let host_class = core::ptr::from_ref(host_class).addr();
+        let known_root = self
+            .host_class_root_shapes
+            .borrow()
+            .iter()
+            .find(|root_shape| root_shape.host_class == host_class)
+            .map(|root_shape| root_shape.root.get());
+        let root = known_root.unwrap_or_else(|| {
+            let root = Shape::create(vm, self.realm);
+            self.host_class_root_shapes.borrow_mut(vm).push(HostClassRootShape {
+                host_class,
+                root: Member::new(root),
+            });
+            root
+        });
+        match prototype {
+            Some(prototype) => root.create_prototype_transition(vm, Some(prototype)),
+            None => root,
+        }
+    }
+
+    /// The shape of a new promise with %Promise.prototype%, once something has made a promise with it.
+    pub fn new_promise_shape_if_created(&self) -> Option<Gc<Shape>> {
+        self.new_promise_shape.get()
+    }
+
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.
     pub fn new_array_shape_if_created(&self) -> Option<Gc<Shape>> {
         self.new_array_shape.get()
+    }
+
+    /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
+    pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.boolean_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as
@@ -1587,6 +1691,14 @@ impl Intrinsics {
 
     pub(super) fn accessor_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
         self.property_descriptor_shape(vm, &self.accessor_property_descriptor_shape, &NAMES.get, &NAMES.set)
+    }
+
+    pub(super) fn data_property_descriptor_shape_if_made(&self) -> Option<Gc<Shape>> {
+        self.data_property_descriptor_shape.get()
+    }
+
+    pub(super) fn accessor_property_descriptor_shape_if_made(&self) -> Option<Gc<Shape>> {
+        self.accessor_property_descriptor_shape.get()
     }
 
     /// The shape the four CreateDataProperty calls in FromPropertyDescriptor reach for a complete descriptor.

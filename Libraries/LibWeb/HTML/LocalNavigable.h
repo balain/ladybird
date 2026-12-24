@@ -21,8 +21,6 @@
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakHashSet.h>
-#include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/Bindings/Navigation.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
@@ -47,6 +45,8 @@
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/XHR/FormDataEntry.h>
+#include <LibWebCommon/Bindings/CSS.h>
+#include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
@@ -58,6 +58,7 @@
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserAgentInitiated.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/HTML/WebViewHints.h>
 #include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/PixelUnits.h>
 
@@ -104,7 +105,7 @@ class WEB_API LocalNavigable : public Navigable {
 public:
     virtual ~LocalNavigable() override;
 
-    void initialize_navigable(NonnullRefPtr<DocumentState> document_state, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
+    void initialize_navigable(NonnullRefPtr<DocumentState> document_state, CrossProcessId directive_state_id, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
     void inherit_page_state_from(LocalNavigable const& parent);
     void set_id_for_session_history_reconstruction(CrossProcessId id) { set_id(id); }
 
@@ -202,7 +203,7 @@ public:
         WindowType window_type;
     };
 
-    ChosenNavigable choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab = ActivateTab::Yes, Optional<TokenizedFeature::Map const&> window_features = {});
+    ChosenNavigable choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab = ActivateTab::Yes, WebViewHints const& = {});
 
     GC::Ptr<Navigable> find_a_navigable_by_target_name(Utf16View name);
     bool is_familiar_with(Navigable&);
@@ -230,7 +231,6 @@ public:
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
-    void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, GC::Ref<GC::Function<void(bool)>> completion_steps);
     void continue_navigation_at_population(NavigationPopulation);
 
     // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
@@ -243,8 +243,6 @@ public:
 
     void reload(Optional<StorageSerializationRecord> navigation_api_state = {}, UserNavigationInvolvement = UserNavigationInvolvement::None, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
 
-    // https://github.com/whatwg/html/issues/9690
-    [[nodiscard]] virtual bool has_been_destroyed() const override { return m_has_been_destroyed; }
     virtual void set_has_been_destroyed() override;
     void remove_from_all_local_navigables();
 
@@ -281,12 +279,10 @@ public:
     void clamp_viewport_scroll_offset();
     // The viewport's part of storing a scroll offset of it, which answers whether the offset moved the viewport.
     bool store_viewport_scroll_offset(DOM::Document&, CSSPixelPoint);
-    void decode_images_of_shown_documents_at_sizes_drawn();
     bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
     // The scrolls of the boxes of this navigable, a cell of Bindings/Rust/src/html/navigable_scrolling.
     GC::ForeignCell& scrolling();
     bool has_scrolling_work(ScrollingWork::Flag flag) const { return m_scrolling_work && (m_scrolling_work->flags & flag); }
-    bool holds_scroll_key(u32 key) const { return has_scrolling_work(ScrollingWork::HasHeldScrollKey) && m_scrolling_work->held_scroll_key == key; }
     void release_held_scroll_key();
     Optional<CSSPixelPoint> middle_button_scroll_origin() const
     {
@@ -303,13 +299,11 @@ public:
     }
     void adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness = Compositing::AsyncScrollUpdateFreshness::Pushed);
     void run_scrolls_for_rendering_update();
-    void note_wheel_event(bool notes_phase, Web::ScrollGesturePhase, Compositing::SnapSelectionStrategy::Type intent);
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     [[nodiscard]] bool has_a_rendering_opportunity() const;
 
     Utf16String selected_text() const;
-    Utf16String selected_html_for_clipboard() const;
     void copy_selection();
     void cut_selection();
     void select_all();
@@ -317,8 +311,8 @@ public:
     void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
     void undo();
     void redo();
-    void set_marked_text_from_input_method(Utf16View text);
-    void commit_text_from_input_method(Utf16View text, i32 replacement_start = 0, i32 replacement_length = 0);
+    void set_marked_text_from_input_method(Utf16String const& text);
+    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0);
     void unmark_text_from_input_method();
 
     Web::EventHandler& event_handler() { return m_event_handler; }
@@ -389,6 +383,7 @@ public:
         if (Core::StatsLog::the())
             record_rendering_invalidation();
     }
+    u64 generation_of_current_content() const { return m_needs_repaint ? m_committed_generation + 1 : m_committed_generation; }
     bool needs_to_record_display_list() const { return m_needs_to_record_display_list; }
     void set_needs_to_record_display_list()
     {
@@ -411,9 +406,6 @@ public:
         return *m_compositor_context;
     }
     bool has_compositor_context() const { return m_compositor_context; }
-    // The scale the compositor rasters the navigable at where another navigable draws it, once it reported one.
-    Optional<double> raster_scale_of_embedding() const { return m_raster_scale_of_embedding; }
-    void adopt_compositor_raster_scale_of_embedding(double raster_scale);
     // The context, for the page to retire when the navigable stops hosting the tab's document.
     OwnPtr<Compositor::CompositorContextHandle> take_compositor_context();
 
@@ -486,11 +478,13 @@ private:
     // A navigation the UI process is to continue: it checks unloading, then creates the navigation params.
     struct NavigationParkedForPopulation {
         Utf16String navigation_id;
+        // The document this process checked if unloading is canceled for, which leaves step 25.3 of navigate to it.
+        Optional<CrossProcessId> document_checked_for_unloading;
     };
 
     void begin_navigation(PreparedNavigation);
-    virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) override;
-    void park_navigation_for_population(Utf16String navigation_id);
+    virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
+    void park_navigation_for_population(Utf16String navigation_id, Optional<CrossProcessId> document_checked_for_unloading = {});
     void clear_parked_navigations();
     Optional<NavigationParkedForPopulation> take_navigation_parked_for_population(Utf16String const& navigation_id);
     void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, SourceSnapshotParams const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id);
@@ -510,25 +504,6 @@ private:
     //         This is the authoritative source for active_document().
     GC::Ptr<DOM::Document> m_active_document;
 
-    // AD-HOC: Active IME composition state. While a composition is in progress, m_input_method_composition_node and
-    //         m_input_method_composition_offset record the start of the marked (preedit) text; the marked text spans
-    //         from there to the caret. A null node means no composition is in progress.
-    void replace_input_method_marked_text(Utf16View text);
-    bool apply_input_method_commit_replacement(Utf16View text, i32 replacement_start, i32 replacement_length);
-    bool dispatch_composition_event(Utf16FlyString const& event_name, Utf16View data);
-    bool dispatch_input_method_replacement_events(DOM::Document&, DOM::Node const* target, Utf16View text);
-    void end_input_method_composition(Optional<Utf16View> final_text);
-    void forget_input_method_composition_session();
-    GC::Ptr<DOM::Node> m_input_method_composition_node;
-    size_t m_input_method_composition_offset { 0 };
-    // The most-recent marked text of the composition: What compositionend reports as the final result when the input
-    // method finishes the composition without committing new text (unmark).
-    Utf16String m_input_method_last_marked_text;
-    // Whether a composition session has begun (compositionstart was dispatched and not cancelled) — independently of
-    // whether a marked-text range is tracked: A text control with a non-collapsed selection has no tracked caret — but
-    // still composes through the same session.
-    bool m_input_method_composition_active { false };
-
     // https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
     bool m_closing { false };
 
@@ -537,8 +512,6 @@ private:
     Optional<DOM::DocumentLoadEventDelayer> m_container_document_load_event_delayer;
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
-
-    bool m_has_been_destroyed { false };
 
     MonotonicTime m_navigation_or_history_update_rate_limit_window_start { MonotonicTime::now_coarse() };
     u32 m_navigation_or_history_updates_in_rate_limit_window { 0 };
@@ -587,7 +560,6 @@ private:
     NonnullOwnPtr<Compositor::NavigablePresenter> m_presenter { make<Compositor::NavigablePresenter>() };
     u64 m_committed_generation { 0 };
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
-    Optional<double> m_raster_scale_of_embedding;
     GC::Ptr<GC::ForeignCell> m_scrolling;
     ScrollingWork const* m_scrolling_work { nullptr };
     bool m_is_re_snapping_scroll_containers { false };
@@ -596,20 +568,13 @@ private:
 extern "C" {
 
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
-GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, GC::ForeignCell* visual_viewport, ScrollingWork const** work);
-void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*, GC::ForeignCell* visual_viewport);
+GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, ScrollingWork const** work);
+void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*);
 bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
 void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest, bool moved);
 bool web_navigable_scrolling_re_snap(GC::ForeignCell&, DOM::Document&, u32 slot, DOM::Node const* focused_node, DOM::Element const* targeted_element);
 void web_navigable_scrolling_extend_user_scroll_gesture_of(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
-void web_navigable_scrolling_note_user_scroll_gesture_phase(GC::ForeignCell&, Web::ScrollGesturePhase);
-void web_navigable_scrolling_did_handle_wheel_event(GC::ForeignCell&, bool gesture_lasts_until_fingers_lift);
-void web_navigable_scrolling_note_wheel_step_let_through(GC::ForeignCell&, Web::AsyncScrollNodeStableID const* scroll_chain, u64* last_scroll_request_ids, size_t count);
-void web_navigable_scrolling_follow_async_scroll_operation(GC::ForeignCell&, Compositing::AsyncScrollOperationID, GC::ForeignCell* followed_before, Compositing::AsyncScrollOperationID followed_operation_id);
-void web_navigable_scrolling_wait_for_async_scroll_operation(GC::ForeignCell&, Compositing::AsyncScrollOperationID, WebIDL::Promise*, bool navigable_is_gone);
-void web_navigable_scrolling_wait_for_wheel_scrolls(GC::ForeignCell&, void* receiver, void (*append)(void*, WebIDL::Promise*));
 void web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(GC::ForeignCell&);
-bool web_navigable_scrolling_leave_hover_update_to_end_of_user_scroll(GC::ForeignCell&);
 enum class ScrollingTeardown : u8 {
     HoverUpdate,
     Destroyed,
@@ -625,17 +590,10 @@ void web_navigable_scrolling_take_unsent_scroll_requests(GC::ForeignCell&, u8 co
 void web_navigable_scrolling_give_back_unsent_scroll_requests(GC::ForeignCell&, u8 const*, size_t);
 // Performs a scroll of the element, or of the viewport for none.
 // The default action of a key that scrolls, a DOM::RustFFI::KeyScroll, from the scroll target.
-void web_navigable_scrolling_scroll_for_key(GC::ForeignCell&, DOM::Document&, DOM::Node const* scroll_target, u32 key, u8 scroll);
 double web_navigable_scrolling_viewport_page_step(DOM::Document&);
-void web_navigable_scrolling_scroll_by_wheel_step(GC::ForeignCell&, DOM::Document&, u32 slot, double delta_x, double delta_y, bool& performed_default_action);
-void web_navigable_scrolling_start_auto_scroll(GC::ForeignCell&, DOM::Document&, u32 caret_slot);
 // Moves `mouse` to where the pointer of the selection the auto scroll scrolls for goes.
-void web_navigable_scrolling_move_auto_scroll_pointer(GC::ForeignCell&, CSSPixelPoint* mouse);
-bool web_navigable_scrolling_auto_scroll_scrollport(GC::ForeignCell&, CSSPixelRect*);
 // Runs a tick of the auto scroll and the middle button scroll, and answers whether to extend the selection to
 // `selection_point` after the auto scroll scrolled.
-bool web_navigable_scrolling_run_auto_scrolls(GC::ForeignCell&, double frame_timestamp, bool is_handling_mouse_selection, CSSPixelPoint* selection_point);
-bool web_navigable_scrolling_start_middle_button_scroll(GC::ForeignCell&, DOM::Document&, u32 hit_slot, CSSPixelPoint const* origin, CSSPixelPoint const* screen_origin);
 void web_navigable_scrolling_move_middle_button_scroll_pointer(GC::ForeignCell&, CSSPixelPoint const* screen_position);
 enum class VisualViewportZoom : u8 {
     Reset,
@@ -658,7 +616,6 @@ public:
     URL::Origin origin() const;
     CrossProcessId id() const;
     EnvironmentId const& environment_id() const;
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy() const;
 
     bool takes_over_window_of(DOM::Document const&) const;
 
@@ -687,9 +644,8 @@ WEB_API GC::WeakHashSet<LocalNavigable>& all_local_navigables();
 WEB_API GC::Ptr<LocalNavigable> local_navigable_with_id(CrossProcessId);
 
 bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document);
-void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
+void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, Optional<JavaScriptURLHistoryEntry> = {});
 
-WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
 void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace, SameDocumentNavigationKind = SameDocumentNavigationKind::URLAndHistoryUpdate);
 
 }

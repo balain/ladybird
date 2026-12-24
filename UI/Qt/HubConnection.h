@@ -14,6 +14,7 @@
 #include <LibURL/URL.h>
 #include <LibWebView/GamepadSource.h>
 #include <LibWebView/SpellChecker.h>
+#include <QEventLoopLocker>
 
 namespace Ladybird {
 
@@ -27,25 +28,20 @@ public:
     explicit HubConnection(NonnullOwnPtr<IPC::Transport>);
     virtual ~HubConnection() override;
 
+    Vector<String> const& extension_shortcuts(bool is_private) const { return is_private ? m_private_extension_shortcuts : m_extension_shortcuts; }
+
     static HubConnection& the();
     static HubConnection* the_if_connected();
 
     // The Hub has answered initialize(), so from now on the UI cannot go on without it.
     void did_initialize();
+    void release_download_path_quit_lock() { m_download_path_quit_lock.clear(); }
 
     // The UI has no network of its own. The Hub makes the few requests it needs, each of a kind the Hub knows and checks.
-    // These return an ID for stop_request().
-    struct RequestResponse {
-        bool had_network_error { false };
-        Optional<u32> response_code;
-        Vector<HTTP::Header> headers;
-        ByteString body;
-    };
-    u64 fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate, Function<void(RequestResponse)>);
-    u64 post_report(URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(RequestResponse)>);
-    // A request to the sync server, which the Hub sends without cookies, caches, proxies or certificate exceptions.
-    u64 sync_request(ByteString method, URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(RequestResponse)>);
-    void stop_request(u64 request_id);
+    Function<void()> fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate, Function<void(Hub::RequestResponse)>);
+    Function<void()> post_report(URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(Hub::RequestResponse)>);
+    // A request to the sync server, without cookies, caches, proxies or certificate exceptions.
+    Function<void()> sync_request(ByteString method, URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(Hub::RequestResponse)>);
 
     void set_settings_from_hub(JsonValue const&);
     void send_settings_changes(JsonValue const&);
@@ -57,11 +53,15 @@ private:
     Core::GeolocationProvider* ensure_geolocation_provider();
 
     bool m_did_initialize { false };
-    u64 m_next_request_id { 1 };
-    HashMap<u64, Function<void(RequestResponse)>> m_requests;
-    HashMap<u64, Function<void(ByteString)>> m_platform_features_description_requests;
+    size_t m_pending_download_paths { 0 };
+    Optional<QEventLoopLocker> m_download_path_quit_lock;
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
-    HashMap<u64, Core::GeolocationProvider::RequestId> m_geolocation_requests;
+    struct PositionRequest {
+        Core::GeolocationProvider::RequestId provider_id;
+        IPC::Reply<Hub::GeolocationResult> reply;
+    };
+    HashMap<u64, PositionRequest> m_geolocation_requests;
+    u64 m_next_geolocation_request_id { 0 };
     HashMap<u64, Core::GeolocationProvider::WatchId> m_geolocation_watches;
     HashMap<u64, WebView::Translator::SessionId> m_translator_sessions;
 
@@ -83,17 +83,15 @@ private:
 
     // ^HubClientEndpoint
     virtual void crash_reports_changed() override;
-    virtual void request_finished(u64 request_id, bool had_network_error, Optional<u32> response_code, Vector<HTTP::Header> response_headers, ByteString body) override;
     virtual void app_open_new_tab(Vector<URL::URL> urls) override;
     virtual void app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) override;
-    virtual void view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text) override;
-    virtual void view_close_preflight_finished(u64 view_id, u64 request_id, bool may_close) override;
-    virtual void view_page_dumps(u64 view_id, u64 request_id, Optional<String> dumps) override;
-    virtual void platform_features_description(u64 request_id, ByteString description) override;
     virtual void pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) override;
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
+    Vector<String> m_extension_shortcuts;
+    Vector<String> m_private_extension_shortcuts;
+    virtual void extension_shortcuts_changed(Vector<String>, Vector<String>) override;
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) override;
     virtual void extension_sidebar_visibility(u64 view_id, bool visible) override;
@@ -102,46 +100,45 @@ private:
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_show(u64 view_id) override;
     virtual void extension_popup_close(u64 view_id) override;
-    virtual void extension_install_prompt(Hub::ExtensionInstallPrompt prompt) override;
-    virtual void extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt) override;
-    virtual void extension_permission_prompt_close(u64 request_id) override;
+    virtual void extension_install_prompt(Hub::ExtensionInstallPrompt prompt, IPC::Reply<bool> reply) override;
+    virtual void extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt, IPC::Reply<bool> reply) override;
     virtual void extension_notice(String title, String text) override;
     virtual void choose_extension_to_install() override;
     virtual void notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void notification_close(u64 id) override;
     virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
     virtual void geolocation_start() override;
-    virtual void geolocation_request_position(u64 id) override;
-    virtual void geolocation_cancel_position_request(u64 id) override;
+    virtual void geolocation_request_position(IPC::Reply<Hub::GeolocationResult> reply) override;
     virtual void geolocation_start_watching(u64 id) override;
     virtual void geolocation_stop_watching(u64 id) override;
-    virtual void translator_detect_language(u64 request_id, Web::TranslationLanguageSample sample) override;
-    virtual void translator_target_languages(u64 request_id, String source_language, Vector<String> candidates) override;
+    virtual void translator_detect_language(Web::TranslationLanguageSample sample, IPC::Reply<Optional<String>> reply) override;
+    virtual void translator_target_languages(String source_language, Vector<String> candidates, IPC::Reply<Vector<WebView::Translator::TargetLanguage>> reply) override;
     virtual void translator_create_session(u64 session_id, String source_language, String target_language, bool prefer_higher_quality) override;
     virtual void translator_choose_session_model_again(u64 session_id, bool prefer_higher_quality) override;
     virtual void translator_close_session(u64 session_id) override;
-    virtual void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) override;
+    virtual void translator_translate(u64 session_id, Web::TranslationUnit unit, IPC::Reply<Optional<Vector<Web::TranslationRun>>> reply) override;
     virtual void translator_open_language_download_settings() override;
-    virtual void capture_request_authorization(WebView::CaptureDevice device) override;
-    virtual void default_browser_make_default() override;
+    virtual void capture_request_authorization(WebView::CaptureDevice device, IPC::Reply<WebView::CaptureAuthorization> reply) override;
+    virtual void default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply) override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
     virtual void gamepad_set_polling(bool polling) override;
     virtual void gamepad_rumble(u32 handle, u16 low_frequency_magnitude, u16 high_frequency_magnitude, u32 duration_ms) override;
     virtual void gamepad_rumble_triggers(u32 handle, u16 left_magnitude, u16 right_magnitude, u32 duration_ms) override;
     virtual void spell_checker_close_document(i64 document_tag) override;
-    virtual void spell_checker_check(u64 request_id, i64 document_tag, Utf16String text) override;
-    virtual void spell_checker_guesses(u64 request_id, i64 document_tag, Utf16String word) override;
+    virtual void spell_checker_check(i64 document_tag, Utf16String text, IPC::Reply<Vector<Web::SpellingError>> reply) override;
+    virtual void spell_checker_guesses(i64 document_tag, Utf16String word, IPC::Reply<Vector<Utf16String>> reply) override;
     virtual void spell_checker_ignore(i64 document_tag, Utf16String word) override;
     virtual void spell_checker_learn(i64 document_tag, Utf16String word) override;
-    virtual void spell_checker_suggest(u64 request_id, i64 document_tag, Utf16String text, u32 caret_offset) override;
-    virtual void spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text) override;
+    virtual void spell_checker_suggest(i64 document_tag, Utf16String text, u32 caret_offset, IPC::Reply<Optional<Web::WritingSuggestion>> reply) override;
+    virtual void spell_checker_find_text_replacement(i64 document_tag, Utf16String text, IPC::Reply<Optional<Web::TextReplacement>> reply) override;
     virtual void app_focus_view_from_notification(u64 view_id) override;
     virtual void app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64> view_id, WebView::IsPrivate is_private) override;
-    virtual void external_url_resolve_handler(u64 request_id, URL::URL url) override;
-    virtual void external_url_launch(u64 handler_id, u64 request_id, URL::URL url) override;
+    virtual void external_url_resolve_handler(URL::URL url, IPC::Reply<Optional<u64>, String, bool> reply) override;
+    virtual void external_url_launch(u64 handler_id, URL::URL url, IPC::Reply<bool> reply) override;
     virtual void external_url_release_handler(u64 handler_id) override;
     virtual void download_added(Hub::DownloadState download) override;
     virtual void download_updated(Hub::DownloadState download) override;
+    virtual void detached_downloads_changed(bool) override;
     virtual void download_removed(u64 id, WebView::IsPrivate is_private) override;
     virtual void app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) override;
     virtual void app_open_url_in_new_window(URL::URL url, WebView::IsPrivate is_private) override;
@@ -157,17 +154,19 @@ private:
     virtual void app_gpu_painting_changed(bool gpu_painting_enabled) override;
     virtual void app_open_urls_in_new_tabs(Vector<URL::URL> urls) override;
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
-    virtual void window_request(WebView::WindowRequest request) override;
-    virtual void extension_history_search(WebView::ExtensionHistorySearch search) override;
-    virtual void extension_bookmarks_read(u64 request_id) override;
-    virtual void extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id) override;
+    virtual void window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply) override;
+    virtual void extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply) override;
+    virtual void extension_bookmarks_read(IPC::Reply<String> reply) override;
+    virtual void extension_read_closed_tabs(IPC::Reply<String> reply) override;
+    virtual void extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
     virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
     virtual void app_display_download_confirmation_dialog(String download_name, ByteString path) override;
-    virtual void app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type) override;
-    virtual void app_read_clipboard_item(u64 request_id) override;
-    virtual void app_ask_user_for_download_path(u64 request_id, ByteString file) override;
+    virtual void app_read_clipboard_text(WebView::Application::ClipboardType type, IPC::Reply<Utf16String> reply) override;
+    virtual void app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem> reply) override;
+    virtual void app_ask_user_for_download_path(ByteString file, IPC::Reply<Optional<ByteString>> reply) override;
+    virtual void app_did_handle_download_path() override;
     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
     virtual void private_host_settings_forgotten() override;
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
@@ -179,16 +178,16 @@ private:
     virtual void view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) override;
     virtual void view_visited_page_title_change(u64 view_id, URL::URL url, String title) override;
     virtual void view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL> icon_url, Vector<URL::URL> redirect_sources) override;
-    virtual void view_request_before_unload(u64 view_id, u64 answer_id, String source) override;
-    virtual void view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) override;
-    virtual void view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) override;
-    virtual void view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options) override;
-    virtual void view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code) override;
+    virtual void view_request_before_unload(u64 view_id, String source, IPC::Reply<bool> reply) override;
+    virtual void view_request_external_url_confirmation(u64 view_id, URL::URL url, URL::Origin initiator_origin, String application_name, IPC::Reply<bool> reply) override;
+    virtual void view_request_permission(u64 view_id, WebView::PermissionPromptRequest request, IPC::Reply<Web::Permissions::PromptOutcome> reply) override;
+    virtual void view_request_passkey_choice(u64 view_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options, IPC::Reply<Optional<u32>> reply) override;
+    virtual void view_request_security_key_prompt(u64 view_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code, IPC::Reply<> reply) override;
     virtual void view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state) override;
     virtual void view_dismiss_passkey_prompt(u64 view_id) override;
-    virtual void view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id) override;
+    virtual void view_request_pin(u64 view_id, WebView::PinPromptReason reason, String rp_id, IPC::Reply<Optional<String>> reply) override;
     virtual void view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id) override;
-    virtual void view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) override;
+    virtual void view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>> reply) override;
     virtual void view_request_dictionary_lookup(u64 view_id, WebView::DictionaryLookup lookup, Gfx::IntPoint position) override;
     virtual void view_open_new_view(u64 view_id, u64 new_view_id, Hub::ViewState new_view_state, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints) override;
     virtual void view_update_zoom(u64 view_id) override;
@@ -203,11 +202,7 @@ private:
     virtual void view_clear_backup_backing_store(u64 view_id) override;
     virtual void view_clear_backing_stores(u64 view_id) override;
     virtual void page_host_set_remote_layer(u64 page_host_id, Compositing::RemoteLayerHostHandle host_handle) override;
-    // NB: A page host waits for these while CoreAnimation commits a resize, and ignores those that come too late.
-    virtual void page_host_did_hold_synchronized_resize_frame(u64, u64) override { }
-    virtual void page_host_did_commit_synchronized_resize(u64, u64) override { }
     virtual void view_did_present_frame_in_remote_layer(u64 view_id, Gfx::IntSize size, double device_pixel_ratio) override;
-    virtual void view_did_take_frame_snapshot(u64 view_id, u64 request_id, Optional<Gfx::ShareableBitmap> snapshot) override;
     virtual void view_finish_handling_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) override;
     virtual void view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result) override;
     virtual void view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) override;
@@ -224,16 +219,18 @@ private:
     virtual void view_title_change(u64 view_id, Utf16String title) override;
     virtual void view_url_change(u64 view_id, URL::URL url) override;
     virtual void view_loading_state_change(u64 view_id, bool is_loading) override;
-    virtual void view_top_level_navigation_commit(u64 view_id) override;
+    virtual void view_top_level_navigation_commit(u64 view_id, bool commits_load) override;
     virtual void view_browser_history_traversal_complete(u64 view_id) override;
     virtual void view_cursor_change(u64 view_id, Gfx::Cursor cursor) override;
     virtual void view_input_method_state_change(u64 view_id) override;
     virtual void view_enter_tooltip_area(u64 view_id, ByteString tooltip) override;
     virtual void view_leave_tooltip_area(u64 view_id) override;
     virtual void view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snapshot) override;
-    virtual void view_request_alert(u64 view_id, Utf16String message) override;
-    virtual void view_request_confirm(u64 view_id, Utf16String message) override;
-    virtual void view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value) override;
+    virtual void view_request_alert(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<> reply) override;
+    virtual void view_request_confirm(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<bool> reply) override;
+    virtual void view_request_prompt(u64 view_id, URL::Origin origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply) override;
+    virtual void view_request_authentication(u64 view_id, URL::URL url, bool navigates_top_level_traversable, IPC::Reply<Optional<Utf16String>, Utf16String> reply) override;
+    virtual void view_page_cover_change(u64 view_id, bool is_covered) override;
     virtual void view_request_set_prompt_text(u64 view_id, Utf16String message) override;
     virtual void view_before_browser_initiated_navigation(u64 view_id) override;
     virtual void view_request_accept_dialog(u64 view_id) override;
@@ -252,14 +249,13 @@ private:
     virtual void view_exit_fullscreen_window(u64 view_id) override;
     virtual void view_pointer_lock_change(u64 view_id, bool locked, String host) override;
     virtual void view_request_color_picker(u64 view_id, Color current_color) override;
-    virtual void view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
-    virtual void view_request_paste_confirmation(u64 view_id, u64 answer_id) override;
-    virtual void view_cancel_paste_confirmation(u64 view_id) override;
+    virtual void view_request_paste_confirmation(u64 view_id, IPC::Reply<bool> reply) override;
+    virtual void view_request_display_capture_choice(u64 view_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document, IPC::Reply<Optional<WebView::DisplayCaptureChoice>> reply) override;
     virtual void view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) override;
-    virtual void view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
+    virtual void view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, IPC::Reply<Vector<Web::HTML::SelectedFile>> reply) override;
     virtual void view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) override;
-    virtual void view_close_select_dropdown(u64 view_id) override;
-    virtual void view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
+    virtual void view_update_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
+    virtual void view_request_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>> reply) override;
     virtual void view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control) override;
     virtual void view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) override;
     virtual void view_page_background_color_change(u64 view_id, Gfx::Color color) override;

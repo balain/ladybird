@@ -163,9 +163,6 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
-    /// How large the recording the document took in last draws the images that the host decodes at the size their
-    /// draws need.
-    image_draw_scales_of_landed_recording: RefCell<Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]>>,
 }
 
 /// Writes the host streamed to the render state, with what the state is made from where they are the first.
@@ -259,32 +256,21 @@ impl DocumentHost {
             lane_move: Cell::default(),
             lanes_taken_in: Cell::default(),
             lanes_planned: Cell::default(),
-            image_draw_scales_of_landed_recording: RefCell::default(),
         }
     }
 
-    /// Takes in the output of a recording that the host published or that presented itself: queues it for the render
-    /// state, and keeps how large it draws images for the host.
+    /// Queues the output of a recording that the host published or that presented itself for the render state.
     pub(crate) fn take_in_recording(
         &self,
         output: Arc<crate::painting::record::RecordingOutput>,
         publishes_recording: bool,
     ) {
-        *self.image_draw_scales_of_landed_recording.borrow_mut() = Arc::clone(&output.image_draw_scales);
         self.queue_change(ArenaChange::Paint(
             crate::painting::paint_changes::PaintChange::TakeInRecording {
                 output,
                 publishes_recording,
             },
         ));
-    }
-
-    /// How large the recording the document took in last draws the images that the host decodes at the size their
-    /// draws need.
-    pub(crate) fn image_draw_scales_of_landed_recording(
-        &self,
-    ) -> Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]> {
-        Arc::clone(&self.image_draw_scales_of_landed_recording.borrow())
     }
 
     /// A host with a render state, for a unit test.
@@ -547,7 +533,6 @@ impl DocumentHost {
         Owed {
             work,
             deferred_inputs,
-            released_animation_overlay_records,
             released_style_nodes,
             facts,
             selector_value_text_names,
@@ -555,8 +540,6 @@ impl DocumentHost {
             relational_arrival_keys,
         }: Owed,
     ) {
-        self.engine_memo
-            .forget_released_animation_overlay_records(&released_animation_overlay_records);
         self.engine_memo.take_back_released_style_nodes(&released_style_nodes);
         self.facts.set(Some(facts));
         *self.selector_value_text_names.borrow_mut() = selector_value_text_names;
@@ -658,11 +641,30 @@ impl DocumentHost {
 
     /// The element the lanes' hover put the hover on at the pointer move with the input event id `input_event_id`, or
     /// nothing, where a tick of theirs took that move and hovered it, as the last rendering update took them in.
-    pub(super) fn lane_hover_target_for(&self, input_event_id: u64) -> Option<Option<StyleNodeID>> {
+    pub(crate) fn lane_hover_target_for(&self, input_event_id: u64) -> Option<Option<StyleNodeID>> {
         self.lane_move
             .get()
             .filter(|hover_move| input_event_id != 0 && hover_move.input_event_id == input_event_id)
             .and_then(|hover_move| hover_move.target)
+    }
+
+    /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
+    /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
+    /// frame would have shown. For a destroyed document, which presents no frame again: until its document is
+    /// collected, they would keep the whole layout and paint state its last frame had, and a note for every box its
+    /// tear-down removed.
+    pub(crate) fn release_frames_of_destroyed_document(&self) {
+        super::clock::retire_lanes(self.document);
+        self.let_go_of_rows();
+        self.ask(ForcedRead::of_teardown(), |state| {
+            let dirty_boxes = &mut state
+                .arena_handle_mut()
+                .arena_mut()
+                .paint_state_mut()
+                .visual_context
+                .dirty_boxes;
+            *dirty_boxes = Default::default();
+        });
     }
 
     /// Whether the lanes may hover or run transitions beside the tasks: the last plan the host sealed was one.
@@ -1054,18 +1056,19 @@ impl DocumentHost {
         // hover of this document stays where it is.
         let lane_move = self.lane_move.get();
         let handled = self.newest_pointer_input_event.get();
-        let (newest, waits) = self.ticks.newest_pointer_and_waits();
+        let (newest, took_pending_move) = self.ticks.take_pointer_for_host();
         if let Some(newest) = newest
             && (newest.input_event_id == 0 || newest.input_event_id >= handled)
-            && (newest.input_event_id > handled || waits || lane_move.is_some())
-            && !lane_move.is_some_and(|last| last.handed && last.input_event_id == newest.input_event_id && !waits)
+            && (newest.input_event_id > handled || took_pending_move || lane_move.is_some())
         {
             self.newest_pointer_input_event.set(handled.max(newest.input_event_id));
+            let lane_move = lane_move.filter(|last| last.input_event_id == newest.input_event_id && !took_pending_move);
+            if lane_move.is_some_and(|last| last.handed) {
+                return presented;
+            }
             self.hover_events_owed.set(Some(HoverOwed {
                 pointer: newest.position,
-                target: lane_move
-                    .filter(|last| last.input_event_id == newest.input_event_id && !waits)
-                    .and_then(|last| last.target),
+                target: lane_move.and_then(|last| last.target),
             }));
         }
         presented
@@ -1082,17 +1085,28 @@ impl DocumentHost {
     /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move the host
     /// knows of, and notes the id of one that is not, which the host handles: the hover and the pointer never move back
     /// to where an older event says the pointer was. An event with id 0 matches no UI event, and is never outdated.
-    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64) -> bool {
+    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64, is_wheel_event: bool) -> bool {
         if input_event_id == 0 {
             return false;
         }
         if input_event_id < self.newest_pointer_input_event.get() {
             return true;
         }
-        self.newest_pointer_input_event.set(input_event_id);
+        if input_event_id > self.newest_pointer_input_event.get() {
+            // A wheel event doesn't dispatch the boundary events of the move, and a canceled wheel may never scroll.
+            if !is_wheel_event {
+                self.hover_events_owed.set(None);
+            }
+            self.newest_pointer_input_event.set(input_event_id);
+        }
         // NB: Lanes may tick beside a task that handles a press, and no tick hovers a move older than this event.
         self.ticks.note_input_handled(input_event_id);
         false
+    }
+
+    /// The last pointer input the host took in, excluding moves only the render clock has heard of.
+    pub(crate) fn last_handled_pointer_input_event(&self) -> u64 {
+        self.newest_pointer_input_event.get()
     }
 
     /// Takes the boundary events a hover a rendering update kept owes, where the host handled no mouse move since: where
@@ -1137,6 +1151,12 @@ impl DocumentHost {
         *flown = Some(FlownStyle::Draining);
         self.changes.stop_holding_style();
         *answer
+    }
+
+    /// Whether the host published as it drained the style update that flew, and holds the publication until the drain
+    /// ends.
+    pub(crate) fn holds_publication_of_style_drain(&self) -> bool {
+        self.changes.holds_publication_of_drain()
     }
 
     /// Whether the render state installed `style_record`, the record of the element `style_node` names, in its box ahead
@@ -1573,12 +1593,6 @@ impl DocumentHost {
             .unwrap_or_default()
     }
 
-    /// The style of `record`, one the rows of the style update the host took last name, and the custom-property
-    /// environment it was computed in.
-    pub(crate) fn transaction_record(&self, record: u64) -> Option<*const crate::css::style::pipeline::Record> {
-        self.style_update.borrow().as_ref()?.record(record)
-    }
-
     /// Takes what the main thread does to take the style installation of the style update the host took last.
     pub(crate) fn take_transaction_installation(
         &self,
@@ -1808,12 +1822,6 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
     }
 }
 
-/// The last pointer input the host took in, excluding moves only the render clock has heard of.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_last_handled_pointer_input_event(host: &DocumentHost) -> u64 {
-    host.newest_pointer_input_event.get()
-}
-
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_frame_flies(host: &DocumentHost) -> bool {
@@ -1880,6 +1888,7 @@ impl DocumentHost {
 mod tests {
     use super::*;
     use crate::css::style::boundary::StyleChange;
+    use crate::css::style::engine_calls::EngineWrite;
     use crate::css::style::input_types::STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED;
     use crate::render_state::ScriptForcedRead;
 
@@ -1905,6 +1914,58 @@ mod tests {
     fn begin_drain(host: &DocumentHost) {
         *host.flown_style.borrow_mut() = Some(FlownStyle::Draining);
         host.changes.stop_holding_style();
+    }
+
+    /// How many rows the engine's table of text nodes grows by: it only notices a gap that reaches past them.
+    const TEXT_ROWS_PER_GROWTH: u32 = 64;
+
+    fn queue_text_arrival(host: &DocumentHost, index: u32) {
+        host.queue_change(ArenaChange::Engine(
+            crate::css::style::engine_calls::EngineWrite::text_arrival_for_test(StyleNodeID::text(index)),
+        ));
+    }
+
+    #[test]
+    fn text_nodes_take_their_identities_in_order_beside_a_style_update_that_flew() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        (1..=TEXT_ROWS_PER_GROWTH).for_each(|index| queue_text_arrival(host, index));
+        begin_drain(host);
+        queue_text_arrival(host, TEXT_ROWS_PER_GROWTH + 1);
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        host.end_style_drain();
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+    }
+
+    #[test]
+    fn text_nodes_take_their_identities_in_order_as_writes_are_set_aside() {
+        let host = TestHost::new();
+        let host = host.host();
+        (1..=TEXT_ROWS_PER_GROWTH).for_each(|index| queue_text_arrival(host, index));
+        host.set_writes_aside();
+        queue_text_arrival(host, TEXT_ROWS_PER_GROWTH + 1);
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        host.queue_writes_set_aside();
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+    }
+
+    #[test]
+    fn a_click_supersedes_a_lane_hover_before_boundary_dispatch() {
+        let host = TestHost::new();
+        let host = host.host();
+        let _ = host.ticks.pointer_moved(super::super::clock::PendingPointer {
+            position: Some(FloatPoint { x: 20.0, y: 20.0 }),
+            buttons: 0,
+            scrolled_since_frame: false,
+            input_event_id: 1,
+        });
+        host.take_clock_lanes_in(1, 1);
+        assert!(host.hover_events_owed.get().is_some());
+
+        assert!(!host.mouse_event_is_outdated(2, false));
+        assert!(!host.mouse_event_is_outdated(3, false));
+        assert!(host.take_hover_events_owed().is_none());
     }
 
     #[test]
@@ -2040,7 +2101,7 @@ mod tests {
     fn clearing_paint_facts_the_rows_never_held_queues_nothing() {
         let (host, viewport) = host_with_fresh_layout();
         crate::painting::paint_changes::set_layer_image_paint_facts(&host, viewport, Vec::new());
-        crate::painting::paint_changes::render_state_clear_search_text(&host);
+        crate::painting::paint_changes::clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
     }
@@ -2085,6 +2146,47 @@ mod tests {
         host.ask(ScriptForcedRead::for_test(), |state| {
             assert!(!state.engine_mut().has_deferred_element_style_input(node));
         });
+    }
+
+    /// Writes a row of the host's and publishes it.
+    fn publish_a_row(host: &DocumentHost) {
+        crate::css::style::engine_calls::mint_style_nodes(host, 1);
+        host.publish_element_writes();
+    }
+
+    #[test]
+    fn a_publication_of_a_style_drain_stays_behind_those_made_beside_the_update() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        publish_a_row(host);
+        begin_drain(host);
+        assert!(!host.holds_publication_of_style_drain());
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        publish_a_row(host);
+        assert!(host.holds_publication_of_style_drain());
+        host.queue_change(ArenaChange::Engine(EngineWrite::SlotAssignedNodes));
+        assert_eq!(host.changes.held_style.borrow().len(), 3);
+        assert!(matches!(
+            host.changes.held_style.borrow().last(),
+            Some(ArenaChange::Engine(EngineWrite::SlotAssignedNodes))
+        ));
+        host.end_style_drain();
+        assert!(!host.holds_publication_of_style_drain());
+        assert!(host.changes.held_style.borrow().is_empty());
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+    }
+
+    #[test]
+    fn a_publication_of_a_style_drain_waits_for_no_other() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        begin_drain(host);
+        publish_a_row(host);
+        assert!(!host.holds_publication_of_style_drain());
+        assert!(host.changes.held_style.borrow().is_empty());
+        host.end_style_drain();
     }
 
     #[test]

@@ -28,6 +28,9 @@ const MATCH_LIMIT: u64 = 100_000_000;
 /// How many steps a match runs between looks at the interrupt flag of its thread.
 const INTERRUPT_POLL_INTERVAL: u64 = 1 << 20;
 
+/// How many registers an instruction can write for one step.
+const REGISTER_WRITES_PER_STEP: u64 = 16;
+
 thread_local! {
     static INTERRUPT_FLAG: Cell<*const AtomicBool> = const { Cell::new(core::ptr::null()) };
 }
@@ -290,6 +293,8 @@ pub(crate) fn write_whole_match(found: Option<MatchPair>, out: &mut [i32]) -> Vm
     let Some(found) = found else {
         return VmResult::NoMatch;
     };
+    // NB: A pattern without captures in its program can still have groups, like `(a){0}b`.
+    out.fill(-1);
     if out.len() >= 2 {
         out[0] = found.start as i32;
         out[1] = found.end as i32;
@@ -332,7 +337,10 @@ fn extract_trailing_literal(program: &Program, assert_end_pc: usize) -> Option<V
                 pc = prev_pc;
             }
             // Skip zero-width bookkeeping so suffixes after capture boundaries still count.
-            Instruction::Save(_) | Instruction::ClearRegister(_) | Instruction::PopModifiers | Instruction::Nop => {
+            Instruction::Save(_)
+            | Instruction::ClearRegisters { .. }
+            | Instruction::PopModifiers
+            | Instruction::Nop => {
                 suffix_start = prev_pc;
                 pc = prev_pc;
             }
@@ -550,9 +558,11 @@ impl RequiredLiteralHint {
 fn leading_start_anchor_at(instructions: &[Instruction], pc: usize) -> Option<bool> {
     match instructions.get(pc)? {
         Instruction::AssertStart { multiline } => Some(*multiline),
-        Instruction::Save(_) | Instruction::Nop | Instruction::ClearRegister(_) | Instruction::PushModifiers { .. } => {
-            leading_start_anchor_at(instructions, pc + 1)
-        }
+        Instruction::Save(_)
+        | Instruction::Nop
+        | Instruction::ClearRegisters { .. }
+        | Instruction::RepeatStart { .. }
+        | Instruction::PushModifiers { .. } => leading_start_anchor_at(instructions, pc + 1),
         Instruction::LookStart {
             positive: true,
             forward: true,
@@ -1282,7 +1292,30 @@ impl AlternativePrefixes {
     }
 }
 
+pub struct CodeUnitSearch<'a> {
+    ranges: &'a CharRanges,
+    negated: bool,
+}
+
+impl CodeUnitSearch<'_> {
+    #[inline]
+    pub fn find<I: Input>(&self, input: I, start: usize) -> Option<usize> {
+        input.find_in_class(start, input.len(), self.ranges, self.negated)
+    }
+}
+
 impl PatternHints {
+    #[inline]
+    pub(crate) fn single_code_unit_search(&self) -> Option<CodeUnitSearch<'_>> {
+        let SimpleScan::CharClass { ranges, negated } = self.simple_scan.as_ref()? else {
+            return None;
+        };
+        Some(CodeUnitSearch {
+            ranges,
+            negated: *negated,
+        })
+    }
+
     /// Not a part of `analyze_pattern()`, whose unit tests are not linked with the C++ LibUnicode that this calls.
     pub(crate) fn find_start_characters_if_no_other_start_hint(&mut self, program: &Program) {
         let has_start_hint = self.first_char.is_some()
@@ -1320,7 +1353,10 @@ impl StartCharacters {
                 continue;
             }
             ascii |= match &program.instructions[pc] {
-                Instruction::Save(_) | Instruction::ClearRegister(_) | Instruction::Nop => {
+                Instruction::Save(_)
+                | Instruction::ClearRegisters { .. }
+                | Instruction::RepeatStart { .. }
+                | Instruction::Nop => {
                     pending.push(pc + 1);
                     0
                 }
@@ -1533,11 +1569,18 @@ pub(crate) fn analyze_pattern(
     vm_pattern: Option<&Pattern<'_>>,
 ) -> PatternHints {
     // Pattern typically starts with Save(0), then the first real instruction.
-    let skip = if matches!(program.instructions.first(), Some(Instruction::Save(0))) {
+    let mut skip = if matches!(program.instructions.first(), Some(Instruction::Save(0))) {
         1
     } else {
         0
     };
+    // A counted loop starts with bookkeeping, and its body comes right after.
+    while matches!(
+        program.instructions.get(skip),
+        Some(Instruction::RepeatStart { .. } | Instruction::ClearRegisters { .. })
+    ) {
+        skip += 1;
+    }
     let first_inst = program.instructions.get(skip);
 
     // Determine the first "character-matching" instruction for start-position filtering.
@@ -1696,9 +1739,6 @@ enum SavedState {
         pc: u32,
         pos: usize,
         trail_len: usize,
-        /// A register to set after the registers are restored, or u32::MAX for none.
-        set_register: u32,
-        set_register_value: i32,
         modifiers: ActiveModifiers,
         /// The length of the modifier trail when the state was saved.
         modifier_trail_len: usize,
@@ -2122,29 +2162,39 @@ impl<'a, I: Input> Vm<'a, I> {
                     true
                 }
 
-                Instruction::Save(_) | Instruction::ClearRegister(_) => {
-                    // With `FAST`, consecutive Save/ClearRegister instructions take one step.
+                Instruction::Save(_) | Instruction::ClearRegisters { .. } => {
+                    // With `FAST`, consecutive Save/ClearRegisters instructions take one step.
+                    // NB: Writing many registers costs more steps, so that the limit and the interrupt flag still bound
+                    //     the time that a match takes.
+                    let mut written = 0;
                     loop {
-                        let (register, value) = match instructions.get(self.pc as usize) {
+                        match instructions.get(self.pc as usize) {
                             Some(Instruction::Save(register)) => {
                                 let mut register = *register as usize;
                                 // Backward matching swaps the start and end of each capture.
                                 if !FAST && self.backward && register < (program.capture_count as usize + 1) * 2 {
                                     register ^= 1;
                                 }
-                                (register, self.pos as i32)
+                                if register < self.registers.len() {
+                                    self.set_register(register, self.pos as i32);
+                                }
+                                written += 1;
                             }
-                            Some(Instruction::ClearRegister(register)) => (*register as usize, -1),
+                            Some(Instruction::ClearRegisters { first, count }) => {
+                                let first = *first as usize;
+                                for register in first..(first + *count as usize).min(self.registers.len()) {
+                                    self.set_register(register, -1);
+                                }
+                                written += u64::from(*count);
+                            }
                             _ => break,
-                        };
-                        if register < self.registers.len() {
-                            self.set_register(register, value);
                         }
                         self.pc += 1;
                         if !FAST {
                             break;
                         }
                     }
+                    self.steps += written / REGISTER_WRITES_PER_STEP;
                     true
                 }
 
@@ -2172,8 +2222,7 @@ impl<'a, I: Input> Vm<'a, I> {
                 }
 
                 Instruction::RepeatCheck { check, body } => {
-                    self.handle_repeat_check(program.repeat_check(*check), *body);
-                    true
+                    self.handle_repeat_check(program.repeat_check(*check), *body)
                 }
 
                 Instruction::LookStart { positive, forward, end } => {
@@ -2211,18 +2260,10 @@ impl<'a, I: Input> Vm<'a, I> {
                     self.handle_string_property_match(&string_property.strings, &string_property.property)
                 }
 
-                Instruction::ProgressCheck { reg, clear_captures } => {
+                Instruction::ProgressCheck(reg) => {
                     let reg = *reg as usize;
                     let last_pos = self.registers[reg];
                     if last_pos == self.pos as i32 {
-                        // Zero-width match detected. Per ECMA-262, captures from the
-                        // body should be cleared to undefined before exiting.
-                        for &cap_reg in program.register_list(*clear_captures) {
-                            let r = cap_reg as usize;
-                            if r < self.registers.len() {
-                                self.set_register(r, -1);
-                            }
-                        }
                         false
                     } else {
                         self.set_register(reg, self.pos as i32);
@@ -2391,33 +2432,36 @@ impl<'a, I: Input> Vm<'a, I> {
     }
 
     #[inline(always)]
-    fn handle_repeat_check(&mut self, check: &RepeatCheck, body: u32) {
+    fn handle_repeat_check(&mut self, check: &RepeatCheck, body: u32) -> bool {
         let RepeatCheck {
             counter_reg,
+            progress_reg,
             min,
             max,
             greedy,
         } = *check;
-        let reg = counter_reg as usize;
-        let count = self.registers[reg] as u32;
+        let count = self.registers[counter_reg as usize] as u32 + 1;
 
-        if count < min {
-            self.set_register(reg, self.registers[reg] + 1);
-            self.pc = body;
-        } else if max.is_some_and(|m| count >= m) {
-            self.pc += 1;
-        } else if greedy {
-            let pos = self.pos;
-            let exit_pc = self.pc + 1;
-            self.push_backtrack(exit_pc, pos);
-            self.set_register(reg, self.registers[reg] + 1);
-            self.pc = body;
-        } else {
-            let pos = self.pos;
-            let new_count = self.registers[reg] + 1;
-            self.push_backtrack_modified(body, pos, reg, new_count);
-            self.pc += 1;
+        if let Some(progress_reg) = progress_reg {
+            // Per ECMA-262 RepeatMatcher step 2.b, only a repetition that is not required has to match something.
+            if count > min && self.registers[progress_reg as usize] == self.pos as i32 {
+                return false;
+            }
+            self.set_register(progress_reg as usize, self.pos as i32);
         }
+        self.set_register(counter_reg as usize, count as i32);
+
+        let after = self.pc + 1;
+        if count < min {
+            self.pc = body;
+        } else if max.is_some_and(|max| count >= max) {
+            self.pc = after;
+        } else {
+            let (prefer, other) = if greedy { (body, after) } else { (after, body) };
+            self.push_backtrack(other, self.pos);
+            self.pc = prefer;
+        }
+        true
     }
 
     fn handle_look_start(&mut self, positive: bool, forward: bool, end: u32) -> Result<bool, VmResult> {
@@ -2713,7 +2757,7 @@ impl<'a, I: Input> Vm<'a, I> {
                     let ranges = program.class(*class);
                     code_unit.is_some_and(|code_unit| ranges.contains(code_unit) != *negated)
                 }
-                Some(Instruction::Save(_) | Instruction::ClearRegister(_)) => {
+                Some(Instruction::Save(_) | Instruction::ClearRegisters { .. }) => {
                     pc += 1;
                     continue;
                 }
@@ -2736,23 +2780,6 @@ impl<'a, I: Input> Vm<'a, I> {
             pc,
             pos,
             trail_len: self.register_trail.len(),
-            set_register: u32::MAX,
-            set_register_value: 0,
-            modifiers: self.modifiers,
-            modifier_trail_len: self.modifier_trail.len(),
-        });
-    }
-
-    /// Push a backtrack state that restores the current registers, except that register `mod_index` is set to
-    /// `mod_value`.
-    #[inline(always)]
-    fn push_backtrack_modified(&mut self, pc: u32, pos: usize, mod_index: usize, mod_value: i32) {
-        self.backtrack_stack.push(SavedState::Normal {
-            pc,
-            pos,
-            trail_len: self.register_trail.len(),
-            set_register: mod_index as u32,
-            set_register_value: mod_value,
             modifiers: self.modifiers,
             modifier_trail_len: self.modifier_trail.len(),
         });
@@ -2924,17 +2951,12 @@ impl<'a, I: Input> Vm<'a, I> {
                     pc,
                     pos,
                     trail_len,
-                    set_register,
-                    set_register_value,
                     modifiers,
                     modifier_trail_len,
                 } => {
                     self.pc = pc;
                     self.pos = pos;
                     self.undo_register_writes(trail_len);
-                    if set_register != u32::MAX {
-                        self.set_register(set_register as usize, set_register_value);
-                    }
                     self.modifiers = modifiers;
                     self.undo_modifier_changes(modifier_trail_len);
                 }

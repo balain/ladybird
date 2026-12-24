@@ -12,6 +12,7 @@
 //! form_submission.rs constructs the entry list and takes the remaining steps.
 
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, INVALID, RESET, fire_an_event};
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -55,7 +56,6 @@ use crate::dom::hooks::FormStep;
 use crate::dom::hooks::FormString;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::TokenListAttribute;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -81,23 +81,13 @@ use crate::html::form_owner::reset_form_owner;
 use crate::html::form_submission;
 use crate::html::html_element;
 use crate::html::input_state;
+use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
 use crate::html::text_control;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The user navigation involvement "activation", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-activation
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_ACTIVATION: u8 = 1;
-
-/// The user navigation involvement "none", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-none
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_NONE: u8 = 2;
 
 /// The states of the method attribute, as FormControlInfrastructure.h numbers them.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-method
@@ -365,7 +355,7 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
     }
 
     // 2. Submit the form element from the form element itself with userInvolvement set to "activation".
-    submit_form(main_thread, form, form, false, USER_NAVIGATION_INVOLVEMENT_ACTIVATION);
+    submit_form(main_thread, form, form, false, UserNavigationInvolvement::Activation);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
@@ -409,18 +399,17 @@ pub(crate) fn blocks_implicit_submission(type_state: u8) -> bool {
     )
 }
 
-/// The user navigation involvement of `event`, as HTML::UserNavigationInvolvement numbers it.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#event-uni
-pub(crate) fn user_navigation_involvement(event: EventRef) -> u8 {
+pub(crate) fn user_navigation_involvement(event: EventRef) -> UserNavigationInvolvement {
     // For convenience at certain call sites, the user navigation involvement for an Event event is defined as follows:
     // 1. Assert: this algorithm is being called as part of an activation behavior definition.
     // 2. Assert: event's type is "click".
     // 3. If event's isTrusted is initialized to true, then return "activation".
     // 4. Return "none".
     if event.is_trusted() {
-        USER_NAVIGATION_INVOLVEMENT_ACTIVATION
+        UserNavigationInvolvement::Activation
     } else {
-        USER_NAVIGATION_INVOLVEMENT_NONE
+        UserNavigationInvolvement::None
     }
 }
 
@@ -475,13 +464,13 @@ fn action_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> a
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-method-2
 fn method_attribute_to_method_state(method: &StringField) -> u8 {
     let method = method.units();
-    if equals_ignoring_case(method, "get") {
+    if method.eq_ignore_ascii_case("get") {
         return FORM_METHOD_GET;
     }
-    if equals_ignoring_case(method, "post") {
+    if method.eq_ignore_ascii_case("post") {
         return FORM_METHOD_POST;
     }
-    if equals_ignoring_case(method, "dialog") {
+    if method.eq_ignore_ascii_case("dialog") {
         return FORM_METHOD_DIALOG;
     }
     // The method attribute's invalid value default and missing value default are both the GET state.
@@ -505,13 +494,13 @@ fn method_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> u
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-enctype-2
 fn encoding_type_attribute_to_encoding_type_state(encoding_type: &StringField) -> u8 {
     let encoding_type = encoding_type.units();
-    if equals_ignoring_case(encoding_type, "application/x-www-form-urlencoded") {
+    if encoding_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return FORM_ENCTYPE_URLENCODED;
     }
-    if equals_ignoring_case(encoding_type, "multipart/form-data") {
+    if encoding_type.eq_ignore_ascii_case("multipart/form-data") {
         return FORM_ENCTYPE_FORM_DATA;
     }
-    if equals_ignoring_case(encoding_type, "text/plain") {
+    if encoding_type.eq_ignore_ascii_case("text/plain") {
         return FORM_ENCTYPE_TEXT_PLAIN;
     }
     // The enctype attribute's invalid value default and missing value default are both the
@@ -540,7 +529,7 @@ pub(crate) fn submit_form(
     form: NodeRef,
     submitter: NodeRef,
     from_submit_binding: bool,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If form cannot navigate, then return.
     if cannot_navigate(main_thread, form) {
@@ -726,7 +715,7 @@ pub(crate) fn reset_form(main_thread: &mut MainThread<'_>, form: NodeRef) {
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit
 pub(crate) fn submit(main_thread: &mut MainThread<'_>, form: NodeRef) {
     // The submit() method steps are to submit this from this, with submitted from submit() method set to true.
-    submit_form(main_thread, form, form, true, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, form, true, UserNavigationInvolvement::None);
 }
 
 /// Why requestSubmit() threw.
@@ -763,7 +752,7 @@ pub(crate) fn request_submit(
     };
 
     // 3. Submit this form element, from submitter.
-    submit_form(main_thread, form, submitter, false, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, submitter, false, UserNavigationInvolvement::None);
     Ok(())
 }
 
@@ -938,18 +927,19 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
     let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
-        .filter(|action| !action.is_empty())
-        .map(StringField::to_utf16_string);
+        .filter(|action| !action.is_empty());
     let Some(action) = action else {
         return hooks::form_string(main_thread, form.document(), FormString::DocumentUrl).unwrap_or_default();
     };
-    hooks::encoding_parse_and_serialize_url(main_thread, form, &action).unwrap_or_default()
+    form.document_object()
+        .encoding_parse_and_serialize_url(action.units())
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
 pub(crate) fn set_action(main_thread: &mut MainThread<'_>, form: NodeRef, value: ak::Utf16String) {
     let local_name = ak::fly_string!("action");
-    set_an_attribute_value(main_thread, form, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, form, BorrowedString::of(&local_name), value, None, None);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
@@ -961,18 +951,20 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
         as_element(main_thread, element),
         ak::fly_string_raw!("formaction"),
     )
-    .filter(|form_action| !form_action.is_empty())
-    .map(StringField::to_utf16_string);
+    .filter(|form_action| !form_action.is_empty());
     let Some(form_action) = form_action else {
         return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
     };
-    hooks::encoding_parse_and_serialize_url(main_thread, element, &form_action).unwrap_or_default()
+    element
+        .document_object()
+        .encoding_parse_and_serialize_url(form_action.units())
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
 pub(crate) fn set_form_action(main_thread: &mut MainThread<'_>, element: NodeRef, value: ak::Utf16String) {
     let local_name = ak::fly_string!("formaction");
-    set_an_attribute_value(main_thread, element, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, element, BorrowedString::of(&local_name), value, None, None);
 }
 
 /// The value of the name attribute of `element`, which Element::name() caches in C++.
@@ -1290,67 +1282,18 @@ pub(crate) fn default_button_state_maybe_changed(
     set_default_button_for_style(core, new_default_button);
 }
 
-/// The form element `form` as a NodeRef, for the entry points below.
-///
-/// # Safety
-///
-/// `form` must be a live form element, and the call must be made on the main thread.
-unsafe fn form_ref(form: &NodeCell, main_thread: &MainThread<'_>) -> NodeRef {
-    // SAFETY: Guaranteed by the caller.
-    let form = unsafe { NodeRef::from_cell(form, main_thread) };
+/// `form`, which an entry point below is called with, as the form element it must be.
+fn as_form(form: NodeRef) -> NodeRef {
     assert!(form.class_id() == NodeClassId::HTMLFormElement);
     form
 }
 
-/// Restyles the old and the new default button of `form` and `element`, an input element whose :default state was
-/// `was_default` and whose type changed, for C++.
-///
-/// # Safety
-///
-/// The form and the element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_default_button_state_maybe_changed(
-    form: &NodeCell,
-    element: &NodeCell,
-    was_default: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    default_button_state_maybe_changed(&mut main_thread, form, Some(element), was_default);
-}
-
 /// Sets the planned navigation of `form` to the task whose id is `task_id`, or to null where it is 0, for C++.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_set_planned_navigation(form: &NodeCell, task_id: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    set_planned_navigation(form, task_id);
-}
-
-/// The indexed property `index` of `form`, or null where it has none, for the bindings in C++.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_item(form: &NodeCell, index: u32) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    item(&mut main_thread, form, index).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
+pub extern "C" fn rust_html_form_set_planned_navigation(form: EntryNode<'_>, task_id: u64) {
+    let (_, form) = form.enter();
+    set_planned_navigation(as_form(form), task_id);
 }
 
 /// Whether the fly string whose raw word is `name` is a supported property name of `node`, a node of a shell class with
@@ -1360,11 +1303,10 @@ pub unsafe extern "C" fn rust_html_form_item(form: &NodeCell, index: u32) -> *co
 ///
 /// The node and the string must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_supported_property_name(node: &NodeCell, name: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is a live form element, the only shell class with named properties.
-    let form = unsafe { form_ref(node, &main_thread) };
+pub unsafe extern "C" fn rust_dom_is_supported_property_name(node: EntryNode<'_>, name: usize) -> bool {
+    let (main_thread, node) = node.enter();
+    // NB: The form element is the only shell class with named properties.
+    let form = as_form(node);
     // SAFETY: The caller lends the string for the call.
     let name = unsafe { ak::Utf16FlyString::from_raw_borrowed(name) };
     is_supported_property_name(&main_thread, form, name.as_units())
@@ -1378,14 +1320,13 @@ pub unsafe extern "C" fn rust_dom_is_supported_property_name(node: &NodeCell, na
 /// The node must be live, `append` must be callable with `names`, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_supported_property_names(
-    node: &NodeCell,
+    node: EntryNode<'_>,
     names: *mut c_void,
     append: unsafe extern "C" fn(names: *mut c_void, name: usize),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is a live form element, the only shell class with named properties.
-    let form = unsafe { form_ref(node, &main_thread) };
+    let (main_thread, node) = node.enter();
+    // NB: The form element is the only shell class with named properties.
+    let form = as_form(node);
     for name in supported_property_names(&main_thread, form) {
         // SAFETY: Guaranteed by the caller, and the string lives for the call.
         unsafe { append(names, name.raw_identity()) };

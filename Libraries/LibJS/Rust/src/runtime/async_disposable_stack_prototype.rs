@@ -12,9 +12,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{
-    add_disposable_resource, call_function_object, ordinary_create_from_constructor_of,
-};
+use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::async_disposable_stack::{AsyncDisposableStack, AsyncDisposableState};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
@@ -23,15 +21,14 @@ use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, promise_resolve};
-use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
+use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability, try_or_reject};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
-use crate::runtime::prototype_object::typed_this_object;
+use crate::runtime::prototype_object::{typed_this_object, typed_this_value};
 use crate::runtime::realm::Realm;
 
 #[repr(C)]
@@ -109,7 +106,7 @@ impl AsyncDisposableStackPrototype {
         );
     }
 
-    // 12.4.3.1 AsyncDisposableStack.prototype.adopt( value, onDisposeAsync ), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype.adopt
+    // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.adopt
     fn adopt(vm: &Vm) -> ThrowCompletionOr<Value> {
         let value = vm.argument(0);
         let on_dispose_async = vm.argument(1);
@@ -138,8 +135,8 @@ impl AsyncDisposableStackPrototype {
             call_function_object(vm, on_dispose_async, Value::UNDEFINED, &[value])
         };
 
-        // 6. Let F be CreateBuiltinFunction(closure, 0, "", « »).
-        let function = NativeFunction::create(
+        // 6. Let func be CreateBuiltinFunction(closure, 0, "", « »).
+        let func = NativeFunction::create(
             vm,
             (value, on_dispose_async.as_function()),
             closure,
@@ -150,20 +147,22 @@ impl AsyncDisposableStackPrototype {
             None,
         );
 
-        // 7. Perform ? AddDisposableResource(asyncDisposableStack.[[DisposeCapability]], undefined, async-dispose, F).
-        add_disposable_resource(
-            vm,
-            async_disposable_stack.dispose_capability(),
-            Value::UNDEFINED,
-            InitializeBindingHint::AsyncDispose,
-            Some(function.as_function_object_gc()),
-        )?;
+        // 7. Perform ! AddDisposableResource(asyncDisposableStack.[[DisposableResourceStack]], undefined, async-dispose, func).
+        async_disposable_stack
+            .disposable_resource_stack()
+            .add_disposable_resource(
+                vm,
+                Value::UNDEFINED,
+                InitializeBindingHint::AsyncDispose,
+                Some(func.as_function_object_gc()),
+            )
+            .must();
 
         // 8. Return value.
         Ok(value)
     }
 
-    // 12.4.3.2 AsyncDisposableStack.prototype.defer( onDisposeAsync ), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype.defer
+    // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.defer
     fn defer(vm: &Vm) -> ThrowCompletionOr<Value> {
         let on_dispose_async = vm.argument(0);
 
@@ -185,71 +184,52 @@ impl AsyncDisposableStackPrototype {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&on_dispose_async]);
         }
 
-        // 5. Perform ? AddDisposableResource(asyncDisposableStack.[[DisposeCapability]], undefined, async-dispose, onDisposeAsync).
-        add_disposable_resource(
-            vm,
-            async_disposable_stack.dispose_capability(),
-            Value::UNDEFINED,
-            InitializeBindingHint::AsyncDispose,
-            Some(on_dispose_async.as_function()),
-        )?;
+        // 5. Perform ! AddDisposableResource(asyncDisposableStack.[[DisposableResourceStack]], undefined, async-dispose, onDisposeAsync).
+        async_disposable_stack
+            .disposable_resource_stack()
+            .add_disposable_resource(
+                vm,
+                Value::UNDEFINED,
+                InitializeBindingHint::AsyncDispose,
+                Some(on_dispose_async.as_function()),
+            )
+            .must();
 
         // 6. Return undefined.
         Ok(Value::UNDEFINED)
     }
 
-    // 12.4.3.3 AsyncDisposableStack.prototype.disposeAsync(), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype.disposeAsync
-    #[allow(clippy::unnecessary_wraps, reason = "native functions can throw")]
+    // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.disposeAsync
     fn dispose_async(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // NB: This async built-in settles its promise through the disposal continuation.
         let realm = current_realm(vm);
-
-        // 1. Let asyncDisposableStack be the this value.
-        let this_value = vm.this_value();
-        let async_disposable_stack = this_value
-            .is_object()
-            .then(|| this_value.as_object().downcast::<AsyncDisposableStack>())
-            .flatten();
-
-        // 2. Let promiseCapability be ! NewPromiseCapability(%Promise%).
         let promise_capability =
             new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm))).must();
 
-        // 3. If asyncDisposableStack does not have an [[AsyncDisposableState]] internal slot, then
-        let Some(async_disposable_stack) = async_disposable_stack else {
-            // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
-            let error = vm
-                .throw_completion::<()>(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&DISPLAY_NAME])
-                .expect_err("throw_completion() throws");
-            call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[error.value()]).must();
+        // 1. Let asyncDisposableStack be the this value.
+        // 2. Perform ? RequireInternalSlot(asyncDisposableStack, [[AsyncDisposableState]]).
+        let async_disposable_stack = try_or_reject!(
+            vm,
+            promise_capability,
+            typed_this_value::<AsyncDisposableStack>(vm, DISPLAY_NAME)
+        );
 
-            // b. Return promiseCapability.[[Promise]].
-            return Ok(Value::from_object(promise_capability.promise()));
-        };
-
-        // 4. If asyncDisposableStack.[[AsyncDisposableState]] is disposed, then
+        // 3. If asyncDisposableStack.[[AsyncDisposableState]] is disposed, return undefined.
         if async_disposable_stack.async_disposable_state() == AsyncDisposableState::Disposed {
-            // a. Perform ! Call(promiseCapability.[[Resolve]], undefined, « undefined »).
-            call_function_object(vm, promise_capability.resolve(), Value::UNDEFINED, &[Value::UNDEFINED]).must();
-
-            // b. Return promiseCapability.[[Promise]].
+            promise_capability.call_resolve(vm, Value::UNDEFINED).must();
             return Ok(Value::from_object(promise_capability.promise()));
         }
 
-        // 5. Set asyncDisposableStack.[[AsyncDisposableState]] to disposed.
+        // 4. Set asyncDisposableStack.[[AsyncDisposableState]] to disposed.
         async_disposable_stack.set_disposed();
 
-        // 6. Let result be DisposeResources(asyncDisposableStack.[[DisposeCapability]], NormalCompletion(undefined)).
-        // 7. IfAbruptRejectPromise(result, promiseCapability).
-        // 8. Perform ! Call(promiseCapability.[[Resolve]], undefined, « result »).
-        // NB: DisposeResources may Await, which suspends this function until the awaited promise settles. We perform it
-        //     one step at a time, and continue with the next step from a reaction to each awaited promise, instead of
-        //     blocking until the promise settles. The resources move to a DisposableResourceStack, which keeps the
-        //     state of DisposeResources between the steps.
-        let stack = DisposableResourceStack::create(vm);
-        stack.take_dispose_capability(async_disposable_stack.dispose_capability());
+        // 5. Return ? DisposeResources(asyncDisposableStack.[[DisposableResourceStack]], NormalCompletion(undefined)).
+        // NB: Only the continuation needs the resource list once the stack is disposed.
+        let stack = async_disposable_stack
+            .disposable_resource_stack
+            .take()
+            .expect("the stack was pending");
         continue_dispose_resources(vm, stack, promise_capability, Completion::normal(Value::UNDEFINED));
-
-        // 9. Return promiseCapability.[[Promise]].
         Ok(Value::from_object(promise_capability.promise()))
     }
 
@@ -266,7 +246,7 @@ impl AsyncDisposableStackPrototype {
         ))
     }
 
-    // 12.4.3.5 AsyncDisposableStack.prototype.move(), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype.move
+    // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.move
     fn move_(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = current_realm(vm);
 
@@ -283,22 +263,24 @@ impl AsyncDisposableStackPrototype {
             );
         }
 
-        // 4. Let newAsyncDisposableStack be ? OrdinaryCreateFromConstructor(%AsyncDisposableStack%, "%AsyncDisposableStack.prototype%", « [[AsyncDisposableState]], [[DisposeCapability]] »).
+        // 4. Let newAsyncDisposableStack be OrdinaryObjectCreate(%AsyncDisposableStack.prototype%, « [[AsyncDisposableState]], [[DisposableResourceStack]] »).
         // 5. Set newAsyncDisposableStack.[[AsyncDisposableState]] to pending.
-        let new_async_disposable_stack = ordinary_create_from_constructor_of(
-            vm,
-            realm,
-            realm.intrinsics().async_disposable_stack_constructor(vm).upcast(),
-            Intrinsics::async_disposable_stack_prototype,
-            |defer_gc, prototype| AsyncDisposableStack::new(defer_gc, vm, realm, prototype),
-        )?;
+        // 6. Set newAsyncDisposableStack.[[DisposableResourceStack]] to asyncDisposableStack.[[DisposableResourceStack]].
+        let prototype = realm.intrinsics().async_disposable_stack_prototype(vm);
+        let new_async_disposable_stack = realm.create_object(vm, |defer_gc| {
+            AsyncDisposableStack::new(
+                defer_gc,
+                vm,
+                realm,
+                prototype,
+                async_disposable_stack.disposable_resource_stack(),
+            )
+        });
 
-        // 6. Set newAsyncDisposableStack.[[DisposeCapability]] to asyncDisposableStack.[[DisposeCapability]].
-        // 7. Set asyncDisposableStack.[[DisposeCapability]] to NewDisposeCapability().
-        // NB: The new stack's capability is a new one, so swapping the two capabilities performs both steps.
+        // 7. Set asyncDisposableStack.[[DisposableResourceStack]] to a new empty List.
         async_disposable_stack
-            .dispose_capability()
-            .swap(new_async_disposable_stack.dispose_capability());
+            .disposable_resource_stack
+            .set(Some(DisposableResourceStack::create(vm)));
 
         // 8. Set asyncDisposableStack.[[AsyncDisposableState]] to disposed.
         async_disposable_stack.set_disposed();
@@ -307,7 +289,7 @@ impl AsyncDisposableStackPrototype {
         Ok(Value::from_object(new_async_disposable_stack))
     }
 
-    // 12.4.3.6 AsyncDisposableStack.prototype.use( value ), https://tc39.es/proposal-explicit-resource-management/#sec-asyncdisposablestack.prototype.use
+    // https://tc39.es/ecma262/#sec-asyncdisposablestack.prototype.use
     fn use_(vm: &Vm) -> ThrowCompletionOr<Value> {
         let value = vm.argument(0);
 
@@ -324,14 +306,10 @@ impl AsyncDisposableStackPrototype {
             );
         }
 
-        // 4. Perform ? AddDisposableResource(asyncDisposableStack.[[DisposeCapability]], value, async-dispose).
-        add_disposable_resource(
-            vm,
-            async_disposable_stack.dispose_capability(),
-            value,
-            InitializeBindingHint::AsyncDispose,
-            None,
-        )?;
+        // 4. Perform ? AddDisposableResource(asyncDisposableStack.[[DisposableResourceStack]], value, async-dispose).
+        async_disposable_stack
+            .disposable_resource_stack()
+            .add_disposable_resource(vm, value, InitializeBindingHint::AsyncDispose, None)?;
 
         // 5. Return value.
         Ok(value)
@@ -349,13 +327,11 @@ fn continue_dispose_resources(
     let value = match stack.async_dispose_resources_step(vm, Completion::normal(Value::UNDEFINED), await_completion) {
         Ok(AsyncDisposeResourcesStep::Await(value)) => value,
         Ok(AsyncDisposeResourcesStep::Done) => {
-            // 8. Perform ! Call(promiseCapability.[[Resolve]], undefined, « result »).
-            call_function_object(vm, promise_capability.resolve(), Value::UNDEFINED, &[Value::UNDEFINED]).must();
+            promise_capability.call_resolve(vm, Value::UNDEFINED).must();
             return;
         }
         Err(throw) => {
-            // 7. IfAbruptRejectPromise(result, promiseCapability).
-            call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[throw.value()]).must();
+            promise_capability.call_reject(vm, throw.value()).must();
             return;
         }
     };

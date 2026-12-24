@@ -129,7 +129,7 @@ fn pointer_lock_state(page_id: u64) -> Option<PointerLockState> {
 }
 
 /// https://w3c.github.io/pointerlock/#dfn-pointer-lock-target
-fn pointer_lock_target(page_id: u64) -> Option<DomNode> {
+pub(crate) fn pointer_lock_target(page_id: u64) -> Option<DomNode> {
     let (locks, _) = POINTER_LOCKS.get()?;
     locks.locks.borrow().get(&page_id).map(|state| state.target)
 }
@@ -144,20 +144,18 @@ fn pending_request_document(page_id: u64) -> Option<DomNode> {
 }
 
 fn node_document(node: DomNode, cx: impl OnMainThread) -> DomNode {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    node_of(unsafe { dom_bindings::node_document(cx, node.cell()) })
+    node_of(dom_bindings::node_document(cx, node.cell()))
 }
 
 fn shadow_including_root(node: DomNode, cx: impl OnMainThread) -> DomNode {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    node_of(unsafe { dom_bindings::get_root_node(cx, node.cell(), true) })
+    node_of(dom_bindings::get_root_node(cx, node.cell(), true))
 }
 
 fn is_connected(node: DomNode, cx: impl OnMainThread) -> bool {
     dom_bindings::is_connected(cx, node.cell())
 }
 
-fn page_id_of_document(document: DomNode) -> u64 {
+pub(crate) fn page_id_of_document(document: DomNode) -> u64 {
     // SAFETY: The node is a live document.
     unsafe { web_pointer_lock_page_id(document.as_ptr()) }
 }
@@ -544,8 +542,7 @@ pub(crate) fn pointer_lock_element(document_or_shadow_root: DomNode, cx: impl On
     // Returns null if lock is pending or if pointer is unlocked.
     // NB: A page whose lock request is pending has no pointer-lock target yet.
     let target = pointer_lock_target(page_id_of_document(node_document(document_or_shadow_root, cx)))?;
-    // SAFETY: The node is wrapped before anything calls into C++.
-    unsafe { dom_bindings::pointer_lock_element(cx, document_or_shadow_root.cell(), target.cell()) }.map(node_of)
+    dom_bindings::pointer_lock_element(cx, document_or_shadow_root.cell(), target.cell()).map(node_of)
 }
 
 /// Pointer lock must be exited if the pointer-lock target becomes disconnected.

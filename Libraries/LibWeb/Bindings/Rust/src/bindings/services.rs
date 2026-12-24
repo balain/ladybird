@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The services of LibWeb's C++ bindings that the Rust bindings use, which the bindings generator defines in
-//! Bindings/IntrinsicDefinitions.cpp and Bindings/RustBindingsServices.cpp defines by hand.
+//! The services of LibWeb's C++ bindings that the Rust bindings use, which Bindings/RustBindingsServices.cpp defines.
 
 use core::ffi::c_void;
 
@@ -32,14 +31,6 @@ unsafe extern "C" {
 
     /// The relevant settings object of the node document of the node, an HTML::EnvironmentSettingsObject.
     pub(crate) fn web_bindings_relevant_settings_object_of_node_document(node: *mut c_void) -> *mut c_void;
-
-    /// The raw word of the AK::Utf16String that encoding-parsing-and-serializing the URL `url`, the raw word of an
-    /// AK::Utf16String, relative to the node document of the node results in, whose reference passes to the caller, or
-    /// zero for failure.
-    pub(crate) fn web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(
-        node: *mut c_void,
-        url: usize,
-    ) -> usize;
 
     /// Takes the exception that a step of a DOM algorithm threw, which `exception` holds and gives up: 0 for a simple
     /// exception, whose type and message, a raw AK::Utf16String, it writes, 1 for a DOMException, which it writes, and

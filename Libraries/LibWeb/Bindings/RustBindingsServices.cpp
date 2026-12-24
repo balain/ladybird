@@ -16,8 +16,12 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/History.h>
+#include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
@@ -25,6 +29,7 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -43,12 +48,18 @@ namespace Web::Bindings {
 //     declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable*);
+u16 web_bindings_wrappable_interface_name(Wrappable*);
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable*, u16* interface_name);
 }
 
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable* wrappable)
 {
     return wrappable->relevant_global_impl().ptr();
+}
+
+u16 web_bindings_wrappable_interface_name(Wrappable* wrappable)
+{
+    return to_underlying(wrappable->interface_name());
 }
 
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable* wrappable, u16* interface_name)
@@ -75,14 +86,12 @@ u8 web_navigator_compatibility_mode();
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*));
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
-u64 web_bindings_window_page_id(HTML::Window*);
+Page* web_bindings_window_page(HTML::Window*);
+HTML::BrowsingContext* web_bindings_window_browsing_context(HTML::Window*);
 bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
-bool web_bindings_window_has_sticky_activation(HTML::Window*);
-bool web_bindings_window_has_transient_activation(HTML::Window*);
-void web_bindings_window_consume_user_activation(HTML::Window*);
-void web_bindings_window_give_transient_activation(HTML::Window*);
+bool web_bindings_window_is_webdriver_active(HTML::Window*);
 bool web_bindings_wrappable_is_dedicated_worker_global_scope(Wrappable*);
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
 
 // What the bucket file system of an environment answered, declared on the Rust side in
 // Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs.
@@ -119,6 +128,16 @@ struct FfiFileSystemRequest {
 void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 bool web_bindings_wrappable_is_service_worker_global_scope(Wrappable*);
 HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document*);
+void web_bindings_document_ancestor_navigables(DOM::Document*, void* navigables, void (*on_navigable)(void*, HTML::Navigable*));
+void web_bindings_document_descendant_navigables(DOM::Document*, void* navigables, void (*on_navigable)(void*, HTML::Navigable*));
+void web_bindings_document_document_tree_child_navigables(DOM::Document*, void* navigables, void (*on_navigable)(void*, HTML::Navigable*));
+HTML::History* web_bindings_document_history(DOM::Document*);
+HTML::Storage* web_bindings_document_storage_holder(DOM::Document*, HTML::Storage::Type);
+void web_bindings_document_set_storage_holder(DOM::Document*, HTML::Storage::Type, HTML::Storage*);
+bool web_bindings_document_ready_for_post_load_tasks(DOM::Document*);
+void web_bindings_document_run_the_printing_steps(DOM::Document*);
+void web_bindings_document_set_print_when_loaded(DOM::Document*);
+HTML::DOMStringList* web_bindings_document_ancestor_origins_list(DOM::Document*);
 HTML::Window* web_bindings_document_window(DOM::Document*);
 bool web_bindings_document_is_fully_active(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
@@ -128,14 +147,10 @@ bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable
 DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document*, GC::Cell*, void (*steps)(GC::Cell*, bool visible));
 bool web_bindings_document_has_been_destroyed(DOM::Document*);
 URL::FFI::RustUrl web_bindings_document_url(DOM::Document*);
-void web_bindings_document_base_url(DOM::Document*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
-void web_bindings_document_fallback_base_url(DOM::Document*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
-void web_bindings_document_encoding_parse_url(DOM::Document*, FlatPtr url, void* parsed_url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document*);
 HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const*);
 void web_bindings_policy_container_unref(HTML::PolicyContainer const*);
 bool web_bindings_document_is_decoded_svg(DOM::Document*);
-bool web_paint_timing_has_dispatched_scroll_event(HTML::Window*);
 void web_bindings_document_load_timing_info(DOM::Document const*, DOM::DocumentLoadTimingInfo*);
 void web_bindings_document_previous_document_unload_timing(DOM::Document const*, DOM::DocumentUnloadTimingInfo*);
 NavigationTiming::PerformanceNavigationTiming* web_bindings_document_navigation_timing_entry(DOM::Document const*);
@@ -148,11 +163,9 @@ bool web_bindings_environment_settings_object_is_secure_context(HTML::Environmen
 bool web_bindings_environment_settings_object_cross_origin_isolated_capability(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_agent_cluster(HTML::EnvironmentSettingsObject*, u64* agent_cluster);
 void web_bindings_environment_settings_object_id(HTML::EnvironmentSettingsObject*, void* ctx, void (*on_id)(void*, ReadonlyBytes));
-bool web_bindings_worker_global_scope_is_closing(HTML::WorkerGlobalScope*);
-URL::FFI::RustUrl web_bindings_worker_global_scope_url(HTML::WorkerGlobalScope*);
-void web_bindings_set_has_pending_activity(HTML::EnvironmentSettingsObject*, DOM::EventTarget*, bool has_pending_activity);
 void web_bindings_environment_settings_object_origin(HTML::EnvironmentSettingsObject*, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 void web_bindings_environment_settings_object_creation_url(HTML::EnvironmentSettingsObject*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
+bool web_bindings_environment_settings_object_agent_cluster_is_origin_keyed(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_top_level_origin(HTML::EnvironmentSettingsObject*, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 void web_bindings_environment_settings_object_api_base_url(HTML::EnvironmentSettingsObject*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 double web_bindings_environment_settings_object_current_wall_time(HTML::EnvironmentSettingsObject*);
@@ -163,7 +176,6 @@ HTML::WindowProxy* web_bindings_window_proxy_in_world(HTML::WindowProxy* window_
 bool web_bindings_a_require_trusted_types_for_directive_was_made();
 void* web_bindings_element_attribute_map(void* element);
 void* web_bindings_relevant_settings_object_of_node_document(void* node);
-size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url);
 u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
@@ -191,18 +203,9 @@ void* web_bindings_relevant_settings_object_of_node_document(void* node)
     return &document.relevant_settings_object();
 }
 
-size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url)
-{
-    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
-    auto url_string = document.encoding_parse_and_serialize_url(Utf16String::from_raw(static_cast<FlatPtr>(url)));
-    if (!url_string.has_value())
-        return 0;
-    return static_cast<size_t>(move(*url_string).into_raw());
-}
-
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject* settings_object, ReadonlyBytes name)
 {
-    return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(*settings_object, StringView { name });
+    return HTML::expose_experimental_interface(*settings_object, StringView { name });
 }
 
 // The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is: Chrome, Gecko, WebKit.
@@ -224,9 +227,14 @@ DOM::Document* web_bindings_window_associated_document(HTML::Window* window)
     return &window->associated_document();
 }
 
-u64 web_bindings_window_page_id(HTML::Window* window)
+Page* web_bindings_window_page(HTML::Window* window)
 {
-    return window->page().client().id().value();
+    return &window->page();
+}
+
+HTML::BrowsingContext* web_bindings_window_browsing_context(HTML::Window* window)
+{
+    return window->associated_document().browsing_context().ptr();
 }
 
 bool web_bindings_window_pdf_viewer_supported(HTML::Window* window)
@@ -234,25 +242,9 @@ bool web_bindings_window_pdf_viewer_supported(HTML::Window* window)
     return window->page().pdf_viewer_supported();
 }
 
-bool web_bindings_window_has_sticky_activation(HTML::Window* window)
+bool web_bindings_window_is_webdriver_active(HTML::Window* window)
 {
-    return window->has_sticky_activation();
-}
-
-bool web_bindings_window_has_transient_activation(HTML::Window* window)
-{
-    return window->has_transient_activation();
-}
-
-void web_bindings_window_consume_user_activation(HTML::Window* window)
-{
-    window->consume_user_activation();
-}
-
-void web_bindings_window_give_transient_activation(HTML::Window* window)
-{
-    window->set_last_activation_timestamp(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*window)));
-    window->set_has_sticky_activation(true);
+    return window->page().is_webdriver_active();
 }
 
 bool web_bindings_wrappable_is_dedicated_worker_global_scope(Wrappable* wrappable)
@@ -306,9 +298,9 @@ void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environme
     }
 }
 
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
 {
-    auto mime_type = Core::guess_mime_type_based_on_filename({ name, name_length });
+    auto mime_type = Core::mime_type_for_upload({ name, name_length });
     on_mime_type(ctx, mime_type.bytes().data(), mime_type.length());
 }
 
@@ -322,6 +314,64 @@ HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document* document)
     return document->navigable().ptr();
 }
 
+void web_bindings_document_ancestor_navigables(DOM::Document* document, void* navigables, void (*on_navigable)(void*, HTML::Navigable*))
+{
+    for (auto navigable : document->ancestor_navigables())
+        on_navigable(navigables, navigable.ptr());
+}
+
+void web_bindings_document_descendant_navigables(DOM::Document* document, void* navigables, void (*on_navigable)(void*, HTML::Navigable*))
+{
+    for (auto const& navigable : document->descendant_navigables())
+        on_navigable(navigables, navigable.ptr());
+}
+
+void web_bindings_document_document_tree_child_navigables(DOM::Document* document, void* navigables, void (*on_navigable)(void*, HTML::Navigable*))
+{
+    for (auto const& navigable : document->document_tree_child_navigables())
+        on_navigable(navigables, navigable.ptr());
+}
+
+HTML::History* web_bindings_document_history(DOM::Document* document)
+{
+    return document->history().ptr();
+}
+
+HTML::Storage* web_bindings_document_storage_holder(DOM::Document* document, HTML::Storage::Type type)
+{
+    if (type == HTML::Storage::Type::Local)
+        return document->local_storage_holder().ptr();
+    return document->session_storage_holder().ptr();
+}
+
+void web_bindings_document_set_storage_holder(DOM::Document* document, HTML::Storage::Type type, HTML::Storage* storage)
+{
+    if (type == HTML::Storage::Type::Local)
+        document->set_local_storage_holder(storage);
+    else
+        document->set_session_storage_holder(storage);
+}
+
+bool web_bindings_document_ready_for_post_load_tasks(DOM::Document* document)
+{
+    return document->ready_for_post_load_tasks();
+}
+
+void web_bindings_document_run_the_printing_steps(DOM::Document* document)
+{
+    document->run_the_printing_steps();
+}
+
+void web_bindings_document_set_print_when_loaded(DOM::Document* document)
+{
+    document->set_print_when_loaded();
+}
+
+HTML::DOMStringList* web_bindings_document_ancestor_origins_list(DOM::Document* document)
+{
+    return document->ancestor_origins_list().ptr();
+}
+
 HTML::Window* web_bindings_document_window(DOM::Document* document)
 {
     return document->window().ptr();
@@ -332,10 +382,11 @@ bool web_bindings_document_is_fully_active(DOM::Document* document)
     return document->is_fully_active();
 }
 
-static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 3);
-static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 7);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 10);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 12);
 
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8 feature)
 {
@@ -378,30 +429,6 @@ URL::FFI::RustUrl web_bindings_document_url(DOM::Document* document)
     return document->url().to_rust();
 }
 
-void web_bindings_document_base_url(DOM::Document* document, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    // NB: The base URL is a temporary that the Rust URL may point into, so it is lent for the call.
-    auto base_url = document->base_url();
-    auto rust_url = base_url.to_rust();
-    on_url(url, &rust_url);
-}
-
-void web_bindings_document_fallback_base_url(DOM::Document* document, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    auto fallback_base_url = document->fallback_base_url();
-    auto rust_url = fallback_base_url.to_rust();
-    on_url(url, &rust_url);
-}
-
-void web_bindings_document_encoding_parse_url(DOM::Document* document, FlatPtr url, void* parsed_url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    auto result = document->encoding_parse_url(Utf16String::from_raw(url));
-    if (!result.has_value())
-        return;
-    auto rust_url = result->to_rust();
-    on_url(parsed_url, &rust_url);
-}
-
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document* document)
 {
     return &document->policy_container().leak_ref();
@@ -420,11 +447,6 @@ void web_bindings_policy_container_unref(HTML::PolicyContainer const* policy_con
 bool web_bindings_document_is_decoded_svg(DOM::Document* document)
 {
     return document->is_decoded_svg();
-}
-
-bool web_paint_timing_has_dispatched_scroll_event(HTML::Window* window)
-{
-    return window->has_dispatched_scroll_event();
 }
 
 void web_bindings_document_load_timing_info(DOM::Document const* document, DOM::DocumentLoadTimingInfo* load_timing_info)
@@ -483,16 +505,6 @@ HTML::WorkerGlobalScope* web_bindings_wrappable_as_worker_global_scope(Wrappable
     return wrappable ? as_if<HTML::WorkerGlobalScope>(*wrappable) : nullptr;
 }
 
-bool web_bindings_worker_global_scope_is_closing(HTML::WorkerGlobalScope* worker_global_scope)
-{
-    return worker_global_scope->is_closing();
-}
-
-URL::FFI::RustUrl web_bindings_worker_global_scope_url(HTML::WorkerGlobalScope* worker_global_scope)
-{
-    return worker_global_scope->url().to_rust();
-}
-
 bool web_bindings_environment_settings_object_agent_cluster(HTML::EnvironmentSettingsObject* settings_object, u64* agent_cluster)
 {
     auto id = settings_object->agent_cluster_id();
@@ -527,8 +539,14 @@ bool web_bindings_environment_settings_object_top_level_origin(HTML::Environment
 
 void web_bindings_environment_settings_object_api_base_url(HTML::EnvironmentSettingsObject* settings_object, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
 {
-    auto rust_url = settings_object->api_base_url().to_rust();
+    auto api_base_url = settings_object->api_base_url();
+    auto rust_url = api_base_url.to_rust();
     on_url(url, &rust_url);
+}
+
+bool web_bindings_environment_settings_object_agent_cluster_is_origin_keyed(HTML::EnvironmentSettingsObject* settings_object)
+{
+    return as<HTML::WindowEnvironmentSettingsObject>(*settings_object).agent_cluster_is_origin_keyed();
 }
 
 double web_bindings_environment_settings_object_current_wall_time(HTML::EnvironmentSettingsObject* settings_object)
@@ -553,11 +571,6 @@ void web_bindings_environment_settings_object_encoding_parse_url(HTML::Environme
         return;
     auto rust_url = result->to_rust();
     on_url(parsed_url, &rust_url);
-}
-
-void web_bindings_set_has_pending_activity(HTML::EnvironmentSettingsObject* settings_object, DOM::EventTarget* event_target, bool has_pending_activity)
-{
-    HTML::global_window_or_worker_global_scope(*settings_object).set_has_pending_activity(*event_target, has_pending_activity);
 }
 
 bool web_bindings_wrappable_implements_interface(Wrappable* wrappable, u16 interface_name)
@@ -693,29 +706,6 @@ bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSetting
     // Only a Window's settings object has a responsible document: the Window's associated Document.
     auto document = settings_object->responsible_document();
     return document && !document->is_fully_active();
-}
-}
-
-// NB: The Rust bindings read and destroy the sequences of objects that the C++ steps of a [RustBindings] member return,
-//     in Libraries/LibWeb/Bindings/Rust/src/bindings/cpp_steps.rs.
-extern "C" {
-
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const*);
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const* sequence)
-{
-    return sequence->words.size();
-}
-
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const*, size_t index);
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const* sequence, size_t index)
-{
-    return sequence->words[index];
-}
-
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence*);
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence* sequence)
-{
-    delete sequence;
 }
 }
 

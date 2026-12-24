@@ -15,6 +15,7 @@ use super::action;
 use super::alarms::{self, ExtensionAlarms};
 use super::bookmarks;
 use super::browser_settings::{self, UserSettings};
+use super::declarative_net_request::{self, Rules};
 use super::dns;
 use super::downloads;
 use super::history;
@@ -114,6 +115,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "uiLanguage": extension.messages.ui_locale(),
         "storage": storage,
         "tabQueryKeys": tabs::QUERY_KEYS,
+        "declarativeNetRequest": declarative_net_request::permitted(permissions).then(declarative_net_request::constants),
         "webRequest": permissions.has("webRequest"),
         "alarms": permissions.has("alarms"),
         "webNavigation": permissions.has("webNavigation"),
@@ -183,6 +185,7 @@ pub struct Context<'a> {
     /// extension in its own process, as the Hub knows from the process that sent it.
     pub is_content_script: bool,
     pub storage: Option<&'a mut ExtensionStorage>,
+    pub rules: Option<&'a mut Rules>,
     pub web_requests: Option<&'a mut WebRequestListeners>,
     pub alarms: Option<&'a mut ExtensionAlarms>,
     pub menus: Option<&'a mut ExtensionMenus>,
@@ -260,6 +263,15 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             return Answer::Error("The extension does not have the menus permission".to_owned());
         };
         return match menus.handle(context.document, function, &arguments) {
+            Ok(result) => Answer::Result(result.to_string()),
+            Err(error) => Answer::Error(error),
+        };
+    }
+    if namespace == "declarativeNetRequest" {
+        let Some(rules) = context.rules.filter(|_| !context.is_content_script) else {
+            return Answer::Error("The extension does not have the declarativeNetRequest permission".into());
+        };
+        return match rules.handle(function, &arguments) {
             Ok(result) => Answer::Result(result.to_string()),
             Err(error) => Answer::Error(error),
         };
@@ -416,6 +428,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
 /// The longest JSON of the arguments of the function of the namespace, or none if the Hub has no such function.
 fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
     match (namespace, function) {
+        ("commands", "getAll" | "reset" | "update") => Some(SMALL_ARGUMENTS_LENGTH),
         ("runtime", "getPlatformInfo" | "openOptionsPage") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: Each character of the URL may take six bytes of JSON, as an escape.
         ("runtime", "setUninstallURL") => Some(6 * MAX_UNINSTALL_URL_LENGTH + 16),
@@ -430,6 +443,10 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
             Some(SMALL_ARGUMENTS_LENGTH)
         }
         // NB: The filter of a listener may have many URL patterns.
+        (
+            "declarativeNetRequest",
+            "getSessionRules" | "getDynamicRules" | "updateSessionRules" | "updateDynamicRules",
+        ) => Some(MAX_ARGUMENTS_LENGTH),
         ("webRequest", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         ("webRequest", "removeListener") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: The filter of a listener may have many URL filters.
@@ -526,7 +543,8 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
             | "show"
             | "hide"
             | "isShown"
-            | "getUserSettings",
+            | "getUserSettings"
+            | "openPopup",
         ) => Some(SMALL_ARGUMENTS_LENGTH),
         _ => None,
     }
@@ -586,7 +604,14 @@ fn send_message(extension_id: &str, arguments: &[Value]) -> Result<Answer, Strin
     if !target.is_null() && target.as_str() != Some(extension_id) {
         return Err(NO_RECEIVER_ERROR.to_owned());
     }
-    Ok(Answer::SendMessage(message.to_string()))
+    message_json(message).map(Answer::SendMessage)
+}
+
+pub(super) fn message_json(message: &Value) -> Result<String, String> {
+    if !message.is_string() {
+        return Err("The message is not a string".to_owned());
+    }
+    Ok(message.to_string())
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/connect
@@ -740,6 +765,7 @@ mod tests {
             document: (1, 1),
             is_content_script: false,
             storage,
+            rules: None,
             web_requests: None,
             alarms: None,
             menus: None,
@@ -862,13 +888,15 @@ mod tests {
         assert!(is_error(&request("connect", r#"[null,{"name":1}]"#)));
         assert!(is_error(&request("connect", "[null,1]")));
         assert!(is_error(&request("connect", "[null]")));
-        assert_eq!(
-            request("postPortMessage", r#"[7,{"a":[1]}]"#),
-            Answer::PostPortMessage {
-                port_id: 7,
-                message_json: r#"{"a":[1]}"#.to_owned()
-            }
-        );
+        for message in [r#"{"a":[1]}"#, r#""YWJj""#] {
+            assert_eq!(
+                request("postPortMessage", &format!("[7,{message}]")),
+                Answer::PostPortMessage {
+                    port_id: 7,
+                    message_json: message.to_owned()
+                }
+            );
+        }
         assert!(is_error(&request("postPortMessage", r#"[-1,1]"#)));
         assert!(is_error(&request("postPortMessage", r#"["7",1]"#)));
         assert_eq!(request("disconnectPort", "[7]"), Answer::DisconnectPort(7));
@@ -879,18 +907,24 @@ mod tests {
     }
 
     #[test]
-    fn messages_go_only_to_the_extension_itself() {
-        let message = Answer::SendMessage(r#"{"b":1,"a":[2]}"#.to_owned());
+    fn one_time_messages_are_opaque_strings() {
+        let send = |arguments: &str| handle_request(context(None), "runtime", "sendMessage", arguments);
+        assert!(is_error(&send("[null,{},null]")));
         assert_eq!(
-            handle_request(
-                context(None),
-                "runtime",
-                "sendMessage",
-                r#"[null,{"b":1,"a":[2]},null]"#
-            ),
+            send(r#"[null,"not a record",null]"#),
+            Answer::SendMessage(r#""not a record""#.to_owned())
+        );
+        assert!(check_request("runtime", "sendMessage", MAX_ARGUMENTS_LENGTH + 1).is_err());
+    }
+
+    #[test]
+    fn messages_go_only_to_the_extension_itself() {
+        let message = Answer::SendMessage(r#""YWJj""#.to_owned());
+        assert_eq!(
+            handle_request(context(None), "runtime", "sendMessage", r#"[null,"YWJj",null]"#),
             message
         );
-        let to_itself = format!(r#"["{ID}",{{"b":1,"a":[2]}},{{}}]"#);
+        let to_itself = format!(r#"["{ID}","YWJj",{{}}]"#);
         assert_eq!(
             handle_request(context(None), "runtime", "sendMessage", &to_itself),
             message

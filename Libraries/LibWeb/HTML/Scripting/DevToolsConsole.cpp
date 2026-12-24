@@ -68,11 +68,11 @@ bool attach_devtools_console(DOM::Document& document)
     return true;
 }
 
-void run_devtools_console_input(DOM::Document& document, StringView source)
+Optional<WebView::DebuggerValue> run_devtools_console_input(DOM::Document& document, StringView source)
 {
     auto console = document.devtools_console();
     if (!console)
-        return;
+        return {};
 
     auto& settings = document.relevant_settings_object();
     auto script = ClassicScript::create("(console)", Utf16String::from_utf8(source), settings, settings.api_base_url());
@@ -80,7 +80,8 @@ void run_devtools_console_input(DOM::Document& document, StringView source)
     // FIXME: Add parse error printouts back once ClassicScript can report parse errors.
     WebView::DebuggerValue result;
     if (web_html_devtools_console_run_input(*console, script, result))
-        document.page().client().did_execute_js_console_input(result);
+        return result;
+    return {};
 }
 
 bool devtools_console_has_object(DOM::Document& document, u64 object_id)
@@ -117,22 +118,26 @@ void forget_devtools_console_logged_objects(DOM::Document& document)
         web_html_devtools_console_forget_logged_objects(*console);
 }
 
+static WebView::StackFrame stack_frame_from_rust(DevToolsConsoleStackFrame const& frame)
+{
+    WebView::StackFrame stack_frame;
+    if (frame.has_function)
+        stack_frame.function = String::from_utf8_without_validation(frame.function);
+    if (frame.has_file)
+        stack_frame.file = String::from_utf8_without_validation(frame.file);
+    if (frame.has_line)
+        stack_frame.line = frame.line;
+    if (frame.has_column)
+        stack_frame.column = frame.column;
+    return stack_frame;
+}
+
 static Vector<WebView::StackFrame> stack_frames_from_rust(DevToolsConsoleStackFrame const* frames, size_t count)
 {
     Vector<WebView::StackFrame> result;
     result.ensure_capacity(count);
-    for (auto const& frame : ReadonlySpan<DevToolsConsoleStackFrame> { frames, count }) {
-        WebView::StackFrame stack_frame;
-        if (frame.has_function)
-            stack_frame.function = String::from_utf8_without_validation(frame.function);
-        if (frame.has_file)
-            stack_frame.file = String::from_utf8_without_validation(frame.file);
-        if (frame.has_line)
-            stack_frame.line = frame.line;
-        if (frame.has_column)
-            stack_frame.column = frame.column;
-        result.unchecked_append(move(stack_frame));
-    }
+    for (auto const& frame : ReadonlySpan<DevToolsConsoleStackFrame> { frames, count })
+        result.unchecked_append(stack_frame_from_rust(frame));
     return result;
 }
 
@@ -152,6 +157,19 @@ static void send_console_output(DOM::Document& document, WebView::ConsoleOutput 
     client.did_output_js_console_message(console_output);
 }
 
+void log_console_warning(DOM::Document& document, String message)
+{
+    send_console_output(document, {
+                                      .timestamp = UnixDateTime::now(),
+                                      .output = WebView::ConsoleLog {
+                                          .level = WebView::ConsoleLogLevel::Warn,
+                                          .arguments = { move(message) },
+                                          .location = {},
+                                          .stacktrace = {},
+                                      },
+                                  });
+}
+
 // NB: Called by the Rust bindings, in Bindings/Rust/src/html/devtools_console.rs.
 // NB: The consoles that the Rust bindings implement write their debug output through this, see
 //     Libraries/LibWeb/Bindings/Rust/src/html/debug_output.rs, so that it carries the prefix of dbgln().
@@ -165,7 +183,7 @@ void web_html_write_debug_line(u8 const* line, size_t length)
 extern "C" {
 GC::ForeignCell* web_dom_document_devtools_console(DOM::Document&);
 bool web_html_devtools_console_takes_messages(DOM::Document&);
-void web_html_devtools_console_send_log(DOM::Document&, u8 level, ConsoleMessageDestination, void* context, WebDriver::JSONCloneSteps arguments);
+void web_html_devtools_console_send_log(DOM::Document&, u8 level, ConsoleMessageDestination, DevToolsConsoleStackFrame const* location, void* context, WebDriver::JSONCloneSteps arguments);
 void web_html_devtools_console_send_trace(DOM::Document&, ReadonlyBytes label, DevToolsConsoleStackFrame const* frames, size_t frame_count);
 void web_html_devtools_console_send_error(DOM::Document&, ReadonlyBytes name, ReadonlyBytes message, DevToolsConsoleStackFrame const* frames, size_t frame_count, bool in_promise);
 void web_html_devtools_console_send_group_end(DOM::Document&);
@@ -183,8 +201,11 @@ bool web_html_devtools_console_takes_messages(DOM::Document& document)
     return document.page().client().devtools_takes_console_messages();
 }
 
-void web_html_devtools_console_send_log(DOM::Document& document, u8 level, ConsoleMessageDestination destination, void* context, WebDriver::JSONCloneSteps arguments)
+void web_html_devtools_console_send_log(DOM::Document& document, u8 level, ConsoleMessageDestination destination, DevToolsConsoleStackFrame const* location, void* context, WebDriver::JSONCloneSteps arguments)
 {
+    Optional<WebView::StackFrame> source;
+    if (location)
+        source = stack_frame_from_rust(*location);
     auto arguments_array = MUST(WebDriver::json_clone(context, arguments));
     Vector<JsonValue> serialized_arguments;
     serialized_arguments.ensure_capacity(arguments_array.as_array().size());
@@ -199,7 +220,7 @@ void web_html_devtools_console_send_log(DOM::Document& document, u8 level, Conso
                 .level = static_cast<WebView::ConsoleLogLevel>(level),
                 .arguments = move(serialized_arguments),
                 .type = WebView::ConsoleLogType::ConsoleAPI,
-                .location = {},
+                .location = move(source),
                 .stacktrace = {},
             },
         },

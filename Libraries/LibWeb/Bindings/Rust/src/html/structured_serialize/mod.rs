@@ -38,6 +38,7 @@ use crate::bindings::interface::{
     Interface, Ref, implementation_if_wrapper, implementation_of, is_exact_wrapper, with_temporary_execution_context,
     wrap,
 };
+use crate::bindings::intrinsics::is_exposed;
 use crate::bindings::structured_data::{
     SerializationReader, SerializationWriter, TransferDataReader, TransferDataWriter, Transferable,
 };
@@ -48,10 +49,11 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::html::image_bitmap::ImageBitmap;
 use crate::html::message_port::MessagePort;
 use crate::html::offscreen_canvas::OffscreenCanvas;
+use crate::html::serialization_tag::ValueTag;
 use crate::html::structured_serialize::cpp::{
     SharedPixelBuffers, current_settings_object_agent_cluster,
     current_settings_object_cross_origin_isolated_capability, data_clone_error_from_serialization_error,
-    gather_image_bitmap_pixels, is_exposed, realm_agent_cluster,
+    gather_image_bitmap_pixels, realm_agent_cluster,
 };
 use crate::html::structured_serialize::memory::{DeserializationMemory, SerializationMemory};
 use crate::html::structured_serialize::message_record::MessageRecord;
@@ -65,73 +67,6 @@ use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::transform_stream::TransformStream;
 use crate::streams::writable_stream::WritableStream;
-
-/// HTML::ValueTag, the tags of the values of a record, which are part of the stable storage serialization format.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum ValueTag {
-    UndefinedPrimitive = 1,
-    NullPrimitive = 2,
-    BooleanPrimitive = 3,
-    NumberPrimitive = 4,
-    StringPrimitive = 5,
-    BigIntPrimitive = 6,
-    BooleanObject = 7,
-    NumberObject = 8,
-    StringObject = 9,
-    BigIntObject = 10,
-    DateObject = 11,
-    RegExpObject = 12,
-    MapObject = 13,
-    SetObject = 14,
-    ArrayObject = 15,
-    ErrorObject = 16,
-    Object = 17,
-    ObjectReference = 18,
-    GrowableSharedArrayBuffer = 19,
-    SharedArrayBuffer = 20,
-    ResizeableArrayBuffer = 21,
-    ArrayBuffer = 22,
-    ArrayBufferView = 23,
-    SerializableObject = 24,
-    Int32Primitive = 25,
-    EndObject = 0xFF,
-}
-
-impl ValueTag {
-    /// The tag of a value with the raw value, if values can have it: only tags listed here decode as values, as
-    /// value_tag_is_decodable() says. Empty and EndObject are reserved.
-    fn decodable_from(raw_tag: u8) -> Option<Self> {
-        Some(match raw_tag {
-            1 => Self::UndefinedPrimitive,
-            2 => Self::NullPrimitive,
-            3 => Self::BooleanPrimitive,
-            4 => Self::NumberPrimitive,
-            5 => Self::StringPrimitive,
-            6 => Self::BigIntPrimitive,
-            7 => Self::BooleanObject,
-            8 => Self::NumberObject,
-            9 => Self::StringObject,
-            10 => Self::BigIntObject,
-            11 => Self::DateObject,
-            12 => Self::RegExpObject,
-            13 => Self::MapObject,
-            14 => Self::SetObject,
-            15 => Self::ArrayObject,
-            16 => Self::ErrorObject,
-            17 => Self::Object,
-            18 => Self::ObjectReference,
-            19 => Self::GrowableSharedArrayBuffer,
-            20 => Self::SharedArrayBuffer,
-            21 => Self::ResizeableArrayBuffer,
-            22 => Self::ArrayBuffer,
-            23 => Self::ArrayBufferView,
-            24 => Self::SerializableObject,
-            25 => Self::Int32Primitive,
-            _ => return None,
-        })
-    }
-}
 
 /// The types of the data holders of a transfer, which only IPC carries.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -692,11 +627,19 @@ pub(crate) struct Serializer<'a, 'vm, 'memory> {
     realm: Option<Gc<Realm>>,
     serialized: &'a StructuredSerializeWriter<'memory>,
     memory: &'a SerializationMemory<'memory>, // JS value -> index
+    local: Option<&'a dyn Fn(Value) -> WebIdlResult<u32>>,
     for_storage: bool,
     allow_shared_array_buffers: AllowSharedArrayBuffers,
 }
 
 impl<'memory> Serializer<'_, '_, 'memory> {
+    fn uncloneable(&self, value: Value, message: &str) -> Exception {
+        match self.serialized.uncloneable {
+            Some(error) => error(value),
+            None => data_clone_error(message),
+        }
+    }
+
     /// The record that the serialization writes.
     pub(crate) fn serialized(&self) -> &StructuredSerializeWriter<'memory> {
         self.serialized
@@ -734,6 +677,17 @@ impl<'memory> Serializer<'_, '_, 'memory> {
         if let Some(index) = self.memory.get(value) {
             self.encode_tag(ValueTag::ObjectReference);
             serialized.encode_u32(index);
+            return Ok(());
+        }
+
+        if let Some(local) = self.local
+            && value.is_object()
+            && (value.is_function() || (value.as_object().is_platform_object() && !is_blob(value.as_object())))
+        {
+            let index = local(value)?;
+            serialized.encode_u8(LOCAL_OBJECT);
+            serialized.encode_u32(index);
+            self.memory.set(value, self.memory.size());
             return Ok(());
         }
 
@@ -775,7 +729,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
 
         // 6. If value is a Symbol, then throw a "DataCloneError" DOMException.
         if value.is_symbol() {
-            return Err(data_clone_error("Cannot serialize Symbol"));
+            return Err(self.uncloneable(value, "Cannot serialize Symbol"));
         }
 
         // 7. Let serialized be an uninitialized value.
@@ -821,6 +775,11 @@ impl<'memory> Serializer<'_, '_, 'memory> {
             }
             // 14. Otherwise, if value has an [[ArrayBufferData]] internal slot:
             else if let Some(array_buffer) = object.downcast::<ArrayBuffer>() {
+                if let Some(error) = serialized.uncloneable
+                    && (array_buffer.is_shared_array_buffer() || array_buffer.is_detached())
+                {
+                    return Err(error(value));
+                }
                 serialize_array_buffer(
                     vm,
                     serialized,
@@ -947,15 +906,15 @@ impl<'memory> Serializer<'_, '_, 'memory> {
             }
             // 21. Otherwise, if value is a platform object, then throw a "DataCloneError" DOMException.
             else if object.is_platform_object() {
-                return Err(data_clone_error("Cannot serialize platform objects"));
+                return Err(self.uncloneable(value, "Cannot serialize platform objects"));
             }
             // 22. Otherwise, if IsCallable(value) is true, then throw a "DataCloneError" DOMException.
             else if value.is_function() {
-                return Err(data_clone_error("Cannot serialize functions"));
+                return Err(self.uncloneable(value, "Cannot serialize functions"));
             }
             // 23. Otherwise, if value has any internal slot other than [[Prototype]], [[Extensible]], or [[PrivateElements]], then throw a "DataCloneError" DOMException.
             else if object.has_internal_slots() {
-                return Err(data_clone_error("Cannot serialize an object with internal slots"));
+                return Err(self.uncloneable(value, "Cannot serialize an object with internal slots"));
             }
             // 24. Otherwise, if value is an exotic object and value is not the %Object.prototype% intrinsic object associated with any realm, then throw a "DataCloneError" DOMException.
             // NB: Step 19 serializes an Array, and step 23 throws for every other exotic object but an immutable prototype
@@ -1000,15 +959,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
                 for copied_value in copied_list.values().iter().copied() {
                     // 1. Let serializedKey be ? StructuredSerializeInternal(entry.[[Key]], forStorage, memory).
                     // 2. Let serializedValue be ? StructuredSerializeInternal(entry.[[Value]], forStorage, memory).
-                    structured_serialize_internal(
-                        vm,
-                        self.realm,
-                        serialized,
-                        copied_value,
-                        self.for_storage,
-                        self.memory,
-                        self.allow_shared_array_buffers,
-                    )?;
+                    self.serialize(copied_value)?;
 
                     // 3. Append { [[Key]]: serializedKey, [[Value]]: serializedValue } to serialized.[[MapData]].
                 }
@@ -1029,15 +980,7 @@ impl<'memory> Serializer<'_, '_, 'memory> {
                 // 3. For each entry of copiedList:
                 for copied_value in copied_list.values().iter().copied() {
                     // 1. Let serializedEntry be ? StructuredSerializeInternal(entry, forStorage, memory).
-                    structured_serialize_internal(
-                        vm,
-                        self.realm,
-                        serialized,
-                        copied_value,
-                        self.for_storage,
-                        self.memory,
-                        self.allow_shared_array_buffers,
-                    )?;
+                    self.serialize(copied_value)?;
 
                     // 2. Append serializedEntry to serialized.[[SetData]].
                 }
@@ -1062,24 +1005,24 @@ impl<'memory> Serializer<'_, '_, 'memory> {
                     let property_key = PropertyKey::from_value(vm, key).must();
 
                     // 1. If ! HasOwnProperty(value, key) is true:
-                    if object.has_own_property(vm, &property_key).must() {
-                        // 1. Let inputValue be ? value.[[Get]](key, value).
-                        let input_value = object.get(vm, &property_key)?;
+                    // 1. Let inputValue be ? value.[[Get]](key, value).
+                    let input_value = if let Some(include) = serialized.include_data_property {
+                        let descriptor = object.internal_get_own_property(vm, &property_key)?;
+                        let Some(value) = descriptor.and_then(|d| d.value).filter(|value| include(*value)) else {
+                            continue;
+                        };
+                        value
+                    } else if object.has_own_property(vm, &property_key).must() {
+                        object.get(vm, &property_key)?
+                    } else {
+                        continue;
+                    };
 
-                        // 2. Let outputValue be ? StructuredSerializeInternal(inputValue, forStorage, memory).
-                        structured_serialize_internal(
-                            vm,
-                            self.realm,
-                            serialized,
-                            input_value,
-                            self.for_storage,
-                            self.memory,
-                            self.allow_shared_array_buffers,
-                        )?;
+                    // 2. Let outputValue be ? StructuredSerializeInternal(inputValue, forStorage, memory).
+                    self.serialize(input_value)?;
 
-                        // 3. Append { [[Key]]: key, [[Value]]: outputValue } to serialized.[[Properties]].
-                        serialized.encode_utf16_string(&key.as_string().utf16_string());
-                    }
+                    // 3. Append { [[Key]]: key, [[Value]]: outputValue } to serialized.[[Properties]].
+                    serialized.encode_utf16_string(&key.as_string().utf16_string());
                 }
 
                 self.encode_tag(ValueTag::EndObject);
@@ -1153,6 +1096,7 @@ pub(crate) struct Deserializer<'a, 'vm, 'memory> {
     cx: &'a BrandedCallContext<'vm>,
     serialized: &'a StructuredSerializeReader<'a>,
     memory: &'a DeserializationMemory<'memory>,
+    local: Option<&'a MarkedVec<'memory, Value>>,
 }
 
 impl<'a> Deserializer<'a, '_, '_> {
@@ -1208,7 +1152,18 @@ impl Deserializer<'_, '_, '_> {
         // 1. If memory was not supplied, let memory be an empty map.
         // NB: Every caller supplies memory.
 
-        let Some(tag) = ValueTag::decodable_from(raw_tag) else {
+        if raw_tag == LOCAL_OBJECT
+            && let Some(local) = self.local
+        {
+            let index = self.serialized.decode_u32()?;
+            let value = local
+                .get(index as usize)
+                .ok_or_else(|| data_clone_error("Invalid local object index"))?;
+            self.memory.append(value);
+            return Ok(value);
+        }
+
+        let Some(tag) = ValueTag::decodable_from(raw_tag, self.serialized.serialization_type()) else {
             return Err(data_clone_error_from_serialization_error(
                 realm,
                 "Unexpected structured serialize value tag",
@@ -1394,13 +1349,13 @@ impl Deserializer<'_, '_, '_> {
                     self.serialized
                         .array_buffer_sharing_side_table_entry(vm, side_table_index, bytes.len(), true)
                 {
-                    array_buffer.set_max_byte_length(max_byte_length);
+                    array_buffer.set_max_byte_length(vm, max_byte_length);
                     value = Value::from_object(array_buffer);
                     break 'growable_shared_array_buffer;
                 }
 
                 let data = array_buffer_from_bytes(vm, realm, bytes, ArrayBufferShared::Yes)?;
-                data.set_max_byte_length(max_byte_length);
+                data.set_max_byte_length(vm, max_byte_length);
 
                 value = Value::from_object(data);
             }
@@ -1427,7 +1382,7 @@ impl Deserializer<'_, '_, '_> {
                 }
 
                 let data = array_buffer_from_bytes(vm, realm, bytes, ArrayBufferShared::No)?;
-                data.set_max_byte_length(max_byte_length);
+                data.set_max_byte_length(vm, max_byte_length);
 
                 value = Value::from_object(data);
             }
@@ -2026,7 +1981,7 @@ pub(crate) fn structured_deserialize_with_transfer_internal(
         }
 
         let data = array_buffer_from_bytes(vm, target_realm, bytes, ArrayBufferShared::No)?;
-        data.set_max_byte_length(max_byte_length);
+        data.set_max_byte_length(vm, max_byte_length);
 
         value = Value::from_object(data);
     }
@@ -2099,9 +2054,20 @@ pub(crate) fn structured_deserialize_message(
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeforstorage
 pub(crate) fn structured_serialize_for_storage(cx: &BrandedCallContext<'_>, value: Value) -> WebIdlResult<Vec<u8>> {
+    serialize_storage_record(cx, value, None, None)
+}
+
+pub(crate) fn serialize_storage_record(
+    cx: &BrandedCallContext<'_>,
+    value: Value,
+    uncloneable: Option<fn(Value) -> Exception>,
+    include_data_property: Option<fn(Value) -> bool>,
+) -> WebIdlResult<Vec<u8>> {
     let vm = cx.vm();
     let memory = SerializationMemory::new(vm);
-    let serialized = StructuredSerializeWriter::new(vm, SerializationType::Storage);
+    let mut serialized = StructuredSerializeWriter::new(vm, SerializationType::Storage);
+    serialized.uncloneable = uncloneable;
+    serialized.include_data_property = include_data_property;
 
     // 1. Return ? StructuredSerializeInternal(value, true).
     structured_serialize_internal(
@@ -2131,6 +2097,54 @@ pub(crate) fn structured_deserialize_for_storage(
     })
 }
 
+// A stack-scoped clone copies a Blob or File like any structured clone, rather than treating it as a reflector.
+fn is_blob(object: Gc<Object>) -> bool {
+    serializable_interface_name(object)
+        .and_then(serializable_interface_storage_identifier)
+        .is_some_and(|identifier| matches!(identifier, b"Blob" | b"File"))
+}
+
+// Only a synchronous clone can refer to wrappers kept alive on the stack. No storage or IPC record accepts this tag.
+const LOCAL_OBJECT: u8 = 0;
+
+pub(crate) fn clone_with_local_objects(
+    vm: &Vm,
+    source: Gc<Realm>,
+    target: Gc<Realm>,
+    value: Value,
+    wrap: impl Fn(Value) -> WebIdlResult<Value>,
+) -> WebIdlResult<Value> {
+    let objects = MarkedVec::new(vm);
+    let writer = StructuredSerializeWriter::new(vm, SerializationType::Storage);
+    Serializer {
+        vm,
+        realm: Some(source),
+        serialized: &writer,
+        memory: &SerializationMemory::new(vm),
+        for_storage: true,
+        allow_shared_array_buffers: AllowSharedArrayBuffers::CrossOriginIsolatedOnly,
+        local: Some(&|value| {
+            let index = u32::try_from(objects.len()).map_err(|_| data_clone_error("Too many local objects"))?;
+            objects.push(wrap(value)?);
+            Ok(index)
+        }),
+    }
+    .serialize(value)?;
+    let bytes = writer.into_storage_bytes();
+    let reader = StructuredSerializeReader::new_storage(target, &bytes)?;
+    with_call_context(vm, target, |cx| {
+        with_temporary_execution_context(target, || {
+            Deserializer {
+                cx,
+                serialized: &reader,
+                memory: &DeserializationMemory::new(vm),
+                local: Some(&objects),
+            }
+            .deserialize()
+        })
+    })
+}
+
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
 pub(crate) fn structured_serialize_internal<'memory>(
     vm: &Vm,
@@ -2142,6 +2156,7 @@ pub(crate) fn structured_serialize_internal<'memory>(
     allow_shared_array_buffers: AllowSharedArrayBuffers,
 ) -> WebIdlResult<()> {
     let serializer = Serializer {
+        local: None,
         vm,
         realm,
         serialized,
@@ -2158,7 +2173,12 @@ pub(crate) fn structured_deserialize_internal(
     memory: &DeserializationMemory,
     check_fully_consumed: bool,
 ) -> WebIdlResult<Value> {
-    let deserializer = Deserializer { cx, serialized, memory };
+    let deserializer = Deserializer {
+        cx,
+        serialized,
+        memory,
+        local: None,
+    };
     let value = deserializer.deserialize()?;
 
     // Nested sub-value decodes legitimately stop mid-record.

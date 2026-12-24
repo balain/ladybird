@@ -118,6 +118,8 @@ extensions::modules_of_extension_interfaces_without_operations! {
     oes_texture_float::OESTextureFloat,
     /// https://registry.khronos.org/webgl/extensions/OES_texture_half_float/
     oes_texture_half_float::OESTextureHalfFloat,
+    /// https://registry.khronos.org/webgl/extensions/WEBGL_color_buffer_float/
+    web_gl_color_buffer_float::WebGLColorBufferFloat,
     /// https://registry.khronos.org/webgl/extensions/WEBGL_compressed_texture_s3tc/
     web_gl_compressed_texture_s3tc::WebGLCompressedTextureS3tc {
         compressed_texture_formats_enabled_when_created: [
@@ -145,7 +147,7 @@ extensions::modules_of_extension_interfaces_without_operations! {
 //     pub(crate) mod web_gl_query {
 //         pub(crate) struct WebGLQuery { object: WebGLObject }
 //         impl Wrappable for WebGLQuery { .. }
-//         impl Inherits<WebGLObject> for WebGLQuery { .. }
+//         inherits!(WebGLQuery, WebGLObject, object);
 //         impl WebGLQuery { pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> { .. } }
 //     }
 #[cfg(not(test))]

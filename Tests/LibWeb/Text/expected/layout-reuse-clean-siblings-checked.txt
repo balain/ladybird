@@ -6,11 +6,12 @@ checked: a changed margin before the next box: reused [#b2.b #b3.b], matches a f
 checked: an empty box that margins collapse through: reused [#e #b3.b], matches a full rebuild
 checked: negative margins: reused [#b2.b #b3.b #b4.b], matches a full rebuild
 checked: a float before the changed box: reused [], matches a full rebuild
+checked: a collapsed top margin moves siblings past a float: reused [#b3 #b4], text left 0, matches a full rebuild
 checked: a float after the moved boxes: reused [#b2.b #b4], matches a full rebuild
 checked: a box with clearance: reused [#c.b #b3.b], matches a full rebuild
 checked: a percentage height: reused [#pc #b3.b], matches a full rebuild
 checked: a relatively positioned box: reused [#r.b #b3.b], matches a full rebuild
-checked: a percentage block inset: reused [#r.b #b3.b], matches a full rebuild
+checked: a percentage block inset: reused [#r.b #b3.b], r top 30, matches a full rebuild
 checked: an abspos box after the changed box: reused [#b3.b], matches a full rebuild
 checked: an abspos box held by the moved box: reused [#h.b #b3.b], matches a full rebuild
 checked: an abspos box positioned by the container: reused [#b3.b], matches a full rebuild
@@ -26,14 +27,14 @@ checked: a table between the boxes: reused [#b3.b], matches a full rebuild
 checked: a table with collapsed borders between the boxes: reused [#b3.b], matches a full rebuild
 checked: a list item whose empty first box grows: reused [#t #b3.b], matches a full rebuild
 checked: a multi-column container: reused [#a.b #b3.b], matches a full rebuild
-checked: a box with a formatting context of its own and a float in it: reused [#b3.b], matches a full rebuild
+checked: a box with a formatting context of its own and a float in it: reused [#f #b3.b], matches a full rebuild
 checked: margins that stop collapsing through a box: reused [#b2 #b3.b #b4.b], matches a full rebuild
 checked: a container that gets narrower: reused [], matches a full rebuild
 checked: a container whose text-align changes: reused [], matches a full rebuild
 checked: a sticky box: reused [#s.b #b3.b], matches a full rebuild
 checked: a change deep inside a sibling: reused [#a.b #y.b #z.b #b3.b], matches a full rebuild
 checked: two changes in one layout: reused [#b2.b #b4.b], matches a full rebuild
-checked: a scrolled scroll container: reused [#b3.b], scrollTop 30, matches a full rebuild
+checked: a scrolled scroll container: reused [#sc #b3.b], scrollTop 30, matches a full rebuild
 checked: an anchor: reused [#b4.b], matches a full rebuild
 checked: a table cell with a percentage height inside: reused [#pc #b3.b], matches a full rebuild
 checked: a line-clamp container: reused [], matches a full rebuild
@@ -62,4 +63,12 @@ checked: a float added above a clearing grandchild pulled up by a negative margi
 checked: a float added above a box with a negative margin whose first child clears: reused [#a.b #sp #b3.b], c top 90, matches a full rebuild
 checked: a float added above a clearing first child whose negative margin joins its container's: reused [#a.b #sp #b3.b], c top 35, matches a full rebuild
 checked: a float added above a first child clearing both sides whose negative margin joins its container's: reused [#a.b #sp #b3.b], c top 35, matches a full rebuild
-checked: reads after each write: 31 33 35 37 39
+checked: write 1: reused [#b2.b #b3.b #b4.b], b4 top 31
+checked: write 2: reused [#a.b #b2.b #b4.b], b4 top 33
+checked: write 3: reused [#b2.b #b3.b #b4.b], b4 top 35
+checked: write 4: reused [#a.b #b2.b #b4.b], b4 top 37
+checked: write 5: reused [#b2.b #b3.b #b4.b], b4 top 39
+checked: height 25: reused [#empty], line left 0
+checked: height 10: reused [#empty], line left 40
+checked: height 23: reused [#empty], line left 0
+checked: height 22: reused [#empty], line left 40

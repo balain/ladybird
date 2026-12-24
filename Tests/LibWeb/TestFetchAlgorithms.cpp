@@ -27,6 +27,7 @@
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/HTML/PotentialCORSRequest.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibFileSystem/FileSystem.h>
@@ -44,7 +45,6 @@
 #include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -54,9 +54,8 @@
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/HTMLLinkElement.h>
+#include <LibWeb/HTML/LinkHeaders.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -386,6 +385,7 @@ TEST_CASE(each_stop_of_a_started_fetch_reaches_the_engine_for_its_fetch_id)
     Web::Fetch::Engine::FetchExecutorServices services {
         .event_loop = Core::EventLoop::current_weak(),
         .known_hsts_host_provider = Web::HTML::surrounding_agent().fetch_executor->known_hsts_host_provider(),
+        .authentication_entries = Web::HTML::surrounding_agent().fetch_executor->authentication_entries(),
         .preflight_cache = Web::HTML::surrounding_agent().fetch_executor->preflight_cache(),
     };
     auto fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<CommandRecordingEngine>(reached));
@@ -909,6 +909,7 @@ public:
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         auto recording_engine = make<CommandRecordingEngine>(commands, m_posted_commands);
@@ -933,7 +934,7 @@ public:
         m_request_server.send(move(message));
         auto marker = ByteString::formatted("received {}", ++m_received_count);
         auto request_id = handle().request_id().value();
-        auto marker_message = MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), Vector<HTTP::Header> {}, Optional<u32> {}, Optional<String> {}, Requests::CacheState::NotCached, marker));
+        auto marker_message = MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), Vector<HTTP::Header> {}, Optional<u32> {}, Optional<String> {}, Requests::CacheState::NotCached, marker, false));
         m_request_server.send(move(marker_message));
 
         auto weak_handle = handle().make_weak_ptr<NetworkTransportHandle>();
@@ -1242,6 +1243,75 @@ TEST_CASE(a_fetch_stopped_while_it_looks_up_a_known_hsts_host_is_stopped_once_it
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /looked-up", "stop 0" }));
 }
 
+TEST_CASE(a_fetch_that_stops_while_it_looks_up_an_authentication_entry_does_not_go_on)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto commands = harness.record_commands();
+    StandInRequestServer request_server { harness };
+    request_server.hold_authentication_entry_lookups();
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_request_for("http://127.0.0.1:8000/needs-credentials"sv);
+    request->set_credentials_mode(Request::CredentialsMode::Include);
+    auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
+    auto request_id = request_server.wait_for_request("GET"sv);
+    request_server.send_headers(request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+    request_server.wait_for_authentication_entry_lookup();
+
+    controller->stop_fetch();
+    harness.run_until_step(commands, "stop 1"sv);
+    request_server.answer_authentication_entry_lookups();
+    harness.run_until_step(commands, "end of fetch 1"sv);
+    harness.settle();
+
+    EXPECT(commands->steps.contains_slow("end of fetch 1"sv));
+    EXPECT(record->responses.is_empty());
+    for (auto const& message : request_server.messages())
+        EXPECT(!message.contains("PromptForCredentials"sv));
+}
+
+TEST_CASE(credentials_of_a_url_are_only_stored_once_the_server_accepts_them)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+
+    // Fetches a URL with credentials, whose server asks for them and then responds with the status.
+    auto fetch = [&](u32 status) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for("http://user:pass@127.0.0.1:8000/needs-credentials"sv);
+        request->set_credentials_mode(Request::CredentialsMode::Include);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_headers(request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+        request_server.send_finished(request_id);
+
+        // NB: A 421 is fetched again on a new connection, by the fetch for the challenge and then by the first fetch.
+        auto request_count = status == 421 ? 3 : 1;
+        for (auto index = 0; index < request_count; ++index) {
+            request_id = request_server.wait_for_request("GET"sv);
+            request_server.send_headers(request_id, status);
+            request_server.send_finished(request_id);
+        }
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    };
+    auto stores_the_credentials = [&] {
+        return any_of(request_server.messages(), [](auto const& message) { return message.contains("StoreUrlCredentials"sv); });
+    };
+
+    fetch(407);
+    EXPECT(!stores_the_credentials());
+    fetch(421);
+    EXPECT(!stores_the_credentials());
+    fetch(200);
+    EXPECT(stores_the_credentials());
+}
+
 TEST_CASE(a_redirect_whose_fetch_stops_while_it_looks_up_a_known_hsts_host_is_not_fetched)
 {
     Core::EventLoop event_loop;
@@ -1446,6 +1516,7 @@ TEST_CASE(cors_preflight_cache_entries_are_used_and_cleared_only_in_their_sessio
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = move(cache),
         };
         return Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<Web::Fetch::Fetching::FetchEngine>(agent.network_activity_observers, make<Web::Fetch::Engine::FetchEngineRecords::Agent>()));
@@ -1544,7 +1615,7 @@ static NEVER_INLINE Web::Fetch::Infrastructure::FetchControllerToken start_prelo
 {
     auto headers = HTTP::HeaderList::create({ { "Link"sv, ByteString::formatted("<{}>; rel=preload; as=fetch", url) } });
     harness.with_execution_context([&] {
-        Web::HTML::HTMLLinkElement::process_link_headers(*harness.document, move(headers), harness.document->url(), Web::HTML::HTMLLinkElement::LinkHeaderPhase::PreMedia);
+        Web::HTML::process_link_headers(*harness.document, move(headers), harness.document->url(), Web::HTML::LinkHeaderPhase::PreMedia);
     });
     return harness.settings->fetch_group().last()->fetch_controller()->token();
 }
@@ -2358,6 +2429,7 @@ TEST_CASE(a_webdriver_bidi_answer_with_credentials_fetches_the_request_again_wit
     auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
     auto first_request_id = request_server.wait_for_request("GET"sv);
     request_server.send_headers(first_request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+    request_server.wait_for_authentication_entry_lookup();
     auto intercepted = run_until_intercepted(harness, reported, controller->token());
 
     auto params = MUST(JsonValue::from_string(R"({"credentials":{"type":"password","username":"user","password":"pass"},"headers":[{"name":"X-Overridden","value":{"type":"string","value":"1"}}]})"sv)).as_object();
@@ -2440,6 +2512,88 @@ TEST_CASE(a_request_s_http_cache_keeps_a_memory_cache_only_once_it_stores_a_resp
 
     fetch("http://127.0.0.1:8000/stored"sv, "max-age=3600"sv);
     EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 1u);
+}
+
+TEST_CASE(a_response_that_varies_on_authorization_is_only_stored_for_a_request_with_the_header)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] {
+        Web::Fetch::Fetching::clear_http_memory_cache_entries();
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled);
+    };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto fetch = [&](StringView url, Optional<StringView> authorization) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for(url);
+        if (authorization.has_value())
+            request->header_list()->set({ "Authorization"sv, *authorization });
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_headers(request_id, 200, { { "Cache-Control"sv, "max-age=3600"sv }, { "Vary"sv, "Authorization"sv } });
+        request_server.send_finished(request_id);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    };
+
+    fetch("http://127.0.0.1:8000/varies"sv, {});
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 0u);
+
+    fetch("http://127.0.0.1:8000/varies"sv, "Bearer token"sv);
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 1u);
+}
+
+TEST_CASE(a_response_that_varies_on_authorization_replaces_the_stored_response_of_a_request_without_the_header)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] {
+        Web::Fetch::Fetching::clear_http_memory_cache_entries();
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled);
+    };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    // Fetches the URL, whose response has the headers if it is from the network. Returns whether it is a stored one.
+    auto fetch = [&](HTTP::CacheMode cache_mode, Optional<Vector<HTTP::Header>> network_response_headers) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for("http://127.0.0.1:8000/replaced"sv);
+        request->set_cache_mode(cache_mode);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        if (network_response_headers.has_value()) {
+            auto request_id = request_server.wait_for_request("GET"sv);
+            request_server.send_headers(request_id, 200, network_response_headers.release_value());
+            request_server.send_finished(request_id);
+        }
+        harness.run_until_responses(record, 1);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+        return record->responses[0]->record()->unsafe_response()->cache_state() == Response::CacheState::Local;
+    };
+
+    EXPECT(!fetch(HTTP::CacheMode::Default, Vector<HTTP::Header> { { "Cache-Control"sv, "max-age=3600"sv } }));
+    EXPECT(fetch(HTTP::CacheMode::Default, {}));
+
+    EXPECT(!fetch(HTTP::CacheMode::Reload, Vector<HTTP::Header> { { "Cache-Control"sv, "max-age=3600"sv }, { "Vary"sv, "Authorization"sv } }));
+    EXPECT(!fetch(HTTP::CacheMode::Default, Vector<HTTP::Header> {}));
 }
 
 TEST_CASE(a_stored_response_keeps_the_body_bytes_that_arrived_before_its_headers)

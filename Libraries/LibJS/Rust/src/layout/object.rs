@@ -71,7 +71,8 @@ pub struct Object {
     pub named_properties: Cell<*mut Value>,
     /// The packed or holey elements. A plain object has its inline storage start here instead, as long as
     /// `named_properties` points at this word, and moves it out of the way for its first indexed property. Nothing may
-    /// read this word without knowing that the object has packed, holey or dictionary indexed storage.
+    /// read this word of a plain object without knowing that the object has packed, holey or dictionary indexed
+    /// storage. An array always has a dedicated word here, null when it has no storage.
     pub indexed_elements: Cell<*mut Value>,
     pub inline_named_storage: [Cell<Value>; 0],
 }
@@ -113,13 +114,23 @@ pub mod typed_array_kind {
 
 pub const TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID: usize = usize::MAX;
 
+/// What a view, a typed array or a DataView, sees of its buffer. Both keep it right after their object, so compiled
+/// code reads it alike in both.
+#[repr(C)]
+pub struct ViewWindow {
+    /// The length of a typed array, in elements, or the byte length of a DataView.
+    pub length: ByteLengthSlot,
+    pub byte_offset: Cell<usize>,
+    /// The offset of the view's data in the cage, while its buffer can say where that is (see
+    /// `ArrayBuffer::cacheable_view_data_offset()`), and `TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID` otherwise.
+    pub cached_data_offset: Cell<usize>,
+}
+
 #[repr(C)]
 pub struct TypedArrayBase {
     pub base: Object,
+    pub window: ViewWindow,
     pub kind: Cell<u8>,
     pub element_size: Cell<u8>,
-    pub array_length: ByteLengthSlot,
-    pub byte_offset: Cell<usize>,
-    pub cached_data_offset: Cell<usize>,
     pub storage: TypedArrayBaseStorage,
 }

@@ -1,8 +1,8 @@
 Harness status: OK
 
-Found 361 tests
+Found 364 tests
 
-361 Pass
+364 Pass
 Pass	accent-color
 Pass	border-collapse
 Pass	border-spacing
@@ -80,8 +80,11 @@ Pass	tab-size
 Pass	text-align
 Pass	text-align-last
 Pass	text-anchor
+Pass	text-combine-upright
 Pass	text-decoration-skip-ink
+Pass	text-emphasis-color
 Pass	text-emphasis-position
+Pass	text-emphasis-style
 Pass	text-indent
 Pass	text-justify
 Pass	text-orientation

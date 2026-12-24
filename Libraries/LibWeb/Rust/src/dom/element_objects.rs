@@ -6,8 +6,8 @@
 
 //! The classes of elements, whose objects Rust defines. Rust allocates every element from LibGC's heap with an
 //! allocator of its class's own, and lays it out as the object of its layout class, the nearest of DOM::Element,
-//! HTML::HTMLElement and MathML::MathMLElement it is: an ElementObject, HTMLElementObject or MathMLElementObject, which
-//! Rust makes, traces, finalizes and destroys.
+//! HTML::HTMLElement, MathML::MathMLElement and SVG::SVGElement it is: an ElementObject, HTMLElementObject,
+//! MathMLElementObject or SVGElementObject, which Rust makes, traces, finalizes and destroys.
 //!
 //! A class that adds no member to its layout class, which DOM/ElementObjects.cpp checks, has no more than that object,
 //! and C++ keeps the class as a shell over it, as for the nodes of node_objects.rs. Any other class has a payload after
@@ -20,7 +20,7 @@
 //! A class of HTML elements can instead keep its state in a payload that Rust defines, see RustPayload, for which its
 //! C++ class is a shell all the same. Rust lays such an element out as an HTMLElementObjectWithPayload, whose type info
 //! traces, finalizes and destroys the payload with the rest, so C++ has no member, no visit_edges() and no constructor
-//! for the class.
+//! for the class. So does every SVG element, whose state is an SvgElementState.
 //!
 //! The members C++ keeps in the opaque slots of an element's prefixes, its rare data among them, start out empty, and
 //! C++ only reaches into them for an element that has needed them. Rust compares the slots with what they start out as,
@@ -39,10 +39,7 @@ use libgc_api::cell::{self, Allocator, RustCell};
 use libgc_api::{Trace, Visitor};
 
 use super::attributes;
-use super::attributes::HTML_NAMESPACE;
-use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_core::ElementCore;
-use super::element_factory::ElementRegistry;
 use super::element_steps;
 use super::element_steps::CreationStep;
 use super::node::NodeCell;
@@ -55,9 +52,9 @@ use super::node_class::RUST_OWNED_ELEMENT_CLASS_INDICES;
 use super::node_class::RUST_OWNED_ELEMENT_CLASSES;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
+use super::node_objects::ParserAllocations;
 use super::node_objects::allocate;
 use super::node_ref::NodeRef;
-use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
 use super::prefix::CxxWords;
 use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
@@ -65,10 +62,8 @@ use super::prefix::MathMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::qualified_name::QualifiedNameImpl;
-use super::strings::units_contain_ascii;
-use super::strings::units_equal_ascii;
-use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::stage::MainThread;
+use crate::svg::svg_element::SvgElementState;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -118,10 +113,12 @@ pub struct ElementObjectHooks {
     pub destroy: unsafe extern "C" fn(element: &NodeCell),
 }
 
-/// A class of elements whose objects Rust defines: its vtable pointers, its allocator, the payload Rust defines for it,
-/// if any, and its creation steps, if any.
+/// The layout, initial words, allocator and steps for making an element of this class.
 struct ElementClass {
-    vtables: ElementClassVtables,
+    class_id: NodeClassId,
+    layout: NodeClassId,
+    cell_size: u32,
+    words: CxxWords,
     allocator: Allocator,
     payload: Option<&'static PayloadClass>,
     creation_steps: Option<CreationStep>,
@@ -236,6 +233,52 @@ element_object!(MathMLElementObject, "MathMLElement", mathml_element);
 // SAFETY: The object starts with its ElementPrefix, and ElementObjects.cpp asserts its size and alignment.
 unsafe impl ElementLayoutObject for MathMLElementObject {}
 
+/// A whole element of a class whose layout class is SVG::SVGElement, whose C++ class is a shell over DOM::Element.
+/// https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
+#[repr(C)]
+pub(crate) struct SVGElementObject {
+    element: ElementPrefix,
+    state: SvgElementState,
+}
+
+// SAFETY: Traces every field, and has C++ visit the members of the opaque slots where they hold cells.
+unsafe impl Trace for SVGElementObject {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.element.trace(visitor);
+        self.state.trace(visitor);
+        trace_cxx_members(self, visitor);
+    }
+}
+
+// SAFETY: The object is #[repr(C)], and starts with the header of its cell, which its WrappablePrefix lays out.
+unsafe impl RustCell for SVGElementObject {
+    const NAME: &'static str = "SVGElement";
+}
+
+impl Drop for SVGElementObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, on the main thread, and nothing reads it after this.
+        unsafe { destroy(self) }
+    }
+}
+
+// SAFETY: The object starts with its ElementPrefix, and has the alignment of DOM::Element.
+unsafe impl ElementLayoutObject for SVGElementObject {}
+
+impl SVGElementObject {
+    /// The state of the element at `cell`.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be the start of a live SVG element, which lives for `'a`.
+    #[inline(always)]
+    pub(super) unsafe fn state_at<'a>(cell: *const c_void) -> &'a SvgElementState {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { &(*cell.cast::<Self>()).state }
+    }
+}
+
 /// The state that the elements of a class of HTML elements keep in Rust, after the prefix of HTML::HTMLElement, which the
 /// class lists as its payload in its steps, see element_steps.rs. Rust makes, traces and destroys it with the element.
 pub(crate) trait RustPayload: Trace + Sized + 'static {
@@ -305,7 +348,8 @@ impl<P: RustPayload> HTMLElementObjectWithPayload<P> {
 /// A class of HTML elements whose payload Rust defines: the type info of its elements, and how to allocate one.
 pub(crate) struct PayloadClass {
     type_info: CellTypeInfo,
-    allocate: fn(&mut MainThread<'_>, NodeRef, &Allocator, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
+    allocate:
+        fn(&mut MainThread<'_>, NodeRef, &ElementConstructor<'_>, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
 }
 
 /// The class of the HTML elements whose payload is `P`.
@@ -325,10 +369,10 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
 fn allocate_with_payload<P: RustPayload>(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    allocator: &Allocator,
+    constructor: &ElementConstructor<'_>,
     html_element: &dyn Fn(NodePointer) -> HTMLElementPrefix,
 ) -> NodeRef {
-    allocate(main_thread, document, allocator, |node| HTMLElementObjectWithPayload {
+    constructor.allocate_html_element(main_thread, document, |node| HTMLElementObjectWithPayload {
         html_element: html_element(node),
         payload: P::new(),
     })
@@ -385,11 +429,6 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
             .event_target
             .wrappable
             .release_main_world_wrapper(objects.null_weak_impl);
-        if has_payload
-            && NodeClassId::of_cell(core::ptr::from_ref(object).cast::<c_void>()) == NodeClassId::HTMLLinkElement
-        {
-            crate::html::link::release(&main_thread, object.node());
-        }
         if has_payload || element.needs_cxx_destroy() {
             (objects.hooks.destroy)(object.node());
         }
@@ -498,18 +537,22 @@ const fn type_info_of<T: ElementLayoutObject>() -> CellTypeInfo {
 }
 
 /// The type info of the elements of the class `class_id`, whose layout class is `layout`: that of the objects of its
-/// layout class, with cells of the size C++ gives the class, or that of the objects with its payload, for a class whose
-/// payload Rust defines.
+/// layout class, with cells of the size C++ gives the class, or that of the objects with its state, for a class whose
+/// state Rust defines.
 fn type_info_of_class(class_id: NodeClassId, layout: NodeClassId) -> CellTypeInfo {
-    if let Some(payload) = element_steps::payload_class(class_id) {
+    let type_info_with_state = match (element_steps::payload_class(class_id), layout) {
+        (Some(payload), NodeClassId::HTMLElement) => Some(payload.type_info),
+        (Some(_), _) => panic!("only a class of HTML elements has a payload that Rust defines"),
+        (None, NodeClassId::SVGElement) => Some(type_info_of::<SVGElementObject>()),
+        (None, _) => None,
+    };
+    if let Some(type_info) = type_info_with_state {
         let facts = class_id.facts();
         assert!(
-            layout == NodeClassId::HTMLElement
-                && facts.flags & NODE_OBJECT_HAS_PAYLOAD == 0
-                && facts.cell_size as usize == size_of::<HTMLElementObject>(),
-            "the C++ class of a class whose payload Rust defines is a shell over HTML::HTMLElement"
+            facts.flags & NODE_OBJECT_HAS_PAYLOAD == 0 && facts.cell_size as usize == size_of::<ElementObject>(),
+            "the C++ class of a class whose state Rust defines is a shell"
         );
-        return payload.type_info;
+        return with_finalizer_of_class(type_info, class_id);
     }
     let type_info = match layout {
         NodeClassId::HTMLElement => type_info_of::<HTMLElementObject>(),
@@ -524,14 +567,20 @@ fn type_info_of_class(class_id: NodeClassId, layout: NodeClassId) -> CellTypeInf
         cell_size >= type_info.cell_size && cell_size.is_multiple_of(type_info.alignment),
         "an element of a class is at least an object of its layout class"
     );
-    let finalize = match element_steps::finalizer(class_id) {
-        Some(_) => Some(finalize_with_finalizer as unsafe extern "C" fn(*mut c_void)),
-        None => type_info.finalize,
-    };
     CellTypeInfo {
         cell_size,
-        finalize,
-        ..type_info
+        ..with_finalizer_of_class(type_info, class_id)
+    }
+}
+
+/// `type_info`, with the finalizer that Rust has for the class `class_id`, if any.
+fn with_finalizer_of_class(type_info: CellTypeInfo, class_id: NodeClassId) -> CellTypeInfo {
+    match element_steps::finalizer(class_id) {
+        Some(_) => CellTypeInfo {
+            finalize: Some(finalize_with_finalizer),
+            ..type_info
+        },
+        None => type_info,
     }
 }
 
@@ -591,7 +640,13 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
         // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
         let allocator = unsafe { allocator_of_class(&type_infos[index], name, flags) };
         ElementClass {
-            vtables,
+            class_id,
+            layout,
+            cell_size: type_infos[index].cell_size,
+            words: CxxWords {
+                vtable: vtables.vtable.addr() as u64,
+                null_weak_impl,
+            },
             allocator,
             payload: element_steps::payload_class(class_id),
             creation_steps: element_steps::creation_steps(class_id),
@@ -642,32 +697,71 @@ unsafe fn probe_holds_new_slots(vtables: &ElementClassVtables, layout: NodeClass
     }
 }
 
-/// A new element of the class at `index` in RUST_OWNED_ELEMENT_CLASSES, with the node document `document`, named
+/// Resolve the class once per tag when the parser prepares its constructors.
+/// The class and its allocator live for the process, the local list for the parse.
+#[derive(Clone, Copy)]
+pub(crate) struct ElementConstructor<'a> {
+    class: &'static ElementClass,
+    local: Option<(&'a ParserAllocations<'a>, NonNull<c_void>)>,
+}
+
+impl From<NodeClassId> for ElementConstructor<'_> {
+    fn from(class_id: NodeClassId) -> Self {
+        let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
+        assert!(index != u8::MAX, "Rust defines the objects of every class of elements");
+        Self {
+            class: &element_objects().classes[usize::from(index)],
+            local: None,
+        }
+    }
+}
+
+impl<'a> ElementConstructor<'a> {
+    pub(crate) fn for_parser(class_id: NodeClassId, allocations: &'a ParserAllocations<'a>) -> Self {
+        let mut constructor = Self::from(class_id);
+        constructor.local = allocations
+            .local_free_list(&constructor.class.allocator)
+            .map(|local| (allocations, local));
+        constructor
+    }
+
+    fn allocate_html_element<T: ElementLayoutObject>(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        document: NodeRef,
+        make: impl FnOnce(NodePointer) -> T,
+    ) -> NodeRef {
+        let allocator = &self.class.allocator;
+        let Some((allocations, local)) = self.local else {
+            return allocate(main_thread, document, allocator, make);
+        };
+        debug_assert!(self.class.cell_size as usize >= size_of::<T>());
+        // SAFETY: The list and cell size come from the same registered class. The cell includes
+        //         the payload whether Rust builds it here or C++ constructs it after the prefix.
+        unsafe { allocations.allocate(main_thread, allocator, local, self.class.cell_size as usize, make) }
+    }
+}
+
+/// A new element of the class of `constructor`, with the node document `document`, named
 /// `name`, whose reference passes to it, with the ELEMENT_* flags `flags` and the custom element state
 /// `custom_element_state`, and otherwise as the constructors of the class make it, once the creation steps of the class
 /// ran, if it has any. For a class with a C++ payload, that is only the prefix, over which C++ then constructs the
-/// payload, as it does in DOM::allocate_element(), with the custom element state the prefix has.
+/// payload, see create_element_of_class(), with the custom element state the prefix has.
 pub(super) fn create_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    index: usize,
+    constructor: ElementConstructor<'_>,
     name: NonNull<QualifiedNameImpl>,
     flags: u8,
     custom_element_state: u8,
 ) -> NodeRef {
-    let objects = element_objects();
-    let class = &objects.classes[index];
-    let vtables = &class.vtables;
-    let (class_id, layout, _) = RUST_OWNED_ELEMENT_CLASSES[index];
-    let words = CxxWords {
-        vtable: vtables.vtable.addr() as u64,
-        null_weak_impl: objects.null_weak_impl,
-    };
+    let class = constructor.class;
+    let class_id = class.class_id;
     let document_pointer = document.core().document();
     let element = move |node| {
         let element = ElementPrefix::new(
             ParentNodePrefix::new(NodePrefix::new(
-                words,
+                class.words,
                 class_id,
                 NodeType::ELEMENT_NODE,
                 node,
@@ -679,10 +773,10 @@ pub(super) fn create_element(
         element
     };
     let html_element = |node| HTMLElementPrefix::new(element(node));
-    let new_element = match (layout, class.payload) {
-        (_, Some(payload)) => (payload.allocate)(main_thread, document, &class.allocator, &html_element),
+    let new_element = match (class.layout, class.payload) {
+        (_, Some(payload)) => (payload.allocate)(main_thread, document, &constructor, &html_element),
         (NodeClassId::HTMLElement, None) => {
-            allocate(main_thread, document, &class.allocator, |node| HTMLElementObject {
+            constructor.allocate_html_element(main_thread, document, |node| HTMLElementObject {
                 html_element: html_element(node),
             })
         }
@@ -691,6 +785,10 @@ pub(super) fn create_element(
                 mathml_element: MathMLElementPrefix::new(element(node)),
             })
         }
+        (NodeClassId::SVGElement, None) => allocate(main_thread, document, &class.allocator, |node| SVGElementObject {
+            element: element(node),
+            state: SvgElementState::default(),
+        }),
         _ => allocate(main_thread, document, &class.allocator, |node| ElementObject {
             element: element(node),
         }),
@@ -701,153 +799,30 @@ pub(super) fn create_element(
     new_element
 }
 
-/// The copy that "clone a single node" makes of the element `node` into `document`, but for its attributes, where Rust
-/// can make it without C++: where the class of `node` is one whose objects Rust defines, and the element holds nothing
-/// in the slots C++ keeps that cloning reads or that the cloning steps of other specifications copy. Otherwise none, and
-/// C++ makes the copy.
-/// https://dom.spec.whatwg.org/#clone-a-single-node
-pub(super) fn clone_element(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    node: NodeRef,
-    fallback_registry: Option<CustomElementRegistry>,
-) -> Option<NodeRef> {
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[node.class_id().index()];
-    // NB: C++ constructs the payload of an element, and copies it in the cloning steps of its class.
-    if index == u8::MAX || node.class_id().facts().flags & NODE_OBJECT_HAS_PAYLOAD != 0 {
-        return None;
-    }
-    // SAFETY: The node is a live element of a class whose objects Rust defines, which C++ does not change meanwhile.
-    let element = unsafe { element_at(core::ptr::from_ref(node.cell()).cast()) };
-    // NB: The is value of an element, its custom element registry where that is no global one, and its nonce, which
-    //     the cloning steps of HTML copy, live in its rare data. Without declarations in the style attribute of the
-    //     element, the copy takes none from it as it runs its cloning steps.
-    // SAFETY: As above.
-    if element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
-        || unsafe { element.has_rare_data() || element.has_inline_style() }
-    {
-        return None;
-    }
-    let name = element.core.qualified_name();
-    // NB: Creating an element in the HTML namespace whose local name is a valid custom element name looks a definition
-    //     up, and gives the element another state. Such a name contains a hyphen.
-    let is_html = name
-        .namespace()
-        .is_some_and(|namespace| units_equal_ascii(namespace.units(), HTML_NAMESPACE));
-    if is_html && units_contain_ascii(name.local_name().units(), b'-') {
-        return None;
-    }
-
-    // 1. Let registry be node's custom element registry.
-    // 2. If registry is null and node's keep custom element registry null is false, then set registry to
-    //    fallbackRegistry.
-    // 3. If registry is a global custom element registry, then set registry to document's effective global custom
-    //    element registry.
-    // NB: The registry of an element without rare data is null, or its node document's registry, which is then global,
-    //     and its keep custom element registry null is false. Its copy's registry is then the document's registry where
-    //     that is global, and null otherwise, unless the fallback registry stands in for a null one.
-    let uses_document_global_registry =
-        element.core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0;
-    // When importing from a template the source registry is often null and the fallback is the destination's
-    // global registry. Both cloning with that fallback and cloning with a global registry set the same flag.
-    let uses_global_registry = if uses_document_global_registry {
-        document.document_core().custom_element_registry_is_global()
-    } else {
-        match ElementRegistry::new(document, fallback_registry) {
-            ElementRegistry::GlobalRegistryOfDocument => true,
-            ElementRegistry::Other(None) => false,
-            ElementRegistry::Other(Some(_)) => return None,
-        }
-    };
-    let flags = if uses_global_registry {
-        ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY
-    } else {
-        0
-    };
-
-    // 4. Set copy to the result of creating an element, given document, node's local name, node's namespace, node's
-    //    namespace prefix, node's is value, false, and registry.
-    // NB: Without a definition, which only a name with a hyphen or an is value looks up, creating the element gives it
-    //     the interface that the class of node is, and the state "uncustomized".
-    // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
-    // NB: It is false for both.
-    let name = attributes::hold_qualified_name(name.parts());
-    Some(create_element(
-        main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        CUSTOM_ELEMENT_STATE_UNCUSTOMIZED,
-    ))
-}
-
 unsafe extern "C" {
     /// Constructs the payload of `element`, a new element of the class `class_id` whose prefix Rust made with the custom
     /// element state `custom_element_state`, over that prefix, and initializes the element. Runs no script.
     fn web_dom_construct_element_payload(element: NonNull<NodeCell>, class_id: NodeClassId, custom_element_state: u8);
 }
 
-/// A new element of the class `class_id` with the node document `document`, named `name`, with the ELEMENT_* flags
+/// A new element of the class of `constructor` with the node document `document`, named `name`, with the ELEMENT_* flags
 /// `flags` and the custom element state `custom_element_state`, and otherwise as the constructors of the class make it.
 pub(super) fn create_element_of_class(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    class_id: NodeClassId,
+    constructor: ElementConstructor<'_>,
     name: &QualifiedNameImpl,
     flags: u8,
     custom_element_state: u8,
 ) -> NodeRef {
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
-    assert!(index != u8::MAX, "Rust defines the objects of every class of elements");
+    let class_id = constructor.class.class_id;
     let name = attributes::hold_qualified_name(name);
-    let element = create_element(
-        main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        custom_element_state,
-    );
+    let element = create_element(main_thread, document, constructor, name, flags, custom_element_state);
     if class_id.facts().flags & NODE_OBJECT_HAS_PAYLOAD != 0 {
         // SAFETY: The element is new, and only its prefix is made.
         unsafe { web_dom_construct_element_payload(NonNull::from(element.cell()), class_id, custom_element_state) };
     }
     element
-}
-
-/// A new element of the class `class_id`, whose objects Rust defines, with the node document `document`, named `name`,
-/// with the ELEMENT_* flags `flags` and the custom element state `custom_element_state`, and otherwise as the
-/// constructors of the class make it, for DOM::allocate_element(), which constructs the payload of an element of a
-/// class with one.
-///
-/// # Safety
-///
-/// `document` must be a live document, `name` live parts of a qualified name, `custom_element_state` a value of
-/// DOM::CustomElementState, which C++ passes to the constructor of the payload of an element of a class with one, and the
-/// call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_element(
-    document: &NodeCell,
-    class_id: NodeClassId,
-    name: &QualifiedNameImpl,
-    flags: u8,
-    custom_element_state: u8,
-) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
-    debug_assert!(index != u8::MAX, "Rust defines the objects of the class");
-    let name = attributes::hold_qualified_name(name);
-    let element = create_element(
-        &mut main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        custom_element_state,
-    );
-    NonNull::from(element.cell())
 }
 
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.

@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::rendering::render_nodes::create_gain_render_node;
+use libweb_webaudio::rendering::render_nodes::create_gain_render_node;
 
 use super::audio_node::{
     AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
@@ -19,11 +19,12 @@ use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 
 // https://webaudio.github.io/web-audio-api/#GainNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct GainNode {
     node: AudioNode,
 
@@ -31,11 +32,7 @@ pub(crate) struct GainNode {
     gain: Ref<AudioParam>,
 }
 
-impl Inherits<AudioNode> for GainNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(GainNode, AudioNode, node);
 
 impl Wrappable for GainNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {

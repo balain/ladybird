@@ -25,18 +25,17 @@ use super::slots::assign_slots_after_unlinking;
 use super::steps::after_removal_unlink_does_nothing;
 use super::steps::character_data_removing_steps_do_nothing;
 use super::steps::removing_steps_do_nothing;
-use super::steps::try_finish_descendant_removing_steps;
+use super::steps::try_finish_element_removing_steps;
 use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_descendant;
 use super::tree::shadow_including_inclusive_descendants;
 use super::tree_version::bump_dom_tree_version;
 use super::tree_version::dom_tree_version;
+use crate::dom::entry_node::EntryNode;
 use crate::html::custom_element_reactions::enqueue_a_custom_element_callback_reaction;
 use crate::html::custom_element_registry::LifecycleCallback;
 use crate::html::named_properties;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://dom.spec.whatwg.org/#concept-node-remove
 pub(crate) fn remove(main_thread: &mut MainThread<'_>, node: NodeRef, suppress_observers: bool) {
@@ -323,13 +322,18 @@ fn run_removing_steps_for_subtree(
                 for descendant in shadow_including_inclusive_descendants(node) {
                     links::settle_root(descendant, old_root, root);
                     descendant.core().set_is_connected(false);
-                    id_map::element_disconnected(main_thread, descendant, parent_root);
-                    named_properties::element_disconnected(main_thread, descendant);
+                    if descendant.is_element() {
+                        id_map::element_disconnected(main_thread, descendant, parent_root);
+                        named_properties::element_disconnected(main_thread, descendant);
+                    }
                 }
             }
         }
     }
-    if steps_may_do_something(node) {
+    if steps_may_do_something(node)
+        && (!parent_root.is_connected()
+            || !try_finish_element_removing_steps(main_thread, node, parent, IsSubtreeRoot::Yes))
+    {
         hooks::run_removing_steps(
             main_thread,
             node,
@@ -352,7 +356,8 @@ fn run_removing_steps_for_subtree(
     //        with descendant, callback name "disconnectedCallback", and « ».
     //     2. Run the removing steps with descendant, false, and parent.
     for_each_shadow_including_descendant(node, &mut |descendant| {
-        if !steps_may_do_something(descendant) || try_finish_descendant_removing_steps(main_thread, descendant, parent)
+        if !steps_may_do_something(descendant)
+            || try_finish_element_removing_steps(main_thread, descendant, parent, IsSubtreeRoot::No)
         {
             return;
         }
@@ -377,41 +382,24 @@ fn enqueue_disconnected_callback_reaction(main_thread: &mut MainThread<'_>, node
 }
 
 /// Removes `node` from its parent, for DOM::Node.
-///
-/// # Safety
-///
-/// `node` must be a live node that has a parent, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove(node: &NodeCell, suppress_observers: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_remove(node: EntryNode<'_>, suppress_observers: bool) {
+    let (mut main_thread, node) = node.enter();
     remove(&mut main_thread, node, suppress_observers);
 }
 
 /// Removes all of `parent`'s children, for DOM::Node.
-///
-/// # Safety
-///
-/// `parent` must be a live node, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove_all_children(parent: &NodeCell, suppress_observers: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
+pub extern "C" fn rust_dom_remove_all_children(parent: EntryNode<'_>, suppress_observers: bool) {
+    let (mut main_thread, parent) = parent.enter();
     remove_all_children(&mut main_thread, parent, suppress_observers);
 }
 
 /// Pre-removes `child` from `parent`, for DOM::Node, and answers false where that throws a "NotFoundError"
 /// DOMException.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_pre_remove(parent: &NodeCell, child: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (parent, child) = (reference(parent), reference(child));
+pub extern "C" fn rust_dom_pre_remove(parent: EntryNode<'_>, child: &NodeCell) -> bool {
+    let (mut main_thread, parent) = parent.enter();
+    let child = NodeRef::from_cell(child, &main_thread);
     pre_remove(&mut main_thread, child, parent)
 }

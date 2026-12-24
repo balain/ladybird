@@ -37,7 +37,7 @@ TestWebView::TestWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewp
 
 void TestWebView::clear_content_blockers()
 {
-    page().client().async_set_content_blockers(MUST(Core::AnonymousBuffer::create_with_size(0)));
+    page().client().async_set_content_blockers({}, 0);
 }
 
 // Force-dark rides on the navigable, so a test that turns it on leaves it on for whatever runs next in this view.
@@ -92,6 +92,12 @@ void TestWebView::reset_notifications()
 void TestWebView::reset_extension_test_ui()
 {
     WebView::ExtensionTabs::reset_test_ui_for_testing(*this);
+}
+
+// What a test has the browser's picker answer lives in this process, and would otherwise answer the next test's request.
+void TestWebView::reset_display_capture_choice()
+{
+    reset_display_capture_choice_for_testing();
 }
 
 // Tests run concurrently, each with an origin of its own, so only the registrations of this test's top-level origin are

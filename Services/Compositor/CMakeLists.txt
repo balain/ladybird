@@ -20,10 +20,8 @@ set(SOURCES
     SkiaBackendContext.cpp
     SkiaPainter.cpp
     SkiaUtils.cpp
-    VideoFrameHolds.cpp
     VideoFrameSkia.cpp
     VideoFrameView.cpp
-    VideoPresentationClient.cpp
     VSyncScheduler.cpp
 )
 
@@ -86,7 +84,7 @@ if (HAS_DIRECTX)
 endif()
 
 if (APPLE)
-    target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm)
+    target_sources(compositorservice PRIVATE VideoFrameSkia.mm)
     target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 

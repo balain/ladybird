@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2025, Luke Wilde <luke@ladybird.org>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -6,46 +7,107 @@
 
 //! InternalGamepad, the virtual gamepad that tests drive.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 
+use ak::Span;
+use libjs_rust::api::Trace;
+
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::CppInterface;
-use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
-use crate::internals::internals::report_value;
-use crate::webdriver::json::JsonNodeSteps;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::world::BrandedCallContext;
+use crate::page::page_client::CppPageClient;
+pub(crate) use crate::page::page_client::{ReceivedDualRumbleEffect, ReceivedTriggerRumbleEffect};
 
-// NB: Defined by C++, in Libraries/LibWeb/Internals/InternalGamepad.cpp.
-unsafe extern "C" {
-    fn web_internal_gamepad_received_rumble_effects(gamepad: *mut c_void, context: *mut c_void, steps: JsonNodeSteps);
-    fn web_internal_gamepad_received_rumble_trigger_effects(
-        gamepad: *mut c_void,
-        context: *mut c_void,
-        steps: JsonNodeSteps,
-    );
+#[derive(Trace)]
+pub(crate) struct InternalGamepad {
+    page_client: CppPageClient,
+    #[gc(untraced)]
+    handle: u32,
+    #[gc(untraced)]
+    buttons: Box<[i32]>,
+    #[gc(untraced)]
+    axes: Box<[i32]>,
+    #[gc(untraced)]
+    triggers: Box<[i32]>,
+    #[gc(untraced)]
+    disconnected: Cell<bool>,
 }
 
-/// The dual-rumble effects the virtual gamepad received, as an array of objects with null prototypes.
-pub(crate) fn get_received_rumble_effects<'w>(
-    this: &CppInterface,
-    cx: &mut BrandedCallContext<'w>,
-) -> WebIdlResult<world::Value<'w>> {
-    let gamepad = this.cell().as_ptr();
-    // SAFETY: The InternalGamepad object is live, and the steps outlive the call.
-    let (effects, ()) = report_value(cx, None, &[], |context, steps| unsafe {
-        web_internal_gamepad_received_rumble_effects(gamepad, context, steps);
-    });
-    Ok(effects.to_world_value(cx))
+impl Wrappable for InternalGamepad {
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.disconnect_if_connected();
+    }
 }
 
-/// The trigger-rumble effects the virtual gamepad received, as an array of objects with null prototypes.
-pub(crate) fn get_received_rumble_trigger_effects<'w>(
-    this: &CppInterface,
-    cx: &mut BrandedCallContext<'w>,
-) -> WebIdlResult<world::Value<'w>> {
-    let gamepad = this.cell().as_ptr();
-    // SAFETY: The InternalGamepad object is live, and the steps outlive the call.
-    let (effects, ()) = report_value(cx, None, &[], |context, steps| unsafe {
-        web_internal_gamepad_received_rumble_trigger_effects(gamepad, context, steps);
-    });
-    Ok(effects.to_world_value(cx))
+impl InternalGamepad {
+    pub(crate) fn buttons(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<i32>> {
+        Ok(self.buttons.to_vec())
+    }
+
+    pub(crate) fn axes(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<i32>> {
+        Ok(self.axes.to_vec())
+    }
+
+    pub(crate) fn triggers(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<i32>> {
+        Ok(self.triggers.to_vec())
+    }
+
+    pub(crate) fn set_button(&self, _: &BrandedCallContext<'_>, button: i32, down: bool) -> WebIdlResult<()> {
+        self.page_client.set_virtual_gamepad_button(self.handle, button, down);
+        Ok(())
+    }
+
+    pub(crate) fn set_axis(&self, _: &BrandedCallContext<'_>, axis: i32, value: i16) -> WebIdlResult<()> {
+        self.page_client.set_virtual_gamepad_axis(self.handle, axis, value);
+        Ok(())
+    }
+
+    pub(crate) fn get_received_rumble_effects(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Vec<ReceivedDualRumbleEffect>> {
+        let effects = self.page_client.virtual_gamepad_received_rumble_effects(self.handle);
+        Ok(effects.dual_rumble_effects)
+    }
+
+    pub(crate) fn get_received_rumble_trigger_effects(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Vec<ReceivedTriggerRumbleEffect>> {
+        let effects = self.page_client.virtual_gamepad_received_rumble_effects(self.handle);
+        Ok(effects.trigger_rumble_effects)
+    }
+
+    pub(crate) fn disconnect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        self.disconnect_if_connected();
+        Ok(())
+    }
+
+    pub(super) fn disconnect_if_connected(&self) {
+        if !self.disconnected.replace(true) {
+            self.page_client.disconnect_virtual_gamepad(self.handle);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_internal_gamepad_create(
+    page_client: &LentCppCell<cpp_class::PageClient>,
+    handle: u32,
+    buttons: Span<'_, i32>,
+    axes: Span<'_, i32>,
+    triggers: Span<'_, i32>,
+) -> *mut c_void {
+    cell_into_abi(allocate(page_client.vm(), |_| InternalGamepad {
+        page_client: CppPageClient::from_lent(page_client),
+        handle,
+        buttons: buttons.as_slice().into(),
+        axes: axes.as_slice().into(),
+        triggers: triggers.as_slice().into(),
+        disconnected: Cell::new(false),
+    }))
 }

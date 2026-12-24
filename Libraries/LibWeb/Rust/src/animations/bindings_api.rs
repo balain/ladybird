@@ -21,10 +21,11 @@ use super::ffi::{SCROLLER_NEAREST, retained_view_inset};
 use super::ffi::{
     invalidate, perform_host_effects, run_procedure, run_procedure_on, web_animation_perform_host_effect,
 };
-use super::keyframes::{KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
+use super::keyframes::{KeyframeProperty, KeyframeSet, NamedRangeKeyframeOffset, ProcessedKeyframe, key_of_offset};
 use super::procedures::{self, AnimationError};
 use super::timeline::{TimelineHandle, TimelineKind, ViewTimelineInset, ViewTimelineInsetEdge};
 use super::timing::{AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
+use crate::css::absolutize::{Absolutized, absolutize_with_element_facts};
 use crate::css::animation::FfiCompositeOperation;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::easing_from_computed_timing_function;
@@ -126,7 +127,7 @@ pub fn parse_pseudo_element_selector(text: &ak::Utf16String) -> Option<ParsedPse
     use crate::css::selector::PseudoElementType;
     let units = text.to_utf16();
     let (selector, pseudo_element) =
-        crate::css::selector_parser::parse_pseudo_element_selector_from_utf16(&units).ok()?;
+        crate::css::selector_parser::parse_pseudo_element_selector(units.as_ref().into(), false).ok()?;
     // NB: The host's enum has KnownPseudoElementCount between the known pseudo-elements and UnknownWebKit.
     let kind = if pseudo_element == PseudoElementType::UnknownWebKit {
         pseudo_element as u8 + 1
@@ -188,6 +189,10 @@ pub fn serialize_property_value(value: &StyleValue) -> ak::Utf16String {
 /// the properties it declares.
 pub struct KeyframeSetInput<'a> {
     pub computed_offset: f64,
+    /// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
+    /// The named timeline range, the host's `TimelineRangeName`, and the percentage of it the keyframe is attached to,
+    /// in place of its computed offset, if any.
+    pub named_range_offset: Option<(u8, f64)>,
     pub composite: CompositeOperationOrAuto,
     pub easing: &'a ParsedEasing,
     pub properties: &'a [(KeyframePropertyName, StyleValue)],
@@ -196,6 +201,12 @@ pub struct KeyframeSetInput<'a> {
 /// A keyframe of CSS as script reads it: its offset, easing and composite operation, and the properties it declares.
 pub struct CssKeyframeValues {
     pub offset: f64,
+    /// The named timeline range, the host's `TimelineRangeName`, and the percentage of it the keyframe is attached to,
+    /// in place of its offset, if any.
+    pub named_range_offset: Option<(u8, f64)>,
+    /// The computed keyframe offset, which a keyframe attached to a named timeline range only has where the timeline
+    /// places it.
+    pub computed_offset: Option<f64>,
     pub easing: ParsedEasing,
     pub composite: CompositeOperationOrAuto,
     pub properties: Vec<(KeyframePropertyName, StyleValue)>,
@@ -205,6 +216,10 @@ impl From<super::keyframe_reflection::CssKeyframe> for CssKeyframeValues {
     fn from(keyframe: super::keyframe_reflection::CssKeyframe) -> Self {
         Self {
             offset: keyframe.offset,
+            named_range_offset: keyframe
+                .named_range_offset
+                .map(|offset| (offset.name, offset.percentage)),
+            computed_offset: keyframe.computed_offset,
             easing: keyframe.easing,
             composite: keyframe.composite,
             properties: keyframe
@@ -249,6 +264,9 @@ impl KeyframeSetRef {
             .iter()
             .map(|keyframe| ProcessedKeyframe {
                 key: key_of_offset(keyframe.computed_offset),
+                named_range_offset: keyframe
+                    .named_range_offset
+                    .map(|(name, percentage)| NamedRangeKeyframeOffset { name, percentage }),
                 composite: keyframe.composite,
                 easing: Some(keyframe.easing.easing.clone()),
                 declarations: keyframe
@@ -300,7 +318,9 @@ pub(crate) fn set_effect_target_element(effect: &EffectHandle, element: Option<N
 
 /// Notes what the `attr()`s of the keyframes `effect` runs can read of `target`, the element it targets.
 fn note_attr_names_read_by_keyframes(effect: &AnimationEffectCell, target: NonNull<c_void>) {
-    let Some(keyframe_set) = effect.borrow().keyframes().cloned() else {
+    // NB: Keyframes attached to named timeline ranges that the timeline does not place yet are noted too, as a timeline
+    //     can place them without the keyframes being set again.
+    let Some(keyframe_set) = effect.borrow().keyframes_as_if_all_placed() else {
         return;
     };
     // SAFETY: The effect keeps the element it targets alive.
@@ -333,6 +353,11 @@ impl Default for EffectRecordRef {
 }
 
 impl EffectRecordRef {
+    #[must_use]
+    pub fn can_skip_per_frame_style_update(&self) -> bool {
+        super::throttling::can_skip_per_frame_style_update(&self.0)
+    }
+
     /// A new effect with the default timing, no keyframes and no target.
     #[must_use]
     pub fn new() -> Self {
@@ -370,7 +395,7 @@ impl EffectRecordRef {
         if self
             .0
             .borrow()
-            .keyframes()
+            .given_keyframes()
             .is_some_and(|keyframes| Arc::ptr_eq(keyframes, &keyframe_set.0))
         {
             return;
@@ -386,6 +411,17 @@ impl EffectRecordRef {
     /// through.
     pub fn set_object_cell(&self, object_cell: Option<NonNull<c_void>>) {
         self.0.set_object_cell(object_cell);
+    }
+
+    /// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
+    /// The computed keyframe offset of the keyframe at `index` of those script gave the effect, where it is attached
+    /// to a named timeline range: none where the timeline has no such range.
+    #[must_use]
+    pub fn named_range_keyframe_offset(&self, index: usize) -> Option<f64> {
+        self.0
+            .borrow()
+            .named_range_keyframe_offsets()
+            .and_then(|offsets| offsets.get(index).copied().flatten())
     }
 
     #[must_use]
@@ -552,8 +588,7 @@ impl EffectRecordRef {
 /// with the elements of the subtree of the document or shadow root `node`.
 pub fn associated_animations(cx: impl OnMainThread, node: &NodeCell, subtree: bool) -> Vec<AnimationRecordRef> {
     let main_thread = MainThread::of(cx);
-    // SAFETY: The bindings hand over a live node.
-    let root = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let root = NodeRef::from_cell(node, &main_thread);
     let mut animations = Vec::new();
     let mut current = Some(root);
     while let Some(node) = current {
@@ -809,26 +844,21 @@ impl ViewTimelineInsetValue {
     }
 }
 
-/// Whether a parsed `view-timeline-inset` value has a length in a unit that is not absolute.
+/// Whether a parsed style value, such as a `view-timeline-inset` or an `animation-range-start` value, has a length in a
+/// unit that is not absolute.
 #[must_use]
-pub fn view_timeline_inset_has_relative_length(value: &StyleValue) -> bool {
-    crate::css::style_compute::view_timeline_inset_has_relative_length(value.data())
+pub fn style_value_has_relative_length(value: &StyleValue) -> bool {
+    crate::css::style_compute::style_value_has_relative_length(value.data())
 }
 
-/// Takes over one reference to a style value the host hands over.
-///
-/// # Safety
-/// `value` must be a live style value whose reference the caller hands over.
-#[must_use]
-pub unsafe fn style_value_from_host(value: *const c_void) -> StyleValue {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { RetainedStyleValueData::from_retained_pointer(value.cast()) }
-}
-
-/// The style value, as the host names it, which keeps its own reference.
-#[must_use]
-pub fn style_value_as_host_ptr(value: &StyleValue) -> *const c_void {
-    value.pointer().cast()
+/// A style value that script gave, computed as the values of `document` that are not of an element are.
+pub fn absolutize_style_value(cx: impl OnMainThread, document: &NodeCell, value: &StyleValue) -> StyleValue {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let length = crate::css::style_compute::length_context_of_document(&mut main_thread, document);
+    match absolutize_with_element_facts(value.data(), &length, None, &[], None) {
+        Some(Absolutized::Changed(computed)) => computed,
+        Some(Absolutized::Unchanged) | None => value.clone_retained(),
+    }
 }
 
 /// An exception a procedure of an animation throws.
@@ -1276,6 +1306,12 @@ impl EffectRecordRef {
 }
 
 impl TimelineRecordRef {
+    /// Whether script sees the timeline as the timeline of its animations.
+    #[must_use]
+    pub fn is_exposed_to_script(&self) -> bool {
+        self.0.is_exposed_to_script()
+    }
+
     /// The current time of the timeline, or none where it is inactive.
     #[must_use]
     pub fn current_time(&self) -> Option<TimeValue> {
@@ -1362,6 +1398,21 @@ pub fn timeline_range_name_to_string(name: u8) -> Option<&'static str> {
         7 => "scroll",
         _ => unreachable!("the host names a timeline range it knows"),
     })
+}
+
+/// https://drafts.csswg.org/scroll-animations-1/#typedef-timeline-range-name
+/// The host's `TimelineRangeName` that `name` names, if it names one.
+#[must_use]
+pub fn timeline_range_name_from_string(name: &str) -> Option<u8> {
+    (1..=7).find(|&range| timeline_range_name_to_string(range) == Some(name))
+}
+
+/// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
+/// The named timeline range, the host's `TimelineRangeName`, that a `<timeline-range-name> <percentage>` keyframe
+/// selector `text` names, and the source text of the value after it, left to be parsed as a percentage.
+#[must_use]
+pub fn split_named_range_keyframe_selector(text: &[u16]) -> Option<(u8, Vec<u16>)> {
+    libweb_css_parser::css::keyframes::split_named_range_keyframe_selector(text)
 }
 
 pub use super::css_events::FfiCssEventType as CssEventType;

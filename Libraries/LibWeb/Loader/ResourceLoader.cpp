@@ -39,7 +39,8 @@
 namespace Web {
 
 extern "C" {
-// Called by Bindings/Rust/src/html/html_link_element.rs.
+// Called by Bindings/Rust/src/loader/resource_loader.rs.
+bool web_loader_may_make_speculative_request();
 void web_loader_prefetch_dns(DOM::Document&, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 }
@@ -108,6 +109,10 @@ void ResourceLoader::stop_all_requests()
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
+    m_site_request_clients.clear();
+    m_request_client = nullptr;
 }
 
 bool ResourceLoader::is_initialized()
@@ -230,6 +235,11 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
 }
 
+bool web_loader_may_make_speculative_request()
+{
+    return ResourceLoader::may_make_speculative_request();
+}
+
 void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
 {
     if (!ResourceLoader::is_initialized())
@@ -298,6 +308,32 @@ void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey>
         return;
     }
     request_client->look_up_known_hsts_host(host, move(on_answer));
+}
+
+void ResourceLoader::look_up_authentication_entry(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer)
+{
+    auto request_client = request_client_for(network_isolation_key);
+    if (!request_client) {
+        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer({}); });
+        return;
+    }
+    request_client->look_up_authentication_entry(url, network_isolation_key, realm, move(on_answer));
+}
+
+Function<void()> ResourceLoader::prompt_for_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete)
+{
+    auto request_client = request_client_for(network_isolation_key);
+    if (!request_client) {
+        Core::deferred_invoke([on_complete = move(on_complete)] { on_complete({}); });
+        return [] { };
+    }
+    return request_client->prompt_for_credentials(url, network_isolation_key, realm, page_id, move(on_complete));
+}
+
+void ResourceLoader::store_url_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm)
+{
+    if (auto request_client = request_client_for(network_isolation_key))
+        request_client->store_url_credentials(url, network_isolation_key, realm);
 }
 
 static void log_request_start(Fetch::Engine::NetworkLoadRequest const& request)
@@ -417,7 +453,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         auto maybe_is_valid_directory = Core::Directory::is_valid_directory(handle);
         if (!maybe_is_valid_directory.is_error() && maybe_is_valid_directory.value()) {
-            auto maybe_response = load_file_directory_page(url);
+            auto maybe_response = load_file_directory_page(url.file_path());
             if (maybe_response.is_error()) {
                 auto const message = ByteString::formatted("{}", maybe_response.error());
                 on_error(message);
@@ -453,7 +489,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         FileLoadResult load_result {
             .data = maybe_data.value().bytes(),
-            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().size(), st_or_error.value().st_mtime),
+            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().bytes(), st_or_error.value().st_mtime),
         };
         on_file(load_result);
     });
@@ -663,7 +699,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
         : Requests::RequestClient::CacheMissNotification::No;
     auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
     auto headers = request.headers().with_normalized_values();
-    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication());
+    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
     if (!protocol_request) {
         log_failure(request, "Failed to initiate load"sv);
         return nullptr;

@@ -18,6 +18,7 @@ use crate::video_surface_cache::VideoSurfaceCache;
 use ak::time::Duration;
 use libmedia_rust::codec_id::CodecID;
 use libmedia_rust::codecs::h265::BaseLayerRestriction;
+use libmedia_rust::codecs::vp9;
 use libmedia_rust::coded_frame::CodedFrame;
 use libmedia_rust::color::coding_independent_code_points::CodingIndependentCodePoints;
 use libmedia_rust::color::color_metadata::ColorMetadata;
@@ -270,7 +271,12 @@ impl FFmpegHardwareVideoDecoder {
         {
             return Err(pixel_format_error);
         }
-        result?;
+        if let Err(error) = result {
+            if self.session.codec_context_must_be_replaced() {
+                return Err(error);
+            }
+            self.completion_queue.record_failure_if_corrupted(error)?;
+        }
 
         self.receive_decoded_frames(EndOfStreamIsFinal::Yes)
     }
@@ -303,6 +309,26 @@ impl FFmpegHardwareVideoDecoder {
                 _ => {
                     if let Some(pixel_format_error) = self.session.pixel_format_error() {
                         return Err(pixel_format_error);
+                    }
+                    if self.session.codec_context_must_be_replaced() {
+                        return Err(DecoderError::with_description(
+                            DecoderErrorCategory::NotImplemented,
+                            "The stream changes its format within a coded frame",
+                        ));
+                    }
+                    if result.status() == FFmpegStatus::OtherError {
+                        let error = DecoderError::format(
+                            DecoderErrorCategory::Corrupted,
+                            format_args!(
+                                "FFmpeg codec failed to decode a frame with code {}",
+                                hexadecimal_with_sign(result.error_code())
+                            ),
+                        );
+                        if self.session.codec_context_must_be_replaced() {
+                            return Err(error);
+                        }
+                        self.completion_queue.record_failure(error);
+                        return Ok(());
                     }
                     return Err(DecoderError::format(
                         DecoderErrorCategory::Unknown,
@@ -382,14 +408,17 @@ impl VideoDecoder for FFmpegHardwareVideoDecoder {
             self.codec_configuration = codec_configuration;
         }
 
-        let key = self
-            .frames_awaiting_output
-            .add(coded_frame, bitstream_metadata, intent)?;
+        let mut pictures_output_for_frame = 1;
+        if coded_frame.codec_id() == CodecID::VP9 {
+            pictures_output_for_frame = vp9::shown_frame_count(coded_frame.data());
+        }
+        let key =
+            self.frames_awaiting_output
+                .add(coded_frame, bitstream_metadata, intent, pictures_output_for_frame)?;
         let result = self.decode_coded_frame(coded_frame, key);
         if !self.session.codec_context_must_be_replaced() {
             return result;
         }
-
         // A new context lacks the earlier frames, so only a keyframe can start it.
         if !coded_frame.is_keyframe() {
             return Err(DecoderError::with_description(

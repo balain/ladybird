@@ -12,14 +12,15 @@ use core::ffi::c_void;
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{MarkedVec, Vm};
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, ChildCollection, CollectionRecipe, HookException, KeptObject, OnMainThread,
+    self as dom_bindings, ChildCollection, Collection, CollectionRecipe, InvalidSelectors, KeptObject, MoveValidity,
+    OnMainThread,
 };
 
-use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::{DomNode, discard_hook_exception, hook_exception, kept_object};
+use crate::bindings::dom_node::{DomNode, dom_exception, kept_object};
 use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue, on_main_thread};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::style_sheet_list::StyleSheetList;
 use crate::dom::collection::{new_collection, nodes_of};
 use crate::dom::element::CppElement;
@@ -29,51 +30,22 @@ use crate::dom::node_list::NodeList;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::custom_state_set::CustomStateSet;
 
-/// The elements of a node that web_dom_node_element() reads.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum NodeElement {
-    Active = 0,
-    AssignedSlot = 1,
-}
-
 /// The objects of a node that web_dom_node_object() reads.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum NodeObject {
     CustomElementRegistry = 0,
-    Labels = 1,
 }
 
 unsafe extern "C" {
-    fn web_dom_node_element(node: *mut c_void, which: NodeElement) -> *mut c_void;
+    fn web_dom_active_element(document_or_shadow_root: *mut c_void) -> *mut c_void;
     pub(crate) fn web_dom_node_object(node: *mut c_void, which: NodeObject) -> *mut c_void;
-    fn web_dom_parent_node_move_before(
-        exception: *mut HookException,
-        parent: *mut c_void,
-        node: *mut c_void,
-        child: *mut c_void,
-    ) -> bool;
-    fn web_dom_parent_node_query_selector(
-        exception: *mut HookException,
-        node: *mut c_void,
-        selectors: usize,
-        all: bool,
-        result: *mut *mut c_void,
-    ) -> bool;
 }
 
-fn node_element(this: &DomNode, which: NodeElement) -> WebIdlResult<Option<DomNode>> {
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
+pub(crate) fn active_element_of(this: &DomNode) -> Option<DomNode> {
     // SAFETY: The node is a live document or shadow root, and LibWeb returns null or a live element.
-    Ok(unsafe { DomNode::from_ptr(web_dom_node_element(this.as_ptr(), which)) })
-}
-
-/// The object of the node, which LibWeb keeps, if it has one. `T` must be the interface of the object.
-pub(crate) fn node_object<T: Interface>(this: &DomNode, which: NodeObject) -> Option<Ref<T>> {
-    // SAFETY: The node is live and has the object.
-    let object = unsafe { web_dom_node_object(this.as_ptr(), which) };
-    // SAFETY: LibWeb returns null or the live cell of an object of the interface.
-    (!object.is_null()).then(|| unsafe { cell_from_abi(object) })
+    unsafe { DomNode::from_ptr(web_dom_active_element(this.as_ptr())) }
 }
 
 /// The collection `which` of the node, which the node keeps. `T` must be the interface of the collection.
@@ -161,19 +133,17 @@ pub(crate) fn set_adopted_style_sheets<'w>(
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
 pub(crate) fn active_element(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    node_element(this, NodeElement::Active)
+    Ok(active_element_of(this))
 }
 
 /// https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
 pub(crate) fn fullscreen_element(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The bindings hold the element at once.
-    Ok(unsafe { dom_bindings::fullscreen_element(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::fullscreen_element(cx, this.cell()).map(node_of))
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
 pub(crate) fn picture_in_picture_element(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The bindings hold the element at once.
-    Ok(unsafe { dom_bindings::picture_in_picture_element(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::picture_in_picture_element(cx, this.cell()).map(node_of))
 }
 
 /// https://w3c.github.io/pointerlock/#dom-documentorshadowroot-pointerlockelement
@@ -194,44 +164,25 @@ pub(crate) fn move_before(
     node: DomNode,
     child: Option<DomNode>,
 ) -> WebIdlResult<()> {
-    let mut exception = HookException::new();
-    // SAFETY: The slot holds no exception, the nodes are live, and this is a parent node.
-    let completed = unsafe {
-        web_dom_parent_node_move_before(
-            &raw mut exception,
-            this.as_ptr(),
-            node.as_ptr(),
-            child.map_or(core::ptr::null_mut(), |child| child.as_ptr()),
-        )
+    let child = child.as_ref().map(DomNode::cell);
+    let (name, message) = match dom_bindings::move_before(cx, this.cell(), node.cell(), child) {
+        MoveValidity::Valid => return Ok(()),
+        MoveValidity::NotInTheSameShadowIncludingRoot => {
+            ("HierarchyRequestError", "New parent is not in the same shadow tree")
+        }
+        MoveValidity::NodeIsAnAncestorOfNewParent => {
+            ("HierarchyRequestError", "New parent is an ancestor of this node")
+        }
+        MoveValidity::ChildIsNotAChildOfNewParent => ("NotFoundError", "Child does not belong to the new parent"),
+        MoveValidity::InvalidNodeType => ("HierarchyRequestError", "Invalid node type for insertion"),
     };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
-    }
-    Ok(())
+    Err(dom_exception(name, message))
 }
 
-fn query_selector_result(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    selectors: &Utf16String,
-    all: bool,
-) -> WebIdlResult<*mut c_void> {
-    let mut exception = HookException::new();
-    let mut result = core::ptr::null_mut();
-    // SAFETY: The slot holds no exception, the node is a live parent node, and the selectors are lent for the call.
-    let completed = unsafe {
-        web_dom_parent_node_query_selector(
-            &raw mut exception,
-            this.as_ptr(),
-            selectors.raw_identity(),
-            all,
-            &raw mut result,
-        )
-    };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
-    }
-    Ok(result)
+/// The exception for a selectors string that does not parse.
+#[cold]
+pub(crate) fn invalid_selectors(_: InvalidSelectors) -> Exception {
+    dom_exception("SyntaxError", "Failed to parse selector")
 }
 
 /// The nodes that querySelectorAll() with the parent node as this returns, or none if it throws.
@@ -240,25 +191,14 @@ pub(crate) fn query_selector_all_nodes<'v>(
     node: DomNode,
     selectors: &Utf16String,
 ) -> Option<MarkedVec<'v, DomNode>> {
-    let mut exception = HookException::new();
-    let mut node_list = core::ptr::null_mut();
-    // SAFETY: The slot holds no exception, the node is a live parent node, and the selectors are lent for the call.
-    let completed = unsafe {
-        web_dom_parent_node_query_selector(
-            &raw mut exception,
-            node.as_ptr(),
-            selectors.raw_identity(),
-            true,
-            &raw mut node_list,
-        )
-    };
-    if !completed {
-        discard_hook_exception(&mut exception);
-        return None;
-    }
-    // SAFETY: LibWeb returns the live cell of a NodeList where the call completed normally.
-    let node_list = unsafe { cell_from_abi::<NodeList>(node_list) };
-    Some(nodes_of(vm, node_list.collection()))
+    dom_bindings::with_query_selector_all(on_main_thread(vm), node.cell(), selectors, |elements| {
+        let nodes = MarkedVec::with_capacity(vm, elements.len());
+        for element in elements.as_slice() {
+            nodes.push(node_of(element.cell()));
+        }
+        nodes
+    })
+    .ok()
 }
 
 /// The elements that getElementsByTagName() with the parent node as this returns.
@@ -277,9 +217,8 @@ pub(crate) fn query_selector(
     cx: &BrandedCallContext<'_>,
     selectors: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    let element = query_selector_result(this, cx, &selectors, false)?;
-    // SAFETY: LibWeb returns null or a live element.
-    Ok(unsafe { DomNode::from_ptr(element) })
+    let element = dom_bindings::query_selector(cx, this.cell(), &selectors);
+    Ok(element.map_err(invalid_selectors)?.map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
@@ -288,9 +227,14 @@ pub(crate) fn query_selector_all(
     cx: &BrandedCallContext<'_>,
     selectors: Utf16String,
 ) -> WebIdlResult<Ref<NodeList>> {
-    let node_list = query_selector_result(this, cx, &selectors, true)?;
-    // SAFETY: LibWeb returns the live cell of a NodeList where the call completed normally.
-    Ok(unsafe { cell_from_abi(node_list) })
+    dom_bindings::with_query_selector_all(cx, this.cell(), &selectors, |elements| {
+        allocate(cx.vm(), |_| {
+            let elements = elements.as_slice().iter().map(|element| element.cell());
+            // SAFETY: The elements are live, and this runs on the main thread.
+            NodeList::new(unsafe { Collection::new_static(elements) })
+        })
+    })
+    .map_err(invalid_selectors)
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-getelementsbytagname
@@ -334,10 +278,7 @@ pub(crate) fn element_from_point(
     y: f64,
 ) -> WebIdlResult<Option<DomNode>> {
     // SAFETY: The node is a live document or shadow root, and the element is wrapped before anything calls into C++.
-    Ok(unsafe {
-        libweb_rust::html::mouse_selection::element_from_point(cx, this.cell(), x, y)
-            .map(|element| DomNode::from_cell(element))
-    })
+    Ok(unsafe { libweb_rust::html::mouse_selection::element_from_point(cx, this.cell(), x, y).map(DomNode::from) })
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint
@@ -349,13 +290,12 @@ pub(crate) fn elements_from_point<'vm>(
 ) -> WebIdlResult<MarkedVec<'vm, DomNode>> {
     let elements = MarkedVec::new(cx.vm());
     libweb_rust::html::mouse_selection::elements_from_point(cx, this.cell(), x, y, |element| {
-        // SAFETY: The element is live, and the MarkedVec roots it before anything calls into C++.
-        elements.push(unsafe { DomNode::from_cell(element) });
+        elements.push(DomNode::from(element));
     });
     Ok(elements)
 }
 
-/// https://dom.spec.whatwg.org/#dom-slottable-assignedslot
-pub(crate) fn assigned_slot(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    node_element(this, NodeElement::AssignedSlot)
+/// https://dom.spec.whatwg.org/#dom-slotable-assignedslot
+pub(crate) fn assigned_slot(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
+    Ok(dom_bindings::assigned_slot(cx, this.cell()).map(node_of))
 }

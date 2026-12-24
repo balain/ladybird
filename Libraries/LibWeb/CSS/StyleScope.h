@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/EnumBits.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
@@ -40,17 +41,13 @@ namespace Web::CSS {
 
 class StyleScope;
 
-// What a StyleEngine rule identity has to be turned back into before it can decide anything: the
-// declaration it carries and where that declaration sits in the cascade.
-struct StyleEngineRuleTarget {
-    u64 rule_identity;
-    u32 declaration_version;
-    RustDeclarationBlockSnapshot declaration;
-    RefPtr<StyleSheetState const> source_style_sheet;
-    bool has_container_conditions { false };
-    Utf16FlyString qualified_layer_name;
-    CascadeOrigin cascade_origin { CascadeOrigin::Author };
+enum class NamespaceStyleSheets : u8 {
+    None = 0,
+    SVG = 1 << 0,
+    MathML = 1 << 1,
+    All = SVG | MathML,
 };
+AK_ENUM_BITWISE_OPERATORS(NamespaceStyleSheets);
 
 // The style sheets and what is collected from them of a document or shadow root, which the node keeps in Rust. This is
 // a handle to that state, made on demand.
@@ -68,11 +65,6 @@ public:
     WEB_API void for_each_css_style_sheet(Function<void(StyleSheetState&)> const&) const;
     // Calls the callback with each of those sheets, then with each adopted sheet.
     WEB_API void for_each_css_and_adopted_style_sheet(Function<void(StyleSheetState&)> const&) const;
-
-    enum class OriginClean : u8 {
-        No,
-        Yes,
-    };
 
     // What the scope holds that is about the program rather than about any element, which Rust collects and keeps, or
     // null for nothing.
@@ -107,9 +99,9 @@ public:
     static WEB_API void prepare_user_agent_rules_before_any_document();
     // Lets go of the parsed sheets and sheet segments only the process keeps, past the documents that used them.
     static WEB_API void release_kept_data();
-    // Lets go of the shaped texts that this thread and the style and layout threads keep, for a process short of memory.
+    // Lets go of the shaped texts that the process keeps, for a process short of memory.
     static WEB_API void release_shaped_texts();
-    static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, bool include_mathml_and_svg_stylesheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
+    static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, NamespaceStyleSheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
 
     void build_user_style_sheet_if_needed() const;
     void build_rule_cache_if_needed() const;

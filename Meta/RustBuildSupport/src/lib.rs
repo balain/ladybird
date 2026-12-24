@@ -136,6 +136,41 @@ pub fn place_library_for_tests(library: &Path) -> (&'static str, String) {
     (kind, name.to_owned())
 }
 
+/// Makes the SQLite that the unit tests of a crate link by name available to them: the one the build system passes
+/// in LADYBIRD_SQLITE_LIBRARY, or else the one that a build directory has, or else the system's.
+pub fn find_sqlite_for_tests() {
+    println!("cargo::rerun-if-env-changed=LADYBIRD_SQLITE_LIBRARY");
+    let library = env::var_os("LADYBIRD_SQLITE_LIBRARY").map(PathBuf::from).or_else(|| {
+        find_in_vcpkg_dependencies(&[
+            "lib/libsqlite3.so",
+            "lib/libsqlite3.dylib",
+            "lib/libsqlite3.a",
+            "lib/sqlite3.lib",
+        ])
+    });
+    if let Some(library) = library {
+        place_library_for_tests(&library);
+    }
+}
+
+/// Make libyuv and its JPEG dependency available to the capture helpers' unit tests.
+pub fn find_libyuv_for_tests() {
+    println!("cargo::rerun-if-env-changed=LADYBIRD_LIBYUV_LIBRARY");
+    let library = env::var_os("LADYBIRD_LIBYUV_LIBRARY").map(PathBuf::from).or_else(|| {
+        find_in_vcpkg_dependencies(&["lib/libyuv.so", "lib/libyuv.dylib", "lib/libyuv.a", "lib/libyuv.lib"])
+    });
+    if let Some(library) = library {
+        place_library_for_tests(&library);
+        // libyuv loads the libjpeg beside it, which the system may not have.
+        let libjpeg = library
+            .with_file_name("libjpeg")
+            .with_extension(library.extension().unwrap_or_default());
+        if libjpeg.exists() {
+            place_library_for_tests(&libjpeg);
+        }
+    }
+}
+
 /// Links the library `environment_variable` names, else one from vcpkg, else the system's, into binaries cargo runs.
 pub fn link_library_for_tests(environment_variable: &str, vcpkg_paths: &[&str], system_name: &str) {
     println!("cargo::rerun-if-env-changed={environment_variable}");
@@ -148,12 +183,57 @@ pub fn link_library_for_tests(environment_variable: &str, vcpkg_paths: &[&str], 
     };
     let (kind, name) = place_library_for_tests(&library);
     println!("cargo::rustc-link-lib={kind}={name}");
+    if kind == "static" && system_name == "harfbuzz" && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo::rustc-link-lib=framework=ApplicationServices");
+    }
+}
+
+/// For a crate whose tests that call into C++ need its test-support feature: says so where LADYBIRD_BUILD_DIRECTORY is
+/// set without it, which alone once had them link the libraries. NB: The variable isn't one to run the script again for,
+/// so that a build that sets it, such as one of the tests, doesn't make cargo build the crate again.
+pub fn warn_without_test_support() {
+    if env::var_os("LADYBIRD_BUILD_DIRECTORY").is_some_and(|directory| !directory.is_empty()) {
+        println!(
+            "cargo::warning=LADYBIRD_BUILD_DIRECTORY is set, but the tests that call into C++ also need --features \
+             test-support"
+        );
+    }
 }
 
 // The path that the environment variable holds, unless it is unset or empty.
 pub fn non_empty_environment_path(name: &str) -> Option<PathBuf> {
     println!("cargo::rerun-if-env-changed={name}");
     env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+// The directory in a build directory that holds the shared libraries of the build. Its name depends on the system.
+fn library_directory_of(build_directory: &Path) -> Option<PathBuf> {
+    ["lib", "lib64"]
+        .iter()
+        .map(|name| build_directory.join(name))
+        .find(|directory| has_lagom_library(directory, "ak"))
+}
+
+/// The build directory that the crate is built in, such as Build/release, if it is built in one with shared libraries.
+pub fn find_build_directory() -> Option<PathBuf> {
+    non_empty_environment_path("LADYBIRD_BUILD_DIRECTORY").or_else(|| {
+        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"))
+            .ancestors()
+            .find(|directory| library_directory_of(directory).is_some())
+            .map(Path::to_path_buf)
+    })
+}
+
+/// The directory that holds the shared libraries of the build that the crate is built in, if there is one.
+pub fn find_library_directory() -> Option<PathBuf> {
+    non_empty_environment_path("LADYBIRD_LIBRARY_DIRECTORY").or_else(|| library_directory_of(&find_build_directory()?))
+}
+
+/// Links liblagom-ak into the crate's unit tests, for crates that call functions of the ak crate that C++ implements.
+pub fn link_ak_for_tests() {
+    if let Some(library_directory) = find_library_directory() {
+        link_lagom_libraries(&library_directory, &["ak"]);
+    }
 }
 
 // Whether the directory holds the shared library of Ladybird's build that is named by what follows "liblagom-". On
@@ -167,6 +247,15 @@ pub fn has_lagom_library(library_directory: &Path, library: &str) -> bool {
             .join(format!("liblagom-{library}.{extension}"))
             .exists()
     })
+}
+
+/// Links the runtimes of the sanitizers that Ladybird's build uses into the binaries that cargo links for the crate.
+/// Crates that link the shared libraries of the build need this, as those call into the runtimes without linking them.
+pub fn link_sanitizer_runtimes() {
+    println!("cargo::rerun-if-env-changed=LADYBIRD_SANITIZERS");
+    if let Some(sanitizers) = env::var("LADYBIRD_SANITIZERS").ok().filter(|value| !value.is_empty()) {
+        println!("cargo::rustc-link-arg=-fsanitize={sanitizers}");
+    }
 }
 
 // Links the shared libraries of Ladybird's build in the directory, named by what follows "liblagom-", into the
@@ -184,6 +273,8 @@ pub fn link_lagom_libraries(library_directory: &Path, libraries: &[&str]) {
         }
         return;
     }
+
+    link_sanitizer_runtimes();
 
     // Linked with rustc-link-lib, the libraries would also be linked into the binaries of the crates that depend on
     // this one, which have no rpath to find them.
@@ -210,6 +301,13 @@ fn place(source: &Path, destination: &Path) {
     placed.unwrap_or_else(|error| panic!("Placing {} in {}: {error}", source.display(), destination.display()));
 }
 
+/// The interpreter selected by CMake, or the host's Python when running a build script on its own.
+pub fn python_executable() -> PathBuf {
+    non_empty_environment_path("LADYBIRD_PYTHON")
+        .or_else(|| non_empty_environment_path("PYTHON"))
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into())
+}
+
 /// Generates the Rust module of each IPC definition, from `(definition, module)` pairs.
 pub fn generate_ipc_rust_modules(
     definitions: impl IntoIterator<Item = (PathBuf, PathBuf)>,
@@ -224,8 +322,7 @@ pub fn generate_ipc_rust_modules(
         );
     }
 
-    println!("cargo:rerun-if-env-changed=PYTHON");
-    let python = env::var_os("PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let python = python_executable();
     for (definition, module) in definitions {
         println!("cargo:rerun-if-changed={}", definition.display());
         let status = Command::new(&python)

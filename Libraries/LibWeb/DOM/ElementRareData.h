@@ -15,9 +15,7 @@
 
 namespace Web::DOM {
 
-struct Element::RareData
-    : Node::RareData
-    , SlottableMixin::RareData {
+struct Element::RareData : Node::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual ~RareData() override;
@@ -26,8 +24,6 @@ struct Element::RareData
     GC::Ptr<CSS::StylePropertyMap> attribute_style_map;
     GC::Ptr<DOMTokenList> class_list;
     mutable OwnPtr<PseudoElementData> pseudo_element_data;
-    // NB: Few elements have an ARIA element reference, and many have rare data, so the references are a block of their own.
-    OwnPtr<ARIA::ARIAMixin::RareData> aria;
 
     // NB: Elements with only a class list or pseudo-elements need no additional allocation.
     struct AdditionalData {
@@ -36,10 +32,6 @@ struct Element::RareData
         void visit_edges(Cell::Visitor&);
 
         CustomHighlightStyles custom_highlight_styles;
-
-        // The presentational hints the element last published to its style engine, which only elements whose
-        // attributes map to hints have.
-        Vector<CSS::PresentationalHint> published_presentational_hint_properties;
 
         // https://drafts.csswg.org/css-anchor-position-1/#implicit-anchor-element
         GC::Weak<Element> implicit_anchor_element;
@@ -57,12 +49,6 @@ struct Element::RareData
 
         CSS::ParkedRandomBaseValues random_base_values_without_style_node;
 
-        // https://html.spec.whatwg.org/multipage/dom.html#dom-dataset-dev
-        GC::Ptr<HTML::DOMStringMap> dataset;
-
-        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
-        Utf16String cryptographic_nonce;
-
         // The stamp Element::animation_style_generation() gives, or 0 while nothing has read one, see Element.cpp.
         u64 animation_style_generation { 0 };
     };
@@ -76,13 +62,6 @@ struct Element::RareData
     }
 
     Optional<Utf16FlyString> name;
-
-    // https://w3c.github.io/webappsec-csp/#is-element-nonceable
-    // AD-HOC: We need to know the element had a duplicate attribute when it was created from the HTML parser.
-    //         However, there currently isn't any specified way to do this, so we store a flag on the token, which is
-    //         then passed down to here. This is used by Content Security Policy to disable the nonce attribute if this
-    //         flag is set.
-    bool had_duplicate_attribute_during_tokenization { false };
 
     // NB: Among the bools, where it takes no padding of its own.
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;

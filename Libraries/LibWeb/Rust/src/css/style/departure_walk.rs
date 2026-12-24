@@ -18,6 +18,7 @@ use super::element_parts;
 use super::engine_calls::EngineWrite;
 use super::tree::StyleNodeID;
 use crate::dom::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, NodeType};
@@ -28,8 +29,6 @@ use crate::dom::slots;
 use crate::html::html_element;
 use crate::render_state::{ArenaChange, DocumentHost};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Answers the element the hover of `document` is on or inside of, or null.
@@ -80,7 +79,7 @@ fn record_element_disconnecting(
     // Removing a slot can leave its slottables with no replacement. Their departure is published while the slot still
     // has an identity: assignment runs after the disconnect walk and cannot name the old slot by then.
     if element.class_id().is_a(NodeClassId::HTMLSlotElement) {
-        arrival_walk::assign_slottables_if_needed(main_thread, element);
+        slots::assign_slottables_of_slot_if_needed(main_thread, element);
         for index in 0..slots::assigned_node_count(element) {
             let assigned = slots::assigned_node(element, index);
             if !assigned.is_element() || assigned.style_node_id().is_none() {
@@ -180,7 +179,7 @@ fn record_subtree_disconnecting(
     if let Some(host) = host {
         // SAFETY: The document is live, and the hovered element is live while nothing runs.
         let hovered = unsafe { web_css_hovered_element(document.cell()).as_ref() }
-            .map(|hovered| unsafe { NodeRef::from_cell(hovered, main_thread) });
+            .map(|hovered| NodeRef::from_cell(hovered, main_thread));
         if let Some(hovered) = hovered
             && is_shadow_including_inclusive_descendant_of(hovered, root)
         {
@@ -266,6 +265,11 @@ fn record_subtree_disconnecting(
     });
 }
 
+/// Records that `shadow_root` and its descendants are about to leave the tree with their host.
+pub(crate) fn record_shadow_tree_disconnecting(main_thread: &mut MainThread<'_>, shadow_root: NodeRef) {
+    record_subtree_disconnecting(main_thread, shadow_root, PreviousSiblings::Arrived, Departing::Walked);
+}
+
 /// Records the departure of `root` and its shadow-including descendants. The `count` nodes at `nodes` are the list
 /// described by `Departing`. Where `count` is zero, walk the live tree from `root` instead.
 ///
@@ -274,12 +278,11 @@ fn record_subtree_disconnecting(
 /// `root` must be a live node, and `nodes` the start of `count` live nodes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_record_subtree_disconnecting(
-    root: &NodeCell,
+    root: EntryNode<'_>,
     nodes: *const NodeRef,
     count: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, root) = unsafe { main_thread_and_node(root) };
+    let (mut main_thread, root) = root.enter();
     // A text or comment node leaving connects no element to record a delta from, but it can leave its parent empty,
     // and `:empty` is about the parent.
     if !root.is_element()
@@ -305,12 +308,11 @@ pub unsafe extern "C" fn style_engine_record_subtree_disconnecting(
 /// `parent` must be a live node, and `nodes` the start of `count` live nodes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_record_first_children_disconnecting(
-    parent: &NodeCell,
+    parent: EntryNode<'_>,
     nodes: *const NodeRef,
     count: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
+    let (mut main_thread, parent) = parent.enter();
     // SAFETY: Guaranteed by the caller.
     let nodes = unsafe { ak::slice_from_raw_parts(nodes, count) };
 
@@ -400,14 +402,9 @@ fn record_emptiness(element: NodeRef) {
 
 /// Republishes the heading level of `element`, whose heading offset moved, and of its shadow-including descendants,
 /// once it has taken its identity.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_heading_levels_in_subtree(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn style_engine_record_heading_levels_in_subtree(element: EntryNode<'_>) {
+    let (main_thread, element) = element.enter();
     if let Some(host) = arrival_walk::identified_host(&element) {
         record_heading_levels_in_subtree(&main_thread, host, element);
     }
@@ -443,33 +440,25 @@ fn record_heading_levels_in_subtree(main_thread: &MainThread<'_>, host: &Documen
 /// Records that `element` moved without leaving the tree, from `old_parent` between `old_previous_sibling` and
 /// `old_next_sibling`, assigned to `old_assigned_slot`. A move keeps the element's state and its identity, so nothing
 /// disconnects and nothing connects, and only its relations move.
-///
-/// # Safety
-///
-/// `element` must be a live element, and each other node live or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_moved(
-    element: &NodeCell,
-    old_parent: Option<&NodeCell>,
-    old_previous_sibling: Option<&NodeCell>,
-    old_next_sibling: Option<&NodeCell>,
-    old_assigned_slot: Option<&NodeCell>,
+pub(crate) fn record_element_moved(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    old_parent: NodeRef,
+    old_previous_sibling: Option<NodeRef>,
+    old_next_sibling: Option<NodeRef>,
+    old_assigned_slot: Option<NodeRef>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let Some(host) = arrival_walk::identified_host(&element) else {
         return;
     };
     identify_style_tree_parent_of(host, element);
-    // SAFETY: Guaranteed by the caller.
-    let node = |cell: Option<&NodeCell>| cell.map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
     let old_place = OldPlace {
-        parent: node(old_parent).map(|node| node.read(&main_thread)),
-        previous_sibling: node(old_previous_sibling).map(|node| node.read(&main_thread)),
-        next_sibling: node(old_next_sibling).map(|node| node.read(&main_thread)),
-        assigned_slot: arrival_walk::style_node_of(node(old_assigned_slot)),
+        parent: Some(old_parent.read(main_thread)),
+        previous_sibling: old_previous_sibling.map(|node| node.read(main_thread)),
+        next_sibling: old_next_sibling.map(|node| node.read(main_thread)),
+        assigned_slot: arrival_walk::style_node_of(old_assigned_slot),
     };
-    let read = element.read(&main_thread).as_element().expect("the node is an element");
+    let read = element.read(main_thread).as_element().expect("the node is an element");
     let delta = dom_inputs::element_move(read, assigned_slot_identity_of(element), &old_place);
     let (previous, relations) = (&delta.old_relations, &delta.new_relations);
     if previous.parent == relations.parent
@@ -482,12 +471,12 @@ pub unsafe extern "C" fn style_engine_record_element_moved(
 
     // A heading's level counts the heading offset its ancestors declare, so moving under a different ancestor can
     // change it without the element itself changing at all.
-    record_heading_levels_in_subtree(&main_thread, host, element);
+    record_heading_levels_in_subtree(main_thread, host, element);
 
     if previous.parent != relations.parent {
         // Language and directionality resolve through the parent chain, but are published facts rather than computed
         // values. Republish them for the moved subtree from its new place.
-        super::language_inputs::invalidate_style_after_parent_change(&mut main_thread, element);
+        super::language_inputs::invalidate_style_after_parent_change(main_thread, element);
         // SAFETY: The element is live.
         unsafe { web_css_republish_context_of_moved_subtree(element.cell()) };
 
@@ -505,13 +494,13 @@ pub unsafe extern "C" fn style_engine_record_element_moved(
                     .arrivals
                     .request_frame_for_first_recorded_input(host, descendant.document(), true);
                 let read = descendant
-                    .read(&main_thread)
+                    .read(main_thread)
                     .as_element()
                     .expect("the node is an element");
                 dom_inputs::stage_element_relinked(host, read, assigned_slot, assigned_slot, Some(previous.tree_scope));
             }
             // The hosts an element and those below it are exposed to as parts are those of the tree it stands in.
-            element_parts::record_parts_of_subtree_changed(&mut main_thread, element);
+            element_parts::record_parts_of_subtree_changed(main_thread, element);
         }
     }
 

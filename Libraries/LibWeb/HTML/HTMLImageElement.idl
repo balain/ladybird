@@ -7,7 +7,7 @@ enum Decoding {
 };
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#htmlimageelement
-[Exposed=Window, LegacyFactoryFunction=Image(optional unsigned long width, optional unsigned long height), RustBindings]
+[Exposed=Window, LegacyFactoryFunction=Image(optional unsigned long width, optional unsigned long height)]
 interface HTMLImageElement : HTMLElement {
 
     [HTMLConstructor] constructor();
@@ -23,14 +23,14 @@ interface HTMLImageElement : HTMLElement {
     [CEReactions] attribute unsigned long height;
     readonly attribute unsigned long naturalWidth;
     readonly attribute unsigned long naturalHeight;
-    [ImplementedIn=Rust] readonly attribute boolean complete;
+    readonly attribute boolean complete;
     readonly attribute USVString currentSrc;
     [CEReactions, Reflect=referrerpolicy, Enumerated=ReferrerPolicy] attribute DOMString referrerPolicy;
     [CEReactions, Enumerated=Decoding, Reflect] attribute DOMString decoding;
     [CEReactions, Enumerated=LazyLoadingAttribute, Reflect] attribute DOMString loading;
     [CEReactions, Enumerated=FetchPriorityAttribute, Reflect=fetchpriority] attribute DOMString fetchPriority;
 
-    [CreatesPromise, ImplementedIn=Rust] Promise<undefined> decode();
+    [CreatesPromise] Promise<undefined> decode();
 
     // Obsolete
     [CEReactions, Reflect] attribute DOMString name;
@@ -43,7 +43,7 @@ interface HTMLImageElement : HTMLElement {
     [CEReactions, LegacyNullToEmptyString, Reflect] attribute DOMString border;
 
     // https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlimageelement-interface
-    [ImplementedIn=Rust] readonly attribute long x;
-    [ImplementedIn=Rust] readonly attribute long y;
+    readonly attribute long x;
+    readonly attribute long y;
 
 };

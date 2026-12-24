@@ -59,6 +59,16 @@ static void expect_history_autocomplete_ignores_url_boilerplate(WebView::History
     auto https_goo_entries = store.autocomplete_entries("https://goo"sv, 8);
     VERIFY(https_goo_entries.size() == 1);
     EXPECT_EQ(https_goo_entries[0].url, "https://www.google.com/"_string);
+
+    store.record_visit(parse_url("https://git:8443/docs"sv), {}, UnixDateTime::from_seconds_since_epoch(5));
+    auto exact_host = store.autocomplete_entries("GIT"sv, 1);
+    VERIFY(exact_host.size() == 1);
+    EXPECT_EQ(exact_host.first().url, "https://git:8443/docs"sv);
+
+    store.record_visit(parse_url("https://example.org/redirect?to=https://x.com/"sv), {}, UnixDateTime::from_seconds_since_epoch(40));
+    auto nested_url_entries = store.autocomplete_entries("example.org/redirect?to=https://x"sv, 8);
+    VERIFY(nested_url_entries.size() == 1);
+    EXPECT_EQ(nested_url_entries[0].url, "https://example.org/redirect?to=https://x.com/"_string);
 }
 
 static void expect_history_autocomplete_requires_three_characters_for_title_matches(WebView::HistoryStore& store)
@@ -71,6 +81,46 @@ static void expect_history_autocomplete_requires_three_characters_for_title_matc
     auto entries = store.autocomplete_entries("wip"sv, 8);
     VERIFY(entries.size() == 1);
     EXPECT_EQ(entries[0].url, "https://example.com/"_string);
+}
+
+static void expect_history_autocomplete_matches_decoded_address_text(WebView::HistoryStore& store)
+{
+    store.record_visit(parse_url("https://xn--bcher-kva.de/stra%C3%9Fe"sv), "Katalog"_string, UnixDateTime::from_seconds_since_epoch(10));
+    store.record_visit(parse_url("https://example.com/"sv), "Example"_string, UnixDateTime::from_seconds_since_epoch(20));
+
+    for (auto query : { "bücher"sv, "Bücher.de/str"sv, "straße"sv, "xn--bcher"sv, "kat"sv }) {
+        auto entries = store.autocomplete_entries(query, 8);
+        EXPECT_EQ(entries.size(), 1u);
+        if (entries.size() == 1)
+            EXPECT_EQ(entries[0].url, "https://xn--bcher-kva.de/stra%C3%9Fe"_string);
+    }
+
+    EXPECT(store.autocomplete_entries("ß"sv, 8).is_empty());
+
+    store.record_visit(parse_url("https://xn--r8jz45g.jp/"sv), "Example"_string, UnixDateTime::from_seconds_since_epoch(30));
+    auto entries = store.autocomplete_entries("例え"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--r8jz45g.jp/"_string);
+
+    store.record_visit(parse_url("https://example.org/c3/file-a9cole"sv), "File"_string, UnixDateTime::from_seconds_since_epoch(40));
+    store.record_visit(parse_url("https://example.org/%C3%A9cole"sv), "School"_string, UnixDateTime::from_seconds_since_epoch(50));
+    entries = store.autocomplete_entries("école"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://example.org/%C3%A9cole"_string);
+
+    store.record_visit(parse_url("https://example.net/"sv), "例え.jp"_string, UnixDateTime::from_seconds_since_epoch(60));
+    entries = store.autocomplete_entries("例え.jp"sv, 1);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--r8jz45g.jp/"_string);
+
+    store.record_visit(parse_url("https://xn--bcher-kva.de/caf%C3%A9?next=https://example.org"sv), "Café"_string, UnixDateTime::from_seconds_since_epoch(70));
+    entries = store.autocomplete_entries("https://bücher.de/café?next=https://example.org"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--bcher-kva.de/caf%C3%A9?next=https://example.org"_string);
 }
 
 static void expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(WebView::HistoryStore& store)
@@ -154,6 +204,13 @@ static void expect_omnibox_engagements_are_normalized_and_accumulated(WebView::H
                                         .was_explicit = true,
                                     },
         UnixDateTime::from_seconds_since_epoch(30));
+    store.record_omnibox_engagement({
+                                        .input = "example.org/redirect?to=https://x"_string,
+                                        .destination_kind = WebView::OmniboxDestinationKind::URL,
+                                        .destination = "https://example.org/redirect?to=https://x.com/"_string,
+                                        .was_explicit = true,
+                                    },
+        UnixDateTime::from_seconds_since_epoch(40));
 
     auto url_engagements = store.omnibox_engagements("DO"sv);
     VERIFY(url_engagements.size() == 2);
@@ -183,6 +240,12 @@ static void expect_omnibox_engagements_are_normalized_and_accumulated(WebView::H
     EXPECT_EQ(search_engagements[0].destination_kind, WebView::OmniboxDestinationKind::Search);
     EXPECT_EQ(search_engagements[0].destination, "ladybird browser"sv);
     EXPECT(store.omnibox_engagements("unrelated"sv).is_empty());
+
+    auto nested_url_engagements = store.omnibox_engagements("example.org/redirect?to=https://x"sv);
+    VERIFY(nested_url_engagements.size() == 1);
+    EXPECT_EQ(nested_url_engagements[0].normalized_input, "example.org/redirect?to=https://x"sv);
+    EXPECT_EQ(nested_url_engagements[0].destination, "https://example.org/redirect?to=https://x.com/"sv);
+    EXPECT(store.omnibox_engagements("x"sv).is_empty());
 }
 
 static void expect_history_page_entries_are_paginated_and_searchable(WebView::HistoryStore& store)
@@ -351,6 +414,58 @@ TEST_CASE(history_autocomplete_prefers_url_prefix_then_recency)
     EXPECT_EQ(entries[2].url, "https://beta.example.com/"_string);
 }
 
+static void expect_history_autocomplete_prefers_exact_url(WebView::HistoryStore& store)
+{
+    store.record_visit(parse_url("https://example.com/docs"sv), {}, UnixDateTime::from_seconds_since_epoch(10));
+    store.record_visit(parse_url("https://example.com/docs/child"sv), {}, UnixDateTime::from_seconds_since_epoch(20));
+    store.record_visit(parse_url("https://example.com/docs/child"sv), {}, UnixDateTime::from_seconds_since_epoch(30));
+
+    auto entries = store.autocomplete_entries("example.com/docs"sv, 1);
+    VERIFY(entries.size() == 1);
+    EXPECT_EQ(entries.first().url, "https://example.com/docs"sv);
+}
+
+TEST_CASE(history_autocomplete_prefers_exact_url)
+{
+    auto store = WebView::HistoryStore::create();
+    expect_history_autocomplete_prefers_exact_url(*store);
+}
+
+TEST_CASE(persisted_history_autocomplete_prefers_exact_url)
+{
+    auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    auto store = create_persisted_store(*database);
+    expect_history_autocomplete_prefers_exact_url(*store);
+}
+
+static void expect_history_autocomplete_prefers_host_root(WebView::HistoryStore& store)
+{
+    store.record_visit(parse_url("http://db/"sv), {}, UnixDateTime::from_seconds_since_epoch(10));
+    for (int i = 0; i < 8; ++i) {
+        auto url = MUST(String::formatted("https://www.db/page-{}", i));
+        auto page = parse_url(url.bytes_as_string_view());
+        store.record_visit(page, {}, UnixDateTime::from_seconds_since_epoch(20));
+        store.record_visit(page, {}, UnixDateTime::from_seconds_since_epoch(30));
+    }
+
+    auto entries = store.autocomplete_entries("db"sv, 8);
+    VERIFY(entries.size() == 8);
+    EXPECT_EQ(entries.first().url, "http://db/"sv);
+}
+
+TEST_CASE(history_autocomplete_prefers_host_root)
+{
+    auto store = WebView::HistoryStore::create();
+    expect_history_autocomplete_prefers_host_root(*store);
+}
+
+TEST_CASE(persisted_history_autocomplete_prefers_host_root)
+{
+    auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    auto store = create_persisted_store(*database);
+    expect_history_autocomplete_prefers_host_root(*store);
+}
+
 TEST_CASE(history_autocomplete_trims_whitespace)
 {
     auto store = WebView::HistoryStore::create();
@@ -393,6 +508,12 @@ TEST_CASE(history_autocomplete_requires_three_characters_for_non_prefix_url_matc
 {
     auto store = WebView::HistoryStore::create();
     expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(*store);
+}
+
+TEST_CASE(history_autocomplete_matches_decoded_address_text)
+{
+    auto store = WebView::HistoryStore::create();
+    expect_history_autocomplete_matches_decoded_address_text(*store);
 }
 
 TEST_CASE(history_favicon_updates_entry)
@@ -732,6 +853,24 @@ TEST_CASE(persisted_history_autocomplete_requires_three_characters_for_non_prefi
     auto store = create_persisted_store(*database);
 
     expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(*store);
+}
+
+TEST_CASE(persisted_history_autocomplete_matches_decoded_address_text)
+{
+    auto database_directory = ByteString::formatted(
+        "{}/ladybird-history-store-decoded-autocomplete-test-{}",
+        Core::StandardPaths::tempfile_directory(),
+        generate_random_uuid());
+    TRY_OR_FAIL(Core::Directory::create(database_directory, Core::Directory::CreateDirectories::Yes));
+
+    auto cleanup = ScopeGuard([&] {
+        MUST(FileSystem::remove(database_directory, FileSystem::RecursionMode::Allowed));
+    });
+
+    auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
+    auto store = create_persisted_store(*database);
+
+    expect_history_autocomplete_matches_decoded_address_text(*store);
 }
 
 TEST_CASE(persisted_history_autocomplete_entries_include_metadata)

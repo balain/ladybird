@@ -8,10 +8,13 @@
 
 #include <AK/ByteString.h>
 #include <AK/Noncopyable.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 
+class QString;
 struct wl_display;
 struct wl_event_queue;
 struct wl_interface;
@@ -19,8 +22,7 @@ struct wl_registry;
 
 namespace Ladybird {
 
-// The globals of the Wayland compositor that Qt is connected to. They are listed on an event queue of our own, as are
-// the objects bound from them, so that Qt's queue never sees their events.
+// The registry and the objects bound from it use their own event queue. Events on Qt's surfaces still go to Qt.
 class WaylandRegistry {
     AK_MAKE_NONCOPYABLE(WaylandRegistry);
     AK_MAKE_NONMOVABLE(WaylandRegistry);
@@ -30,11 +32,19 @@ public:
 
     // Off Wayland, there is no registry.
     static OwnPtr<WaylandRegistry> create();
+
+    enum class BindOutputs {
+        No,
+        Yes,
+    };
+    WaylandRegistry(wl_display*, BindOutputs);
     ~WaylandRegistry();
 
     // Null if the compositor lacks the global, or has only an older version of it.
     template<typename T>
     T* bind(wl_interface const& interface, u32 version) { return static_cast<T*>(bind_proxy(interface, version)); }
+
+    Optional<int> output_scale(QString const& screen_name);
 
     // Waits until the compositor has sent every event for our queue that it sends in response to what we asked so far.
     void roundtrip();
@@ -43,7 +53,9 @@ public:
     static void move_to_qt_queue(void* proxy);
 
 private:
-    explicit WaylandRegistry(wl_display*);
+    struct Output;
+    void bind_output(u32 name, u32 version);
+    void remove_output(u32 name);
 
     void* bind_proxy(wl_interface const&, u32 version);
 
@@ -58,6 +70,7 @@ private:
     wl_display* m_display_on_queue { nullptr };
     wl_registry* m_registry { nullptr };
     Vector<Global> m_globals;
+    Vector<NonnullOwnPtr<Output>> m_outputs;
 };
 
 }

@@ -11,7 +11,7 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
@@ -72,13 +72,6 @@ CSSPixelRect absolute_rect(Layout::Node const& node)
 {
     CSSPixelRect rect;
     Layout::RustFFI::layout_script_paintable_absolute_rect(node.document_host(), committed_row_slot(node), &rect);
-    return rect;
-}
-
-CSSPixelRect absolute_padding_box_rect(Layout::Node const& node)
-{
-    CSSPixelRect rect;
-    Layout::RustFFI::layout_script_paintable_absolute_padding_box_rect(node.document_host(), committed_row_slot(node), &rect);
     return rect;
 }
 
@@ -144,15 +137,6 @@ bool is_visible(Layout::Node const& node)
     return layout_node_is_visible(as<Layout::NodeWithStyle>(node));
 }
 
-bool visible_for_hit_testing(Layout::Node const& node)
-{
-    if (!has_committed_box(node))
-        return false;
-    if (auto dom_node = node.dom_node(); dom_node && dom_node->is_inert())
-        return false;
-    return as<Layout::NodeWithStyle>(node).pointer_events() != CSS::PointerEvents::None;
-}
-
 bool has_stacking_context(Layout::Node const& node)
 {
     auto row = committed_row(node);
@@ -171,11 +155,6 @@ bool is_navigable_container_viewport_paintable(Layout::Node const& node)
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::NavigableContainerViewport;
 }
 
-static bool is_inline_paintable(Layout::Node const& node)
-{
-    return has_committed_box(node) && Layout::RustFFI::layout_row_is_fragmented_inline(node.document_host(), Layout::Node::slot_id(&node));
-}
-
 static Compositing::ContextRef accumulated_visual_context(Layout::Node const& node)
 {
     auto row = committed_row(node);
@@ -188,29 +167,6 @@ Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const& node)
     if (!Layout::RustFFI::render_state_svg_geometry(node.document_host(), committed_row_slot(node), &geometry))
         return {};
     return geometry;
-}
-
-CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const& node, CSS::PropertyID property)
-{
-    VERIFY(property == CSS::PropertyID::GridTemplateColumns || property == CSS::PropertyID::GridTemplateRows);
-    auto* value = Layout::RustFFI::render_state_paintable_used_grid_tracks(node.document_host(), committed_row_slot(node), property == CSS::PropertyID::GridTemplateColumns);
-    if (!value)
-        return {};
-    return CSS::RustStyleValueHandle { static_cast<CSS::StyleValueFFI::StyleValueData const*>(value) };
-}
-
-static CSSPixelPoint mouse_event_origin(Layout::Node const& node)
-{
-    auto row = committed_row(node);
-    if (!row.has_value())
-        return {};
-    if (is_inline_paintable(node)) {
-        Layout::RustFFI::FfiOptionalCssPixelPoint result;
-        Layout::RustFFI::render_state_inline_paintable_first_piece_position(node.document_host(), committed_row_slot(node), &result);
-        if (result.has_value)
-            return { result.x, result.y };
-    }
-    return absolute_padding_box_rect(node).location();
 }
 
 static Optional<Layout::RustFFI::FfiCaretPosition> layout_caret_position(Layout::BegunRead const& read, DOM::Node const& node, size_t offset, TextAffinity affinity)
@@ -257,7 +213,7 @@ Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead co
     // The caret paints only while the cursor node is editable (or a mutable text control has focus), and the recorder
     // paints it only while the window has focus.
     bool cursor_is_editable = false;
-    if (auto const* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr()); text_control && text_control->text_control_to_html_element().is_mutable())
+    if (auto const* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr()); text_control && HTML::is_mutable(*text_control))
         cursor_is_editable = true;
     else
         cursor_is_editable = cursor_position->node()->is_editable_or_editing_host();
@@ -333,9 +289,9 @@ CSSPixelPoint point_to_local(Layout::Node const& node, CSSPixelPoint point, Layo
 // https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
 CSSPixelPoint mouse_event_offset(Layout::Node const& node, CSSPixelPoint viewport_position)
 {
-    // The position where the event occurred, ignoring the transforms that apply to the element and its ancestors,
-    // relative to the origin of the padding edge of the target node.
-    return point_to_local(node, viewport_position, Layout::RustFFI::ViewportSpace::LayoutViewport) - mouse_event_origin(node);
+    CSSPixelPoint offset;
+    Layout::RustFFI::render_state_mouse_event_offset(node.document_host(), committed_row_slot(node), viewport_mapping(node.document()), viewport_position, &offset);
+    return offset;
 }
 
 Optional<String> grid_layout_json(Layout::Node const& node, UniqueNodeID container_node_id)

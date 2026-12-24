@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
+    ladybird_build_support::link_ak_for_tests();
 
     // NB: Only LibFetch's copy of the crate, which C++ calls, has the C++ interface.
     if env::var_os("CARGO_FEATURE_CPP").is_none() {
@@ -21,7 +22,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (config, sources, header) in [
         (
             "cpp_cbindgen.toml",
-            ["src/cpp.rs", "src/ffi.rs", "src/memory_cache.rs"].as_slice(),
+            [
+                "src/cpp.rs",
+                "src/ffi.rs",
+                "src/memory_cache.rs",
+                "src/infrastructure/http/request.rs",
+                "src/content_security_policy/directives.rs",
+            ]
+            .as_slice(),
             "RustFFI.h",
         ),
         (

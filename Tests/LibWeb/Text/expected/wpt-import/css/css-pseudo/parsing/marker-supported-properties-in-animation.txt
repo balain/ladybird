@@ -2,8 +2,8 @@ Harness status: OK
 
 Found 96 tests
 
-74 Pass
-22 Fail
+82 Pass
+14 Fail
 Pass	Animation of font in ::marker
 Pass	Animation of font-family in ::marker
 Pass	Animation of font-feature-settings in ::marker
@@ -26,7 +26,7 @@ Pass	Animation of font-weight in ::marker
 Pass	Animation of line-height in ::marker
 Pass	Animation of white-space in ::marker
 Pass	Animation of color in ::marker
-Fail	Animation of text-combine-upright in ::marker
+Pass	Animation of text-combine-upright in ::marker
 Pass	Animation of unicode-bidi in ::marker
 Pass	Animation of direction in ::marker
 Pass	Animation of content in ::marker
@@ -39,10 +39,10 @@ Pass	Animation of text-transform in ::marker
 Pass	Animation of word-break in ::marker
 Pass	Animation of word-spacing in ::marker
 Pass	Animation of text-decoration-skip-ink in ::marker
-Fail	Animation of text-emphasis in ::marker
-Fail	Animation of text-emphasis-color in ::marker
+Pass	Animation of text-emphasis in ::marker
+Pass	Animation of text-emphasis-color in ::marker
 Pass	Animation of text-emphasis-position in ::marker
-Fail	Animation of text-emphasis-style in ::marker
+Pass	Animation of text-emphasis-style in ::marker
 Pass	Animation of text-shadow in ::marker
 Pass	Animation of cursor in ::marker
 Fail	Animation of display in ::marker
@@ -74,7 +74,7 @@ Pass	Transition of font-weight in ::marker
 Pass	Transition of line-height in ::marker
 Pass	Transition of white-space in ::marker
 Pass	Transition of color in ::marker
-Fail	Transition of text-combine-upright in ::marker
+Pass	Transition of text-combine-upright in ::marker
 Pass	Transition of unicode-bidi in ::marker
 Pass	Transition of direction in ::marker
 Pass	Transition of content in ::marker
@@ -87,10 +87,10 @@ Pass	Transition of text-transform in ::marker
 Pass	Transition of word-break in ::marker
 Pass	Transition of word-spacing in ::marker
 Pass	Transition of text-decoration-skip-ink in ::marker
-Fail	Transition of text-emphasis in ::marker
-Fail	Transition of text-emphasis-color in ::marker
+Pass	Transition of text-emphasis in ::marker
+Pass	Transition of text-emphasis-color in ::marker
 Pass	Transition of text-emphasis-position in ::marker
-Fail	Transition of text-emphasis-style in ::marker
+Pass	Transition of text-emphasis-style in ::marker
 Pass	Transition of text-shadow in ::marker
 Pass	Transition of cursor in ::marker
 Fail	Transition of display in ::marker

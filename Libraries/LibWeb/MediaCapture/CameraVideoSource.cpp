@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibMediaCodecs/I420Picture.h>
 #include <LibWeb/MediaCapture/CameraVideoSource.h>
+#include <LibWeb/MediaClient/RemoteLivePictureSource.h>
 #include <LibWeb/Page/Page.h>
 
 namespace Web::MediaCapture {
@@ -20,10 +20,7 @@ CameraVideoSource::~CameraVideoSource() = default;
 
 void CameraVideoSource::open(Page& page, ByteString const& device_id, Camera::StreamRequest request, Function<void(ErrorOr<void>)> on_opened)
 {
-    // NB: The stream is this source's alone, so its pictures stop coming before the source is gone.
-    auto promise = page.client().create_camera_capture_stream(device_id, request, [this](Camera::Frame const& frame) {
-        deliver_frame(frame);
-    });
+    auto promise = page.client().create_camera_capture_stream(device_id, request);
 
     struct Opening : public RefCounted<Opening> {
         Function<void(ErrorOr<void>)> on_opened;
@@ -43,23 +40,23 @@ void CameraVideoSource::open(Page& page, ByteString const& device_id, Camera::St
     });
 }
 
-void CameraVideoSource::deliver_frame(Camera::Frame const& frame)
+Optional<Gfx::IntSize> CameraVideoSource::picture_size() const
 {
-    if (!has_tracks())
-        return;
-    auto picture = Media::I420Picture::create(frame.width, frame.height);
-    if (picture.is_error())
+    if (!m_stream)
+        return {};
+    return Gfx::IntSize { static_cast<int>(width()), static_cast<int>(height()) };
+}
+
+void CameraVideoSource::did_create_remote_source(MediaClient::RemoteLivePictureSource& source)
+{
+    if (!m_stream)
         return;
 
-    // The frame is laid out as the picture is: the luma, then the two planes of chroma, with no padding.
-    auto y_size = picture.value()->y().size();
-    auto chroma_size = picture.value()->u().size();
-    if (frame.i420.size() < y_size + 2 * chroma_size)
-        return;
-    frame.i420.slice(0, y_size).copy_to(picture.value()->y());
-    frame.i420.slice(y_size, chroma_size).copy_to(picture.value()->u());
-    frame.i420.slice(y_size + chroma_size, chroma_size).copy_to(picture.value()->v());
-    deliver(picture.release_value(), frame.captured_at);
+    auto reader = source.create_feed();
+    if (reader.is_error())
+        dbgln("CameraVideoSource: Unable to connect the camera to the media server: {}", reader.error());
+    else
+        m_stream->attach_reader(reader.release_value());
 }
 
 void CameraVideoSource::camera_is_gone()

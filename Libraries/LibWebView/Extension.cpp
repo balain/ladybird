@@ -22,6 +22,7 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 #include <RustFFI.h>
@@ -106,6 +107,7 @@ void Extension::read_permission_state()
     auto info = FFI::web_extensions_extension_info(m_extension);
     m_has_side_panel_permission = info.has_side_panel_permission;
     m_uses_web_requests = info.uses_web_requests;
+    m_uses_request_rules = info.uses_request_rules;
     m_uses_web_navigation = info.uses_web_navigation;
     for (auto* bootstrap_json : { &m_api_bootstrap_json, &m_private_api_bootstrap_json }) {
         FFI::web_extensions_extension_api_bootstrap(m_extension, bytes_of(BROWSER_NAME ""sv), bytes_of(BROWSER_VERSION ""sv), bootstrap_json == &m_private_api_bootstrap_json, bootstrap_json, [](void* context, FFI::FfiBytes json) {
@@ -139,6 +141,8 @@ Optional<String> Extension::click_menu_item(StringView item_id_json, StringView 
             *static_cast<Optional<String>*>(context) = string_of(json);
         });
     }
+    if (info.has_value() && m_uses_request_rules)
+        ExtensionWebRequests::listeners_may_have_changed();
     return info;
 }
 
@@ -821,7 +825,6 @@ ErrorOr<ExtensionHistorySearch, String> Extension::history_search(StringView arg
         m_extension, bytes_of(arguments_json), now, &context,
         [](void* context, FFI::FfiBytes text, i64 start_time, i64 end_time, u32 max_results) {
             static_cast<Context*>(context)->search = ExtensionHistorySearch {
-                .id = 0,
                 .text = string_of(text),
                 .visited_since = UnixDateTime::from_milliseconds_since_epoch(start_time),
                 .visited_until = UnixDateTime::from_milliseconds_since_epoch(end_time),
@@ -1015,11 +1018,11 @@ void Extension::retain_documents(ReadonlySpan<Web::HTML::CrossProcessId> documen
     FFI::web_extensions_extension_retain_documents(m_extension, document_ids.data(), documents.size());
 }
 
-void Extension::for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const& request, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const& callback)
+bool Extension::for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const& request, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const& callback)
 {
     // NB: An extension that is unloaded has no listeners.
     if (!m_extension)
-        return;
+        return false;
     Vector<u64> document_ids;
     document_ids.ensure_capacity(documents.size() * 2);
     for (auto const& document : documents) {
@@ -1028,6 +1031,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
     }
     auto url = request.url.serialize().to_byte_string();
     auto document_url = request.document_url.has_value() ? request.document_url->serialize().to_byte_string() : ByteString {};
+    auto parent_document_url = request.parent_document_url.has_value() ? request.parent_document_url->serialize().to_byte_string() : ByteString {};
     auto redirect_url = request.redirect_url.has_value() ? request.redirect_url->serialize().to_byte_string() : ByteString {};
     auto headers_of = [](Vector<HTTP::Header> const& headers) {
         Vector<FFI::FfiHeader> ffi_headers;
@@ -1038,6 +1042,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
     };
     auto request_headers = headers_of(request.request_headers);
     auto response_headers = headers_of(request.response_headers);
+    auto challenge_headers = headers_of(request.challenge_headers.value_or({}));
     Vector<FFI::FfiBytes> request_body_form_data;
     if (request.request_body.has_value() && request.request_body->form_data.has_value()) {
         request_body_form_data.ensure_capacity(request.request_body->form_data->size());
@@ -1054,6 +1059,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .method = bytes_of(request.method),
         .resource_type = bytes_of(request.resource_type),
         .document_url = bytes_of(document_url),
+        .parent_document_url = bytes_of(parent_document_url),
         .request_headers = request_headers.data(),
         .request_header_count = request_headers.size(),
         .status_code = request.status_code.value_or(0),
@@ -1061,6 +1067,9 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .ip = bytes_of(request.ip),
         .response_headers = response_headers.data(),
         .response_header_count = response_headers.size(),
+        .has_challenge_headers = request.challenge_headers.has_value(),
+        .challenge_headers = challenge_headers.data(),
+        .challenge_header_count = challenge_headers.size(),
         .from_cache = request.from_cache,
         .tab_id = request.tab_id.has_value() ? static_cast<i64>(*request.tab_id) : -1,
         .window_id = window_id.has_value() ? static_cast<i64>(*window_id) : -1,
@@ -1077,7 +1086,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .request_body_error = bytes_of(request_body_error),
         .incognito = request.is_private,
     };
-    FFI::web_extensions_extension_web_request_recipients(m_extension, bytes_of(event_name), &ffi_request, document_ids.data(), documents.size(), const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, u64 namespace_id, u64 local_id, bool blocking, FFI::FfiBytes arguments_json) {
+    return FFI::web_extensions_extension_web_request_recipients(m_extension, bytes_of(event_name), &ffi_request, document_ids.data(), documents.size(), const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, u64 namespace_id, u64 local_id, bool blocking, FFI::FfiBytes arguments_json) {
         auto const& callback = *static_cast<Function<void(Web::HTML::CrossProcessId, bool, String)> const*>(context);
         callback({ .namespace_id = namespace_id, .local_id = local_id }, blocking, string_of(arguments_json));
     });
@@ -1149,6 +1158,51 @@ ExtensionAPIAnswer Extension::handle_web_navigation_frames_request(StringView fu
     return answer;
 }
 
+ExtensionBlockingResponse Extension::evaluate_request_rules(StringView event_name, ExtensionWebRequest const& request, Extension const* unloading)
+{
+    Vector<FFI::FfiExtension const*> extensions;
+    auto is_private = request.is_private ? IsPrivate::Yes : IsPrivate::No;
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (extension.ptr() != unloading && extension->m_extension && extension->m_uses_request_rules && extension->may_run_in(is_private))
+            extensions.append(extension->m_extension);
+    }
+    if (extensions.is_empty())
+        return {};
+
+    auto url = request.url.serialize().to_byte_string();
+    ByteString initiator;
+    if (request.document_origin.has_value())
+        initiator = request.document_origin->serialize().to_byte_string();
+    else if (request.document_url.has_value())
+        initiator = request.document_url->serialize().to_byte_string();
+    Vector<FFI::FfiHeader> headers;
+    if (event_name != "onBeforeRequest"sv) {
+        auto const& source = event_name == "onBeforeSendHeaders"sv ? request.request_headers : request.response_headers;
+        for (auto const& header : source)
+            headers.append({ .name = bytes_of(header.name), .value = bytes_of(header.value) });
+    }
+
+    ExtensionBlockingResponse result;
+    FFI::web_extensions_evaluate_rules(
+        extensions.data(), extensions.size(), bytes_of(event_name), bytes_of(url), bytes_of(request.method), bytes_of(request.resource_type), bytes_of(initiator),
+        request.tab_id.has_value() ? static_cast<i64>(*request.tab_id) : -1, headers.data(), headers.size(), &result,
+        [](void* context, FFI::FfiBytes name, FFI::FfiBytes value) {
+            auto& result = *static_cast<ExtensionBlockingResponse*>(context);
+            if (!result.headers.has_value())
+                result.headers.emplace();
+            result.headers->append({ string_view_of(name), string_view_of(value) });
+        },
+        [](void* context, bool cancel, FFI::FfiBytes redirect_url, bool has_headers) {
+            auto& result = *static_cast<ExtensionBlockingResponse*>(context);
+            result.cancel = cancel;
+            if (redirect_url.length)
+                result.redirect_url = URL::Parser::basic_parse(string_view_of(redirect_url));
+            if (has_headers && !result.headers.has_value())
+                result.headers.emplace();
+        });
+    return result;
+}
+
 ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const
 {
     // NB: The answer of a page of an extension that is unloaded changes nothing.
@@ -1206,6 +1260,19 @@ ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, St
     return move(context.response);
 }
 
+static FFI::FfiSharedScreen ffi_shared_screen(Optional<ScreenCapture::SurfaceKind> kind)
+{
+    if (!kind.has_value())
+        return FFI::FfiSharedScreen::None;
+    switch (*kind) {
+    case ScreenCapture::SurfaceKind::Monitor:
+        return FFI::FfiSharedScreen::Screen;
+    case ScreenCapture::SurfaceKind::Window:
+        return FFI::FfiSharedScreen::Window;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static FFI::FfiTab ffi_tab_of(ExtensionTab const& tab)
 {
     return {
@@ -1217,8 +1284,9 @@ static FFI::FfiTab ffi_tab_of(ExtensionTab const& tab)
         .pinned = tab.pinned,
         .audible = tab.audible,
         .muted = tab.muted,
-        .camera = tab.camera,
-        .microphone = tab.microphone,
+        .camera = tab.sharing_state.camera,
+        .microphone = tab.sharing_state.microphone,
+        .screen = ffi_shared_screen(tab.sharing_state.screen),
         .loading = tab.loading,
         .zoom = tab.zoom,
         .default_zoom = tab.default_zoom,
@@ -1508,7 +1576,8 @@ void Extension::grant_active_tab(ViewImplementation const& tab) const
     if (!m_extension || !ExtensionTabs::is_tab_of(*this, tab))
         return;
     auto url = tab.url().serialize();
-    (void)FFI::web_extensions_extension_grant_active_tab(m_extension, tab.view_id(), bytes_of(url));
+    if (FFI::web_extensions_extension_grant_active_tab(m_extension, tab.view_id(), bytes_of(url)) && m_uses_request_rules)
+        ExtensionWebRequests::listeners_may_have_changed();
 }
 
 void Extension::tab_did_change(u64 tab_id, Optional<URL::URL> const& url) const
@@ -1516,7 +1585,8 @@ void Extension::tab_did_change(u64 tab_id, Optional<URL::URL> const& url) const
     if (!m_extension)
         return;
     auto serialized_url = url.has_value() ? url->serialize() : String {};
-    FFI::web_extensions_extension_tab_did_change(m_extension, tab_id, bytes_of(serialized_url), !url.has_value());
+    if (FFI::web_extensions_extension_tab_did_change(m_extension, tab_id, bytes_of(serialized_url), !url.has_value()) && m_uses_request_rules)
+        ExtensionWebRequests::listeners_may_have_changed();
 }
 
 String const& Extension::api_bootstrap_json(IsPrivate is_private) const

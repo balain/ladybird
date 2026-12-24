@@ -460,6 +460,10 @@ fn scalar_doubles() {
         "fmov d0, d1" => |a| a.fmov(D0, D1);
         "fmov d0, x1" => |a| a.fmov_from_gpr(D0, X1);
         "fmov d0, xzr" => |a| a.fmov_from_gpr(D0, XZR);
+        "fmov s0, w1" => |a| a.fmov_single_from_gpr(D0, X1);
+        "fmov s31, w30" => |a| a.fmov_single_from_gpr(D31, X30);
+        "fmov w0, s1" => |a| a.fmov_single_to_gpr(X0, D1);
+        "fmov w30, s31" => |a| a.fmov_single_to_gpr(X30, D31);
         "fmov x0, d1" => |a| a.fmov_to_gpr(X0, D1);
         "fmov d0, #1.5" => |a| a.fmov_imm(D0, 1.5);
         "fmov d1, #-2.0" => |a| a.fmov_imm(D1, -2.0);
@@ -784,6 +788,16 @@ mod macro_assembler {
             "cmp w1, #0x1, lsl #0xc; cset w0, hi" => |m| m.compare32_imm_set(Condition::Above, X0, X1, 4096);
             "cmp w0, w1; csel w2, w3, w4, lt" => |m| m.select32(Condition::LessThan, X0, X1, X2, X3, X4);
             "ldr x16, 0x8; blr x16" => |m| m.call_absolute(0x1234_5678_9abc);
+            "frintz d0, d1" => |m| m.trunc_double(D0, D1);
+            "clz w0, w1" => |m| m.count_leading_zeros32(X0, X1);
+            "fcvt s0, d1; fcvt d0, s0" => |m| m.round_double_to_float(D0, D1);
+            "rev w0, w1" => |m| m.byte_swap32(X0, X1);
+            "rev w30, w30" => |m| m.byte_swap32(X30, X30);
+            "rev x0, x1" => |m| m.byte_swap64(X0, X1);
+            "rev x29, x2" => |m| m.byte_swap64(X29, X2);
+            "fmov s0, w1; fcvt d0, s0" => |m| m.move_float_bits_to_double(D0, X1);
+            "fcvt s31, d1; fmov w0, s31" => |m| m.move_double_as_float_bits(X0, D1);
+            "fcvt h0, d1; fcvt d0, h0" => |m| m.round_double_to_half(D0, D1);
             "fmov d0, #1.0" => |m| m.move_double_imm(D0, 1.0);
             "fmov d0, xzr" => |m| m.move_double_imm(D0, 0.0);
             "ldr d0, 0x8" => |m| m.move_double_imm(D0, -0.0);
@@ -802,6 +816,7 @@ mod macro_assembler {
         }
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
             "cbz w0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::Equal, X0, 0, l));
+            "mov w17, #0xfffa; cmp x17, x0, lsr #0x30; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_high16(Condition::NotEqual, X0, 0xfffa, X0, l));
             "cmn x0, #0x1; b.lt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::LessThan, X0, -1, l));
             "mov x17, #0x10000000000; cmp x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::Equal, X0, 1 << 40, l));
             "tbnz x0, #0x30, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, 1 << 48, l));
@@ -831,11 +846,14 @@ mod macro_assembler {
                 m.emit_prologue(&frame);
                 m.emit_epilogue(&frame);
             };
-            "stp x29, x30, [sp, #-0x10]!; mov x29, sp; mov x17, #0x10; movk x17, #0x1, lsl #0x10; sub sp, sp, x17; mov x17, #0x10; movk x17, #0x1, lsl #0x10; add sp, sp, x17; ldp x29, x30, [sp], #0x10" => |m| {
+            "stp x29, x30, [sp, #-0x10]!; mov x29, sp; mov x17, #0x10; movk x17, #0x1, lsl #0x10; sub x17, sp, x17; sub sp, sp, #0x1, lsl #0xc; cmp sp, x17; b.ls 0x28; ldr wzr, [sp]; b 0x14; mov sp, x17; ldr wzr, [sp]; mov x17, #0x10; movk x17, #0x1, lsl #0x10; add sp, sp, x17; ldp x29, x30, [sp], #0x10" => |m| {
                 let frame = MacroAssembler::frame(GprSet::EMPTY, FprSet::EMPTY, 0x10008);
                 m.emit_prologue(&frame);
                 m.emit_epilogue(&frame);
             };
+            "ldr wzr, [sp]; sub sp, sp, #0x7f0" => |m| m.allocate_stack(0x7f0);
+            "ldr wzr, [sp]; sub x17, sp, #0x800; mov sp, x17; ldr wzr, [sp]" => |m| m.allocate_stack(0x800);
+            "ldr wzr, [sp]; mov x17, #0x2010; sub x17, sp, x17; sub sp, sp, #0x1, lsl #0xc; ldr wzr, [sp]; sub sp, sp, #0x1, lsl #0xc; ldr wzr, [sp]; mov sp, x17; ldr wzr, [sp]" => |m| m.allocate_stack(0x2010);
         });
     }
 

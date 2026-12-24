@@ -8,9 +8,6 @@
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibIPC/File.h>
-#include <LibWeb/Bindings/DedicatedWorkerGlobalScope.h>
-#include <LibWeb/Bindings/MessageEvent.h>
-#include <LibWeb/Bindings/SharedWorkerGlobalScope.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -18,6 +15,7 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
@@ -26,6 +24,7 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
+#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerDebugConsoleClient.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -55,16 +54,16 @@ void WorkerHost::terminate()
 void WorkerHost::run_closing_steps()
 {
     // 16. Clear the worker global scope's map of active timers.
-    m_worker_global_scope->clear_map_of_active_timers();
+    Web::HTML::clear_map_of_active_timers(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // NB: The connection of an EventSource goes with the worker.
-    m_worker_global_scope->forcibly_close_all_event_sources();
+    Web::HTML::forcibly_close_all_event_sources(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // 17. Disentangle all the ports in the list of the worker's ports.
     Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // 18. Empty worker global scope's owner set.
-    m_worker_global_scope->owner_set().clear();
+    m_worker_global_scope->clear_owner_set();
 
     // AD-HOC: As a document does when it is destroyed, the worker leaves the owner sets of the workers it owns.
     m_inside_settings->release_owned_worker_agents();
@@ -138,7 +137,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
     // AD-HOC: We need to do this slightly out of order compared to the spec. We initialize
     //         web interfaces as part of step 7, which checks SecureContext for interface
     //         exposure which itself requires owner set to be populated.
-    worker_global_scope->owner_set().append(owner);
+    worker_global_scope->append_to_owner_set(owner);
 
     // 7. Set up a worker environment settings object with realm execution context, outside settings, and
     //    unsafeWorkerCreationTime, and let inside settings be the result.
@@ -158,18 +157,16 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
 
     // 10. If is shared is true, then:
     if (is_shared) {
-        auto& shared_global_scope = static_cast<Web::HTML::SharedWorkerGlobalScope&>(*worker_global_scope);
-        // 1. Set worker global scope's constructor origin to outside settings's origin.
-        shared_global_scope.set_constructor_origin(outside_settings->settings.origin);
-
+        // 1. Set worker global scope's constructor storage key to the result of running obtain a storage key for
+        //    non-storage purposes given outside settings.
         // 2. Set worker global scope's constructor URL to url.
-        shared_global_scope.set_constructor_url(m_url);
+        // NB: The Hub holds them, as it finds the global that a SharedWorker constructor obtains.
 
         // 3. Set worker global scope's type to options["type"].
-        shared_global_scope.set_type(m_type);
+        worker_global_scope->set_type(m_type);
 
         // 4. Set worker global scope's credentials to options["credentials"].
-        shared_global_scope.set_credentials(static_cast<Web::Fetch::Infrastructure::Request::CredentialsMode>(credentials));
+        // NB: The Hub holds them as well.
 
         // FIXME: 5. Set worker global scope's extended lifetime to options["extendedLifetime"].
     }
@@ -213,9 +210,10 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
 
             // 4. If the Run CSP initialization for a global object algorithm returns "Blocked" when executed upon
             //    worker global scope, set response to a network error. [CSP]
-            if (worker_global_scope->run_csp_initialization() == Web::ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
-                response = Web::Fetch::Infrastructure::ResponseView::network_error("Blocked by Content Security Policy"_string);
-            }
+            // AD-HOC: The only directive with an initialization algorithm is sandbox, whose algorithm blocks a worker when the
+            //         directive sets the sandboxed scripts or the sandboxed origin browsing context flag. No browser blocks a
+            //         worker that way, and WPT expects a worker under such a policy to run with its own origin, so this blocks
+            //         nothing. See https://github.com/w3c/webappsec-csp/issues/279.
 
             // 5. If worker global scope's embedder policy's value is compatible with cross-origin isolation and is
             //    shared is true, then set agent's agent cluster's cross-origin isolation mode to "logical" or
@@ -311,7 +309,9 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         //     true or the worker stops being a suspendable worker
 
         // 9. Set inside settings's execution ready flag.
+        // NB: The Hub needs the creation URL before the script runs, as it gives it to the workers that the script starts.
         inside_settings->execution_ready = true;
+        as<WebWorker::PageHost>(page->client()).did_set_execution_ready_flag(inside_settings->creation_url);
 
         // 10. If script is a classic script, then run the classic script script.
         //     Otherwise, it is a module script; run the module script script.
@@ -321,7 +321,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             as<Web::HTML::ModuleScript>(*script).run();
         protected_this->notify_script_ran();
 
-        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script(Web::HTML::is_secure_context(*inside_settings), inside_settings->creation_url);
+        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script();
 
         // FIXME: 11. Enable outside port's port message queue.
 
@@ -407,7 +407,7 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
     // 11.5.8. Append the relevant owner to add given outsideSettings to workerGlobalScope's owner set.
     if (should_append_owner == ShouldAppendOwner::Yes) {
         auto owner = relevant_owner_to_add(outside_settings);
-        m_worker_global_scope->owner_set().append(owner);
+        m_worker_global_scope->append_to_owner_set(owner);
     }
 }
 

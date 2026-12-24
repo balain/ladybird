@@ -8,16 +8,17 @@
 //! attribute states, https://html.spec.whatwg.org/multipage/input.html
 //!
 //! An input element keeps its value and its flags in the TextControlCore of html/text_control.rs, and what applies to
-//! it in each type attribute state is ladybird_input_type_facts, which C++ reads too. Its user interface, its selected
-//! files and its radio button group stay in C++, which the steps here reach through hooks::input_step() and
-//! hooks::input_string().
+//! it in each type attribute state is ladybird_input_type_facts, which C++ reads too.
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
-use crate::dom::element::{Element, as_element};
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
+use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
@@ -25,12 +26,12 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
-use crate::dom::hooks::InputString;
-use crate::dom::node::NodeCell;
+use crate::dom::hooks::FocusStep;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
+use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::editing::history::forget_steps_for;
 use crate::html::color_well;
@@ -39,15 +40,18 @@ use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
 use crate::html::date_time_fields;
+use crate::html::document_accessibility;
+use crate::html::file_input;
 use crate::html::form_controls::is_disabled_form_control;
+use crate::html::form_controls::non_negative_attribute;
 use crate::html::form_owner::form_owner;
 use crate::html::input;
 use crate::html::input::InputException;
+use crate::html::input_attributes::TYPE_KEYWORDS;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
 use crate::html::input_shadow_tree;
 use crate::html::microsyntaxes::parse_floating_point_number;
-use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
@@ -55,6 +59,7 @@ use crate::html::radio_button_group;
 use crate::html::text_control::INPUT_CHECKED;
 use crate::html::text_control::INPUT_DIRTY_CHECKEDNESS;
 use crate::html::text_control::INPUT_INDETERMINATE;
+use crate::html::text_control::INPUT_PICKER_IS_OPEN;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
@@ -64,8 +69,6 @@ use crate::html::text_control::set_value_was_last_changed_by_user_edit;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The number of type attribute states of an input element, see INPUT_TYPE_STATE_*.
 pub const INPUT_TYPE_STATE_COUNT: usize = 22;
@@ -268,9 +271,25 @@ pub(crate) fn facts(type_state: u8) -> u32 {
 
 pub(crate) fn supports_a_picker(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
     let facts = facts(type_state(input));
-    facts & INPUT_FACT_SUPPORTS_A_PICKER != 0
-        || (facts & INPUT_FACT_DATA_LIST_SUGGESTIONS != 0
-            && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("list")))
+    facts & INPUT_FACT_SUPPORTS_A_PICKER != 0 || supports_data_list_suggestions(main_thread, input)
+}
+
+pub(crate) fn supports_data_list_suggestions(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    facts(type_state(input)) & INPUT_FACT_DATA_LIST_SUGGESTIONS != 0
+        && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("list"))
+}
+
+/// Whether the picker or the drop-down box of `input` is open.
+pub(crate) fn is_open(input: NodeRef) -> bool {
+    text_control_core(&input).has(INPUT_PICKER_IS_OPEN)
+}
+
+pub(crate) fn set_is_open(input: NodeRef, open: bool) {
+    if open == is_open(input) {
+        return;
+    }
+    text_control_core(&input).set(INPUT_PICKER_IS_OPEN, open);
+    record_element_state_changed(input, FfiStateFact::Open, open);
 }
 
 /// The value of the value content attribute of `input` in no namespace, or the empty string where it has none.
@@ -317,7 +336,12 @@ pub(crate) fn value(main_thread: &mut MainThread<'_>, input: NodeRef) -> ak::Utf
     if facts & INPUT_FACT_VALUE_MODE_FILENAME != 0 {
         // On getting, return the string "C:\fakepath\" followed by the name of the first file in the list of selected
         // files, if any, or the empty string if the list is empty.
-        return hooks::input_string(main_thread, input, InputString::Filename);
+        let Some(file_name) = file_input::first_selected_file_name(input) else {
+            return ak::Utf16String::default();
+        };
+        let mut value: Vec<u16> = r"C:\fakepath\".encode_utf16().collect();
+        value.extend_from_slice(&file_name.to_utf16());
+        return ak::Utf16String::from_utf16(&value);
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value-default
@@ -429,12 +453,27 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
     input_shadow_tree::update_text_input_decorations(main_thread, input);
 }
 
+enum ValueSetter {
+    Internal,
+    Binding,
+}
+
 /// Sets the value of `input` to `value`, as the setter of its value IDL attribute does.
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
 pub(crate) fn set_value(
     main_thread: &mut MainThread<'_>,
     input: NodeRef,
     value: ak::Utf16String,
+) -> Result<(), InputException> {
+    set_value_impl(main_thread, input, value, ValueSetter::Internal)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+fn set_value_impl(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: ak::Utf16String,
+    setter: ValueSetter,
 ) -> Result<(), InputException> {
     let facts = facts(type_state(input));
 
@@ -460,6 +499,10 @@ pub(crate) fn set_value(
         // NB: The cursor moves as the new value shows, see html/input_shadow_tree.rs.
         let changed = core.value != old_value;
         drop(old_value);
+        // INTEROP: Browsers forget the undo history of a text control when a script changes its value.
+        if changed && matches!(setter, ValueSetter::Binding) {
+            forget_steps_for(main_thread, input);
+        }
         if !changed && date_time_fields::has_fields(input) {
             // NB: Setting the value replaces what the user typed into the date and time fields, even when the value
             //     stays the same, as it does for fields that do not yet make a value.
@@ -481,7 +524,7 @@ pub(crate) fn set_value(
                 "Setting value of input type file to non-empty string",
             ));
         }
-        hooks::input_step(main_thread, input, InputStep::ClearSelectedFiles, false);
+        file_input::clear_selected_files(input);
         input_shadow_tree::update_file_input_shadow_tree(main_thread, input);
         return Ok(());
     }
@@ -490,7 +533,14 @@ pub(crate) fn set_value(
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value-default-on
     // On setting, set the value of the element's value content attribute to the new value.
     let local_name = ak::fly_string!("value");
-    crate::dom::attributes::set_an_attribute_value(main_thread, input, local_name.raw_identity(), value, 0, 0);
+    crate::dom::attributes::set_an_attribute_value(
+        main_thread,
+        input,
+        BorrowedString::of(&local_name),
+        value,
+        None,
+        None,
+    );
     Ok(())
 }
 
@@ -501,9 +551,7 @@ pub(crate) fn set_value_binding(
     input: NodeRef,
     value: ak::Utf16String,
 ) -> Result<(), InputException> {
-    // INTEROP: Browsers forget the undo history of a text control when a script sets its value.
-    forget_steps_for(main_thread, input);
-    set_value(main_thread, input, value)
+    set_value_impl(main_thread, input, value, ValueSetter::Binding)
 }
 
 /// Sets the checkedness of `input` to that of its checked content attribute, and its dirty checkedness flag back to
@@ -536,12 +584,7 @@ fn set_checkedness_of_new_input(main_thread: &mut MainThread<'_>, input: NodeRef
         return;
     }
     core.set(INPUT_CHECKED, has_checked_attribute);
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::CheckednessOfNewElementChanged,
-        has_checked_attribute,
-    );
+    document_accessibility::invalidate_node(main_thread, input);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#the-input-element:concept-form-reset-control
@@ -615,7 +658,7 @@ fn reset_algorithm_of(main_thread: &mut MainThread<'_>, input: NodeRef, reset_in
 
     // empty the list of selected files,
     if !without_user_interface {
-        hooks::input_step(main_thread, input, InputStep::EmptySelectedFiles, false);
+        file_input::empty_selected_files(input);
     }
 
     // and then invoke the value sanitization algorithm, if the type attribute's current state defines one.
@@ -657,7 +700,7 @@ pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, input: NodeRef) 
     reset_checkedness(main_thread, input);
 
     // empty the list of selected files,
-    hooks::input_step(main_thread, input, InputStep::EmptySelectedFiles, false);
+    file_input::empty_selected_files(input);
 
     // and then invoke the value sanitization algorithm iff the type attribute's current state defines one.
     let sanitized_value = sanitize_value(main_thread, input, core.value());
@@ -723,15 +766,6 @@ pub(crate) fn optional_value(main_thread: &MainThread<'_>, input: NodeRef) -> Op
     attribute(as_element(main_thread, input), ak::fly_string_raw!("value")).map(StringField::to_utf16_string)
 }
 
-/// The value of the attribute of `element` whose name is `name`, limited to only non-negative numbers, or -1 where it
-/// has none.
-pub(crate) fn non_negative_attribute(element: Element<'_>, name: usize) -> i64 {
-    attribute(element, name)
-        .and_then(|value| parse_non_negative_integer_units(value.units()))
-        .filter(|&value| value <= 2147483647)
-        .map_or(-1, i64::from)
-}
-
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
 pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u32) -> bool {
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element:concept-fe-mutable-3
@@ -744,6 +778,13 @@ pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u3
             && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("readonly")))
 }
 
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+    type_state(input) != INPUT_TYPE_STATE_HIDDEN
+        && !is_disabled_form_control(main_thread, input)
+        && hooks::focus_step(main_thread, input, FocusStep::MeetsFocusableAreaRenderingRequirements).0
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#file-upload-state-(type%3Dfile)%3Asuffering-from-being-missing
 /// Whether `input`, in the File Upload state, is suffering from being missing.
 pub(crate) fn file_upload_suffering_from_being_missing(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
@@ -751,7 +792,7 @@ pub(crate) fn file_upload_suffering_from_being_missing(main_thread: &mut MainThr
     // missing.
     type_state(input) == INPUT_TYPE_STATE_FILE_UPLOAD
         && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("required"))
-        && hooks::selected_file_count(main_thread, input) == 0
+        && file_input::selected_file_count(input) == 0
 }
 
 /// What `input` is suffering from among being missing, being too long and being too short, as the VALIDITY_* bits of
@@ -824,31 +865,14 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
     flags
 }
 
-/// The value of `input`, an input element, as the value IDL attribute returns it, which passes to the caller as a raw
-/// reference, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value(input: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
-    value(&mut main_thread, input).into_raw()
+/// The keyword of the type attribute state of `input`.
+pub(crate) fn type_keyword(input: NodeRef) -> ak::Utf16FlyString {
+    ak::Utf16FlyString::from_utf8(TYPE_KEYWORDS[usize::from(type_state(input))])
 }
 
-/// Sets the value of `input`, an input element, to the string whose raw reference `value` passes in, as the setter of
-/// the value IDL attribute does but for forgetting the undo history, for C++. Answers false where that throws an
-/// "InvalidStateError" DOMException, as setting a non-empty value in the filename mode does.
-///
-/// # Safety
-///
-/// The element must be live, `value` must be a raw reference to a string, and the call must be made on the main thread.
+/// See [`type_keyword`], whose string passes to the caller as a raw reference, for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_set_value(input: &NodeCell, value: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
-    // SAFETY: The caller passes one reference to the string.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
-    set_value(&mut main_thread, input, value).is_ok()
+pub extern "C" fn rust_html_input_type_keyword(input: EntryNode<'_>) -> usize {
+    let (_, input) = input.enter();
+    type_keyword(input).into_raw()
 }

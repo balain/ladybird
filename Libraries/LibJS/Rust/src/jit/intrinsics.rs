@@ -18,6 +18,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
+use crate::runtime::array_prototype::has_unobservable_element_writes;
 use crate::runtime::completion::Must;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
@@ -67,11 +68,8 @@ pub unsafe extern "C" fn libjs_jit_array_splice(
     };
     let realm = vm.current_realm().expect("JIT code runs in a realm");
     if array.realm() != realm
-        || !array.is_simple_packed_array()
-        || !array.extensible()
-        || !array.length_is_writable()
+        || !has_unobservable_element_writes(&array)
         || array.shape().property_count() != 0
-        || !array.default_prototype_chain_intact()
         || !realm_watchpoints::array_species_is_unchanged(vm, realm)
     {
         return Value::EMPTY.0;
@@ -98,7 +96,7 @@ pub unsafe extern "C" fn libjs_jit_array_splice(
     // SAFETY: The caller keeps these values on its native stack, which GC
     // scans while allocating the result. Element storage growth does not collect.
     let items = unsafe { ak::slice_from_raw_parts(items, item_count as usize) };
-    array.splice_packed_indexed_elements(start, delete_count, items);
+    array.splice_packed_indexed_elements(start, delete_count, items.iter().copied());
     Value::from_object(removed).0
 }
 
@@ -213,15 +211,22 @@ pub extern "C" fn libjs_jit_has_own_property(vm: &Vm, object: u64, key: u64) -> 
     if !object.is_object() || !has_ordinary_lookups(object.as_object()) {
         return Value::EMPTY.0;
     }
-    if let Some(name) = fly_string_key(key)
-        && let Some(result) = has_own_string_property(vm, object.as_object(), &name)
-    {
-        return Value::from_bool(result).0;
-    }
-    let Some(key) = string_or_symbol_key(vm, key) else {
-        return Value::EMPTY.0;
-    };
     let object = object.as_object();
+    let key = if key.is_int32() && key.as_i32() >= 0 {
+        PropertyKey::from(key.as_i32().cast_unsigned())
+    } else {
+        // NB: Objects with other own string-keyed properties, like the length of arrays, need no fly string.
+        if object.own_string_keyed_properties_are_in_shape()
+            && let Some(name) = fly_string_key(key)
+            && let Some(result) = has_own_string_property(vm, object, &name)
+        {
+            return Value::from_bool(result).0;
+        }
+        let Some(key) = string_or_symbol_key(vm, key) else {
+            return Value::EMPTY.0;
+        };
+        key
+    };
     if has_lazy_function_property(object, &key) {
         return Value::TRUE.0;
     }

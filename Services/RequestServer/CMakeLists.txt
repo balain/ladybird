@@ -11,8 +11,7 @@ if (REQUESTSERVER_WIRE_DEBUG)
 endif()
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service
-    FEATURES ${REQUESTSERVER_SERVICE_FEATURES}
-    ENVIRONMENT "PYTHON=${Python3_EXECUTABLE}")
+    FEATURES ${REQUESTSERVER_SERVICE_FEATURES})
 # The crate calls into the C++ that the URL parser of liburl_rust leans on.
 target_link_libraries(requestserver_service INTERFACE LibURL LibUnicode LibRegex CURL::libcurl)
 if (CMAKE_VERSION VERSION_GREATER_EQUAL 4.3.1)
@@ -26,12 +25,14 @@ if (APPLE)
     target_link_libraries(requestserver_service INTERFACE "-framework CoreFoundation" "-framework Security")
 endif()
 
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service
-    ENVIRONMENT "PYTHON=${Python3_EXECUTABLE}")
+# The service's tests run it whole, which they need the shared libraries of the build for.
+if (RUST_TESTS_CAN_LINK_CXX_LIBRARIES)
+    test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service FEATURES test-support)
+endif()
 # The unit tests run the whole service, and so link what the executable does.
-add_dependencies(requestserver_service-test AK LibUnicode LibURL)
+add_rust_test_dependencies(requestserver_service AK LibUnicode LibURL)
 
-add_executable(RequestServer main.cpp)
+add_executable(RequestServer main.cpp ThirdPartyAllocator.cpp)
 if (LINUX)
     target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp)
 elseif (APPLE)
@@ -39,7 +40,7 @@ elseif (APPLE)
 endif()
 target_include_directories(RequestServer PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_link_libraries(RequestServer PRIVATE LibCore LibMain LibSandbox requestserver_service CURL::libcurl OpenSSL::Crypto OpenSSL::SSL mimalloc)
+target_link_libraries(RequestServer PRIVATE LibCore LibMain LibSandbox requestserver_service CURL::libcurl OpenSSL::Crypto OpenSSL::SSL)
 
 if (WIN32)
     ladybird_windows_bin(RequestServer CONSOLE)

@@ -7,20 +7,18 @@
 //! The edits that the user makes to the value of a text control, an input or textarea element: inserting text and
 //! deleting it, as typing, pasting, cutting and the input method do, and as execCommand() does in a focused text
 //! control. Each edit is recorded on the editing history of the document, see editing/history.rs, so the user can undo
-//! it. C++ runs what the edit does to the page beyond the element and its input event: the style, the spellchecker and
-//! the writing suggestions, and the cursor, see hooks::text_control_will_fire_user_edit_input_event() and
-//! hooks::text_control_did_fire_user_edit_input_event().
+//! it.
 //!
 //! The moves of the selection end of a text control that the user makes with the keyboard and the mouse live here too.
 
 use crate::css::css_pixels::CssPixels;
 use crate::dom::bindings::OnMainThreadByContract;
+use crate::dom::character_data::word_segmenter;
 use crate::dom::cssom_view::{self, LayoutMetric, ScrollBox, host_of};
 use crate::dom::dispatch;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
 use crate::dom::hooks::TextControlStep;
-use crate::dom::hooks::TextSegmenterGranularity;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
 use crate::dom::node_ref::NodeRef;
@@ -28,13 +26,17 @@ use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
 use crate::editing::command_table::EditingCommand;
 use crate::editing::deletion::backspace_start;
+use crate::editing::document_editing::{
+    EDITING_SERVICE_SPELL_CHECKING, EDITING_SERVICE_WRITING_SUGGESTIONS, did_user_edit,
+};
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history;
 use crate::editing::history::UndoStepCategory;
 use crate::html::autocomplete::credential_type_is_webauthn;
+use crate::html::data_list_suggestions::show_data_list_suggestions;
+use crate::html::html_text_area_element;
 use crate::html::input_shadow_tree;
 use crate::html::key_input::{InputEventsTarget, InputEventsTargetMovement};
-use crate::html::text_area;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
 use crate::html::text_control::SELECTION_DIRECTION_BACKWARD;
 use crate::html::text_control::SELECTION_DIRECTION_FORWARD;
@@ -46,11 +48,12 @@ use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE;
 use crate::html::text_control::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS;
 use crate::html::text_control::relevant_value;
+use crate::html::text_control::reveal_cursor_after_edit;
+use crate::html::text_control::selection_was_changed;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
 use crate::painting::ffi::{TextCaretMovement, text_caret_move};
-use crate::selection::caret_navigation::CachedSegmenter;
 use crate::selection::caret_navigation::SelectionAlteration;
 use crate::selection::caret_navigation::SelectionGranularity;
 use crate::selection::caret_navigation::grapheme_boundary;
@@ -58,8 +61,6 @@ use crate::selection::caret_navigation::move_caret_for_editing;
 use crate::selection::caret_navigation::should_continue_beyond_word;
 use crate::selection::caret_navigation::{SelectionDirection, text_location_after_character_step};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The text node that shows the value of `control`, which an input element that makes it only when it is needed makes
 /// here.
@@ -91,43 +92,27 @@ pub(crate) fn user_interacted_with_web_authentication_field(main_thread: &mut Ma
     if !credential_type_is_webauthn(main_thread, control) {
         return;
     }
-    hooks::text_control_step(
-        main_thread,
-        control,
-        TextControlStep::DidFocusWebAuthenticationField,
-        false,
-        SelectionSource::Ui,
-    );
+    hooks::text_control_step(main_thread, control, TextControlStep::DidFocusWebAuthenticationField);
 }
 
-/// Notes that `control`, an input or textarea element, got the focus, which the user gave with the pointer or the
-/// keyboard where `given_by_user` holds, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_web_authentication_field_received_focus(control: &NodeCell, given_by_user: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
+/// Notes that `control` got the focus, and whether the user gave it with the pointer or the keyboard.
+pub(crate) fn web_authentication_field_received_focus(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    given_by_user: bool,
+) {
     text_control_core(&control).set(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, false);
-    // NB: Only on focus that the user gave with the pointer or the keyboard. A page can focus a control in many ways
-    //     without the user, such as with autofocus, with a fragment or with the activation of a label.
+    // NB: A page can focus a control without the user, such as with autofocus.
     if given_by_user {
-        user_interacted_with_web_authentication_field(&mut main_thread, control);
+        user_interacted_with_web_authentication_field(main_thread, control);
     }
 }
 
 /// Notes that a request with conditional mediation started while `control`, an input or textarea element, has the
 /// focus, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_conditional_web_authentication_request_started(control: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
+pub extern "C" fn rust_html_conditional_web_authentication_request_started(control: EntryNode<'_>) {
+    let (mut main_thread, control) = control.enter();
     // NB: A page can start its request when the user is already in the control, such as from the focus event. The
     //     browser process heard of the focus before it had a request to offer credentials for, so it hears again.
     if text_control_core(&control).has(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS) {
@@ -267,9 +252,7 @@ pub(crate) fn deletion_target_range(
         } else if is_input_type(ak::fly_string_raw!("deleteContentForward")) {
             end = grapheme_boundary(main_thread, text, end, true).unwrap_or(end);
         } else if is_input_type(ak::fly_string_raw!("deleteWordBackward")) {
-            let segmenter = hooks::cached_text_segmenter(main_thread, text, TextSegmenterGranularity::Word);
-            // SAFETY: The segmenter is the one the text node keeps, which is live.
-            let segmenter = unsafe { CachedSegmenter::new(segmenter, main_thread) };
+            let segmenter = word_segmenter(main_thread, text);
             let data = text.read(main_thread).data();
             while let Some(boundary) = segmenter.previous_boundary(start, false) {
                 let word = units_slice(data.units(), boundary, start);
@@ -279,9 +262,7 @@ pub(crate) fn deletion_target_range(
                 }
             }
         } else if is_input_type(ak::fly_string_raw!("deleteWordForward")) {
-            let segmenter = hooks::cached_text_segmenter(main_thread, text, TextSegmenterGranularity::Word);
-            // SAFETY: The segmenter is the one the text node keeps, which is live.
-            let segmenter = unsafe { CachedSegmenter::new(segmenter, main_thread) };
+            let segmenter = word_segmenter(main_thread, text);
             let data = text.read(main_thread).data();
             while let Some(boundary) = segmenter.next_boundary(end, false) {
                 let word = units_slice(data.units(), end, boundary);
@@ -395,17 +376,14 @@ fn did_edit_text_node(
     let core = text_control_core(&control);
     if control.class_id() == NodeClassId::HTMLTextAreaElement {
         let data = text_node.read(main_thread).data().to_utf16_string();
-        text_area::set_raw_value_to_edited_data(main_thread, control, data);
-        text_area::record_user_edit(control, previous_value);
+        html_text_area_element::set_raw_value_to_edited_data(main_thread, control, data);
+        html_text_area_element::record_user_edit(control, previous_value);
 
         // A textarea element's dirty value flag must be set to true whenever the user interacts with the control in a way that changes the raw value.
         core.set(TEXT_CONTROL_DIRTY_VALUE, true);
-        if text_area::api_value(control) != *previous_value {
+        if html_text_area_element::api_value(control) != *previous_value {
             set_value_was_last_changed_by_user_edit(main_thread, control, true);
         }
-
-        // AD-HOC: Editing the value may change which validity pseudo-classes match.
-        // NB: The hook restyles the element.
 
         // Any time the user causes the element's raw value to change, the user agent must queue an element task on the
         // user interaction task source given the textarea element to fire an event named input at the textarea
@@ -419,15 +397,41 @@ fn did_edit_text_node(
         core.set(INPUT_HAS_UNCOMMITTED_CHANGES, true);
         // NB: The input event fires below.
     }
-    hooks::text_control_will_fire_user_edit_input_event(main_thread, control, data_changed);
+    will_fire_user_edit_input_event(main_thread, control, data_changed);
     // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
     // INTEROP: HTML queues this event, but other browsers dispatch it synchronously. Controlled form controls rely on
     //          observing each edit before rendering can restore an older value.
     dispatch::fire_input_event(main_thread, control, input_type.raw_identity(), data);
     if control.class_id() == NodeClassId::HTMLTextAreaElement {
-        text_area::update_placeholder_visibility(main_thread, control);
+        html_text_area_element::update_placeholder_visibility(main_thread, control);
     }
-    hooks::text_control_did_fire_user_edit_input_event(main_thread, control);
+    did_fire_user_edit_input_event(main_thread, control);
+}
+
+/// Runs the steps of a user edit of the text control `control`, which changed the data of its text node where
+/// `data_changed` says so, that come before its input event fires.
+pub(crate) fn will_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: NodeRef, data_changed: bool) {
+    if data_changed {
+        hooks::did_make_user_edit(main_thread, control.document());
+    }
+
+    // AD-HOC: Editing the value may change which validity pseudo-classes match.
+    hooks::invalidate_style_after_validity_change(main_thread, control);
+}
+
+/// Finishes a user edit of the text control `control` after its input event fired.
+fn did_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: NodeRef) {
+    let document = control.document();
+    let services = hooks::editing_services(main_thread, document);
+    // OPTIMIZATION: Neither service does anything while the page can neither check spelling nor suggest text.
+    if services & (EDITING_SERVICE_SPELL_CHECKING | EDITING_SERVICE_WRITING_SUGGESTIONS) != 0 {
+        let tasks = did_user_edit(main_thread, document, control, services);
+        hooks::queue_user_edit_tasks(main_thread, document, tasks);
+    }
+    reveal_cursor_after_edit(main_thread, control);
+    if control.class_id() == NodeClassId::HTMLInputElement {
+        show_data_list_suggestions(main_thread, control);
+    }
 }
 
 /// Applies `command`, one that makes sense for plain text, with `value`, to the text control `control`, as
@@ -438,7 +442,7 @@ pub(crate) fn edit_text_control(
     command: EditingCommand,
     value: &ak::Utf16String,
 ) {
-    // NB: See the note at reveal_cursor_if_pending() in HTML/FormAssociatedElement.h.
+    // NB: See the note at reveal_cursor_if_pending() in html/text_control.rs.
     text_control_core(&control).set(TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDATE, true);
 
     match command {
@@ -555,9 +559,7 @@ fn move_cursor(
             loop {
                 let end = core.selection_end.get() as usize;
                 let boundary = {
-                    let segmenter = hooks::cached_text_segmenter(main_thread, text, TextSegmenterGranularity::Word);
-                    // SAFETY: The segmenter is the one the text node keeps, which is live.
-                    let segmenter = unsafe { CachedSegmenter::new(segmenter, main_thread) };
+                    let segmenter = word_segmenter(main_thread, text);
                     if forward {
                         segmenter.next_boundary(end, false)
                     } else {
@@ -599,13 +601,7 @@ fn move_cursor(
 
 /// Responds to a change of the selection of `control` that the user made.
 pub(crate) fn selection_was_changed_by_user(main_thread: &mut MainThread<'_>, control: NodeRef) {
-    hooks::text_control_step(
-        main_thread,
-        control,
-        TextControlStep::SelectionWasChangedBySource,
-        false,
-        SelectionSource::Ui,
-    );
+    selection_was_changed(main_thread, control, SelectionSource::Ui);
 }
 
 /// Moves the selection end of `control` as `movement` says, along the lines of its text as the layout has them, to at
@@ -620,7 +616,7 @@ fn move_cursor_on_lines(
     let Some(text) = text_node(&control) else {
         return;
     };
-    hooks::update_layout_for_caret_navigation(main_thread, text);
+    hooks::update_layout_if_needed_for_node(main_thread, text, hooks::LayoutRead::CaretGeometry);
     let core = text_control_core(&control);
     let moved = {
         let Some(host) = host_of(main_thread, text) else {
@@ -776,7 +772,7 @@ fn move_cursor_without_layout(
 /// `collapse` says so, as the user does.
 fn move_cursor_by_page(main_thread: &mut MainThread<'_>, control: NodeRef, forward: bool, collapse: bool) {
     hooks::with_temporary_execution_context(main_thread, control, |main_thread| {
-        hooks::update_layout_for_caret_navigation(main_thread, control);
+        hooks::update_layout_if_needed_for_node(main_thread, control, hooks::LayoutRead::CaretGeometry);
         let document = control.document();
         // SAFETY: The main thread token proves that this runs on the main thread.
         let cx = unsafe { OnMainThreadByContract::new() };

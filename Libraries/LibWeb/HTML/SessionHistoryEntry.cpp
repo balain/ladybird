@@ -21,31 +21,6 @@ static Utf16String generate_random_uuid_utf16()
     return Utf16String::from_ascii_without_validation(uuid.bytes());
 }
 
-static CrossProcessId generate_directive_state_id()
-{
-    auto uuid = Crypto::generate_random_uuid();
-    u64 namespace_id = 0;
-    u64 local_id = 0;
-    size_t digit_count = 0;
-    for (auto byte : uuid.bytes()) {
-        if (byte == '-')
-            continue;
-        auto const nibble = parse_ascii_hex_digit(byte);
-        if (digit_count < 16)
-            namespace_id = (namespace_id << 4) | nibble;
-        else
-            local_id = (local_id << 4) | nibble;
-        ++digit_count;
-    }
-    VERIFY(digit_count == 32);
-    return { namespace_id, local_id };
-}
-
-NonnullRefPtr<SessionHistoryEntry> SessionHistoryEntry::create()
-{
-    return create(DirectiveState::create(generate_directive_state_id()));
-}
-
 NonnullRefPtr<SessionHistoryEntry> SessionHistoryEntry::create(NonnullRefPtr<DirectiveState> directive_state)
 {
     return adopt_ref(*new SessionHistoryEntry(move(directive_state)));
@@ -64,11 +39,6 @@ UniqueNodeID SessionHistoryEntry::document_id() const
     auto id = m_document_state->document_id();
     VERIFY(id.has_value());
     return id.release_value();
-}
-
-SessionHistoryEntry::SessionHistoryEntry()
-    : SessionHistoryEntry(DirectiveState::create(generate_directive_state_id()))
-{
 }
 
 SessionHistoryEntry::SessionHistoryEntry(NonnullRefPtr<DirectiveState> directive_state)
@@ -185,23 +155,26 @@ SameDocumentNavigationEntry create_same_document_navigation_entry(SessionHistory
     };
 }
 
-void apply_session_history_entry_descriptor_from_ui_process(SessionHistoryEntry& entry, SessionHistoryEntryDescriptor& entry_descriptor)
+void apply_session_history_entry_descriptor_from_ui_process(SessionHistoryEntry& entry, SessionHistoryEntryDescriptor& entry_descriptor, RefPtr<SessionHistoryEntry> const& active_entry)
 {
     entry.set_url(move(entry_descriptor.url));
     entry.set_step(static_cast<int>(entry_descriptor.step));
     entry.set_classic_history_api_state(move(entry_descriptor.classic_history_api_state));
-    entry.set_navigation_api_state(move(entry_descriptor.navigation_api_state));
     entry.set_navigation_api_key(move(entry_descriptor.navigation_api_key));
     entry.set_navigation_api_id(move(entry_descriptor.navigation_api_id));
-    entry.set_scroll_restoration_mode(entry_descriptor.scroll_restoration_mode);
     entry.set_scroll_position_data(move(entry_descriptor.scroll_position_data));
-    if (entry.directive_state()->cross_process_id() == entry_descriptor.directive_state_id)
+    if (entry.directive_state()->optional_cross_process_id() == entry_descriptor.directive_state_id)
         entry.directive_state()->set_value(move(entry_descriptor.directive_state_value));
     else
         entry.set_directive_state(DirectiveState::create(entry_descriptor.directive_state_id, move(entry_descriptor.directive_state_value)));
+
+    if (&entry != active_entry.ptr()) {
+        entry.set_navigation_api_state(move(entry_descriptor.navigation_api_state));
+        entry.set_scroll_restoration_mode(entry_descriptor.scroll_restoration_mode);
+    }
 }
 
-void apply_session_history_document_state_descriptor_from_ui_process(DocumentState& document_state, SessionHistoryDocumentStateDescriptor const& document_state_descriptor)
+void apply_session_history_document_state_descriptor_from_ui_process(DocumentState& document_state, SessionHistoryDocumentStateDescriptor const& document_state_descriptor, RefPtr<SessionHistoryEntry> const& active_entry)
 {
     VERIFY(document_state.cross_process_id() == document_state_descriptor.id);
     document_state.set_history_policy_container(document_state_descriptor.history_policy_container);
@@ -216,7 +189,10 @@ void apply_session_history_document_state_descriptor_from_ui_process(DocumentSta
     document_state.set_reload_bypasses_cache(document_state_descriptor.reload_bypasses_cache);
     document_state.set_ever_populated(document_state_descriptor.ever_populated);
     document_state.set_user_agent_initiated(document_state_descriptor.user_agent_initiated);
-    document_state.set_navigable_target_name(document_state_descriptor.navigable_target_name);
+
+    // NB: Entries made by same-document navigations share the active entry's document state.
+    if (!active_entry || active_entry->document_state().ptr() != &document_state)
+        document_state.set_navigable_target_name(document_state_descriptor.navigable_target_name);
 }
 
 RefPtr<DocumentState> get_or_create_document_state_from_ui_process(SessionHistoryDocumentStateDescriptor const& document_state_descriptor, SessionHistoryEntryReconstructionState& reconstruction_state)
@@ -230,7 +206,7 @@ RefPtr<DocumentState> get_or_create_document_state_from_ui_process(SessionHistor
         reconstruction_state.document_states.set(document_state_descriptor.id, document_state);
     }
 
-    apply_session_history_document_state_descriptor_from_ui_process(*document_state, document_state_descriptor);
+    apply_session_history_document_state_descriptor_from_ui_process(*document_state, document_state_descriptor, reconstruction_state.active_entry);
     return document_state;
 }
 
@@ -241,7 +217,7 @@ NonnullRefPtr<SessionHistoryEntry> create_session_history_entry_from_ui_process(
     });
     directive_state->set_value(entry_descriptor.directive_state_value);
     auto entry = SessionHistoryEntry::create(directive_state);
-    apply_session_history_entry_descriptor_from_ui_process(*entry, entry_descriptor);
+    apply_session_history_entry_descriptor_from_ui_process(*entry, entry_descriptor, reconstruction_state.active_entry);
 
     auto document_state = get_or_create_document_state_from_ui_process(entry_descriptor.document_state, reconstruction_state);
     VERIFY(document_state);

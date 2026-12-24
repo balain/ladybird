@@ -11,6 +11,7 @@
 //! auto and hint popover lists of a document are in their rarer extras, see dom/rare_extras.rs. C++ keeps the focusing
 //! steps and the toggle events, which the algorithms here reach through hooks.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::OnceCell;
 
@@ -26,11 +27,11 @@ use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::hooks;
 use crate::dom::hooks::PopoverStep;
 use crate::dom::hooks::ToggleTaskTracker;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::flat_tree_ancestor_html_element;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -49,13 +50,10 @@ use crate::html::focus::FocusTrigger;
 use crate::html::focus::RequestedFocusVisibility;
 use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the popover attribute.
-const POPOVER: usize = ak::fly_string_raw!("popover");
+const POPOVER: BorrowedString<'static> = BorrowedString::constant("popover");
 
 /// A state of the popover attribute other than the No Popover state.
 /// https://html.spec.whatwg.org/multipage/popover.html#attr-popover
@@ -81,10 +79,10 @@ impl PopoverAttributeState {
 /// is in.
 fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<PopoverAttributeState> {
     let value = value?;
-    if equals_ignoring_case(value, "") || equals_ignoring_case(value, "auto") {
+    if value.eq_ignore_ascii_case("") || value.eq_ignore_ascii_case("auto") {
         return Some(PopoverAttributeState::Auto);
     }
-    if equals_ignoring_case(value, "hint") {
+    if value.eq_ignore_ascii_case("hint") {
         return Some(PopoverAttributeState::Hint);
     }
     Some(PopoverAttributeState::Manual)
@@ -190,6 +188,10 @@ struct PopoverLists {
     /// https://html.spec.whatwg.org/multipage/popover.html#hint-stack-parent
     /// Every Document has a hint stack parent, which is an HTML element or null, initially null.
     hint_stack_parent: NodeMember,
+    /// https://html.spec.whatwg.org/multipage/popover.html#showing-popover
+    showing_popover: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/popover.html#hiding-popover-nesting-count
+    hiding_popover_nesting_count: Cell<u32>,
 }
 
 impl Drop for PopoverLists {
@@ -243,6 +245,8 @@ fn ensure_popover_lists<'a>(main_thread: &mut MainThread<'_>, document: NodeRef)
                 showing_hint_popover_list: NodeListField::new(),
                 popover_pointerdown_target: NodeMember::null(),
                 hint_stack_parent: NodeMember::null(),
+                showing_popover: Cell::new(false),
+                hiding_popover_nesting_count: Cell::new(0),
             })
         })
 }
@@ -384,7 +388,7 @@ pub enum PopoverException {
 }
 
 /// The result of a popover algorithm that runs with throwExceptions false, which throws no exception.
-fn not_thrown<T>(result: Result<T, PopoverException>) -> T {
+pub(crate) fn not_thrown<T>(result: Result<T, PopoverException>) -> T {
     result.unwrap_or_else(|_| unreachable!("the popover algorithms only throw when they are asked to"))
 }
 
@@ -443,9 +447,9 @@ fn check_popover_validity(
     Ok(true)
 }
 
-/// Runs `steps` unless `nested` is true, to clean up after showing or hiding `element`.
+/// Clears the popover hiding flag of `element` unless `nested` is true, to clean up after hiding it.
 fn clear_popover_showing_or_hiding(element: NodeRef, nested: bool) {
-    // If nestedShow is false, then set element's popover showing or hiding to false.
+    // If nestedHide is false, then set element's popover hiding to false.
     if !nested {
         set_popover_showing_or_hiding(element, false);
     }
@@ -459,11 +463,24 @@ pub(crate) fn show_popover(
     throw_exceptions: ThrowExceptions,
     source: Option<NodeRef>,
 ) -> Result<(), PopoverException> {
-    // NB: Steps 1 to 11 follow an earlier version of the spec, which keeps a popover showing or hiding flag on the
-    //     element in place of the document's showing popover and hiding popover nesting count.
+    // 1. Let document be element's node document.
+    let document = element.document();
 
-    // 1. If the result of running check popover validity given element, false, throwExceptions, null and false is
-    //    false, then return.
+    // 2. If document's showing popover is true, or document's hiding popover nesting count is not 0:
+    // NB: This prevents showing a popover during the show or hide of another popover.
+    if popover_lists(document)
+        .is_some_and(|lists| lists.showing_popover.get() || lists.hiding_popover_nesting_count.get() != 0)
+    {
+        // 1. If throwExceptions is true, then throw a "InvalidStateError" DOMException.
+        if throw_exceptions == ThrowExceptions::Yes {
+            return Err(PopoverException::InvalidState);
+        }
+        // 2. Return.
+        return Ok(());
+    }
+
+    // 3. Let validityResult be the result of running check popover validity given element, false, and null.
+    // 4. If validityResult is not true, then return, throwing it if throwExceptions is true.
     if !check_popover_validity(
         main_thread,
         element,
@@ -477,27 +494,19 @@ pub(crate) fn show_popover(
 
     let extras = ensure_popover_extras(main_thread, element);
 
-    // 2. Let document be element's node document.
-    let document = element.document();
-
-    // 3. Assert: element's popover trigger is null.
+    // 5. Assert: element's popover trigger is null.
     assert!(extras.trigger.get().is_none());
 
-    // 4. Assert: element is not in document's top layer.
+    // 6. Assert: element is not in document's top layer.
     assert!(!top_layer::is_in_top_layer(element));
 
-    // 5. Let nestedShow be element's popover showing or hiding.
-    let nested_show = popover_showing_or_hiding(element);
+    // 7. Set document's showing popover to true.
+    let lists = ensure_popover_lists(main_thread, document);
+    lists.showing_popover.set(true);
 
-    // 6. Let fireEvents be the boolean negation of nestedShow.
-    let fire_events = if nested_show { FireEvents::No } else { FireEvents::Yes };
-
-    // 7. Set element's popover showing or hiding to true.
-    set_popover_showing_or_hiding(element, true);
-
-    // 8. Let cleanupShowingFlag be the following steps:
-    //    1. If nestedShow is false, then set element's popover showing or hiding to false.
-    let cleanup_showing_flag = || clear_popover_showing_or_hiding(element, nested_show);
+    // 8. Let cleanupShowingSteps be the following steps:
+    //    1. Set document's showing popover to false.
+    let cleanup_showing_flag = || lists.showing_popover.set(false);
 
     // 9. If the result of firing an event named beforetoggle, using ToggleEvent, with the cancelable attribute
     //    initialized to true, the oldState attribute initialized to "closed", the newState attribute initialized to
@@ -560,15 +569,13 @@ pub(crate) fn show_popover(
         }
 
         // 3. Run hide popover stack until given document, ancestor, Hint, shouldRestoreFocus, and true.
-        // NB: A nested show fires no events, as steps 1 to 11 keep the popover showing or hiding flag of an earlier
-        //     version of the spec in place of the document's showing popover.
         hide_popover_stack_until(
             main_thread,
             document,
             ancestor,
             PopoverList::Hint,
             should_restore_focus,
-            fire_events,
+            FireEvents::Yes,
         );
 
         // AD-HOC: The events of the hint popovers hidden above can have hidden ancestor, which then is no longer in the
@@ -591,7 +598,7 @@ pub(crate) fn show_popover(
                 ancestor,
                 PopoverList::Auto,
                 should_restore_focus,
-                fire_events,
+                FireEvents::Yes,
             );
         }
 
@@ -736,11 +743,8 @@ pub(crate) fn hide_popover(
     ignore_dom_state: IgnoreDomState,
     source: Option<NodeRef>,
 ) -> Result<(), PopoverException> {
-    // NB: Steps 1 to 8 follow an earlier version of the spec, which keeps a popover showing or hiding flag on the
-    //     element in place of the document's hiding popover nesting count.
-
-    // 1. If the result of running check popover validity given element, true, throwExceptions, null and
-    //    ignoreDomState is false, then return.
+    // 1. Let validityResult be the result of running check popover validity given element, true, and null.
+    // 2. If validityResult is not true, then return, throwing it if throwExceptions is true.
     if !check_popover_validity(
         main_thread,
         element,
@@ -754,25 +758,35 @@ pub(crate) fn hide_popover(
 
     let extras = ensure_popover_extras(main_thread, element);
 
-    // 2. Let document be element's node document.
+    // 3. Let document be element's node document.
     let document = element.document();
 
-    // 3. Let nestedHide be element's popover showing or hiding.
+    // 4. Let nestedHide be element's popover hiding.
     let nested_hide = popover_showing_or_hiding(element);
 
-    // 4. Set element's popover showing or hiding to true.
+    // 5. Set element's popover hiding to true.
     set_popover_showing_or_hiding(element, true);
 
-    // 5. If nestedHide is true, then set fireEvents to false.
+    // 6. If nestedHide is true, then set fireEvents to false.
     if nested_hide {
         fire_events = FireEvents::No;
     }
 
-    // 6. Let cleanupSteps be the following steps:
+    // 7. Increment document's hiding popover nesting count.
+    let lists = ensure_popover_lists(main_thread, document);
+    lists
+        .hiding_popover_nesting_count
+        .set(lists.hiding_popover_nesting_count.get() + 1);
+
+    // 8. Let cleanupSteps be the following steps:
     let cleanup_steps = |main_thread: &mut MainThread<'_>| {
-        // 1. If nestedHide is false, then set element's popover showing or hiding to false.
+        // 1. If nestedHide is false, then set element's popover hiding to false.
         clear_popover_showing_or_hiding(element, nested_hide);
-        // 2. If element's popover close watcher is not null, then:
+        // 2. Decrement document's hiding popover nesting count.
+        lists
+            .hiding_popover_nesting_count
+            .set(lists.hiding_popover_nesting_count.get() - 1);
+        // 3. If element's popover close watcher is not null, then:
         if extras.has_close_watcher.get() {
             // 1. Destroy element's popover close watcher.
             close_watcher::destroy_for_element(main_thread, ElementCloseWatcher::Popover, element);
@@ -1393,10 +1407,8 @@ fn topmost_auto_or_hint_popover(document: NodeRef) -> Option<NodeRef> {
     last_popover_of(document, PopoverList::Hint).or_else(|| last_popover_of(document, PopoverList::Auto))
 }
 
-/// The type of a pointer event that the light dismiss activities run for, as C++ passes it.
-#[repr(u8)]
+/// The type of a pointer event that the light dismiss activities run for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum LightDismissEventType {
     PointerDown,
     PointerUp,
@@ -1541,41 +1553,28 @@ pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut Mai
     );
 }
 
-/// The popover attribute change steps, which C++ runs for a change of the popover attribute in no namespace of
-/// `element`, whose popover visibility state is showing, from the string whose raw word is `old_value`, or from null
-/// for 0, to that whose raw word is `value`, or to null for 0.
 /// https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:concept-element-attributes-change-ext
 /// https://whatpr.org/html/9457/popover.html#the-popover-attribute:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, the strings live for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell, old_value: usize, value: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The strings are live for the call.
-    let (old_value, value) = unsafe {
-        (
-            (old_value != 0).then(|| BorrowedString::from_raw(old_value)),
-            (value != 0).then(|| BorrowedString::from_raw(value)),
-        )
-    };
-
+pub(crate) fn attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    old_value: Option<Utf16StringUnits<'_>>,
+    value: Option<Utf16StringUnits<'_>>,
+) {
     // The following attribute change steps, given element, localName, oldValue, value, and namespace, are used for all
     // HTML elements:
     // 1. If namespace is not null, then return.
     // 2. If localName is not popover, then return.
-    // NB: C++ only calls this for the popover attribute in no namespace.
+    if name.namespace().is_some() || name.local_name().raw_identity() != ak::fly_string_raw!("popover") {
+        return;
+    }
 
     // 3. If element's popover visibility state is in the showing state and oldValue and value are in different states,
     //    then run the hide popover algorithm given element, true, true, false, true, and null.
-    if is_showing(element)
-        && popover_value_to_state(old_value.as_ref().map(BorrowedString::units))
-            != popover_value_to_state(value.as_ref().map(BorrowedString::units))
-    {
+    if is_showing(element) && popover_value_to_state(old_value) != popover_value_to_state(value) {
         not_thrown(hide_popover(
-            &mut main_thread,
+            main_thread,
             element,
             FocusPreviousElement::Yes,
             FireEvents::Yes,
@@ -1584,33 +1583,6 @@ pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell,
             None,
         ));
     }
-}
-
-/// The step of the HTML element removing steps that hides a removed popover, which C++ runs for `removed_node`, an HTML
-/// element whose popover visibility state is showing.
-/// https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-remove-ext
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_removing_steps(removed_node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, removed_node) = unsafe { main_thread_and_node(removed_node) };
-
-    // 5. If removedNode's popover attribute is not in the No Popover state, then run the hide popover algorithm given
-    //    removedNode, false, false, false, true, and null.
-    // OPTIMIZATION: The hide popover algorithm immediately returns for a hidden popover, so C++ only calls this where
-    //               removal can actually hide it.
-    not_thrown(hide_popover(
-        &mut main_thread,
-        removed_node,
-        FocusPreviousElement::No,
-        FireEvents::No,
-        ThrowExceptions::No,
-        IgnoreDomState::Yes,
-        None,
-    ));
 }
 
 /// The closeAction of the popover close watcher of `element`, which is to hide a popover given element, true, true,
@@ -1633,14 +1605,9 @@ pub(crate) fn close_watcher_close_action(main_thread: &mut MainThread<'_>, eleme
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
 /// https://html.spec.whatwg.org/multipage/popover.html#queue-a-popover-toggle-event-task
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_toggle_task_ran(element: &NodeCell, tracker: ToggleTaskTracker) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_toggle_task_ran(element: EntryNode<'_>, tracker: ToggleTaskTracker) {
+    let (_, element) = element.enter();
     match tracker {
         ToggleTaskTracker::Details => details::toggle_task_ran(element),
         ToggleTaskTracker::Dialog => dialog::toggle_task_ran(element),
@@ -1707,11 +1674,9 @@ pub(crate) fn popover(main_thread: &MainThread<'_>, this: NodeRef) -> Option<&'s
 pub(crate) fn set_popover(main_thread: &mut MainThread<'_>, this: NodeRef, value: Option<ak::Utf16String>) {
     // The popover IDL attribute must reflect the popover attribute, limited to only known values.
     match value {
-        Some(value) => set_an_attribute_value(main_thread, this, POPOVER, value, 0, 0),
+        Some(value) => set_an_attribute_value(main_thread, this, POPOVER, value, None, None),
         None => {
-            // SAFETY: The interned local name lives for as long as the program does.
-            let popover = unsafe { BorrowedString::from_raw(POPOVER) };
-            remove_an_attribute_by_name(main_thread, this, popover);
+            remove_an_attribute_by_name(main_thread, this, POPOVER);
         }
     }
 }

@@ -16,19 +16,17 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Utf16View.h>
+#include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/CSS/CSSRule.h>
-#include <LibWeb/CSS/CSSRuleList.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/MediaList.h>
+#include <LibURL/URL.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/RustStyleSheet.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/TraversalOrder.h>
-#include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -42,13 +40,6 @@ namespace Web::CSS {
 
 class StyleSheetImport;
 class StyleScope;
-
-// https://drafts.csswg.org/cssom/#dictdef-cssstylesheetinit
-struct CSSStyleSheetOptions {
-    Optional<Utf16String> base_url;
-    Variant<GC::Ref<MediaList>, Utf16String> media { Utf16String {} };
-    bool disabled { false };
-};
 
 // Document attachment, resource loading, and style-engine integration for a Rust stylesheet.
 // This is not a CSSOM object. Only cssom_sheet() creates its JavaScript-facing facade.
@@ -65,63 +56,41 @@ public:
     };
 
     [[nodiscard]] static NonnullRefPtr<StyleSheetState> create(RustRuleList, GC::Ptr<DOM::Document>, RustMediaList, Optional<::URL::URL> location, Optional<ReferrerPolicy::ReferrerPolicy> fetched_referrer_policy = {}, StyleSheetImport const* import = nullptr);
-    static WebIDL::ExceptionOr<NonnullRefPtr<StyleSheetState>> create_constructed(DOM::Document const&, CSSStyleSheetOptions const& options = {});
 
     ~StyleSheetState();
 
     void visit_edges(GC::Cell::Visitor&);
     size_t external_memory_size() const;
 
-    GC::Ptr<CSSRule> owner_rule();
     StyleSheetImport* owner_import() const { return m_owner_import.ptr(); }
     void set_owner_import(RefPtr<StyleSheetImport>);
 
     Utf16FlyString type() const { return "text/css"_utf16_fly_string; }
 
-    CSSStyleSheet& cssom_sheet() const;
+    // The CSSStyleSheet.
+    Bindings::RustInterfaceCell& cssom_sheet() const;
 
     RustRuleList const& native_rules() const { return m_native_sheet.rules(); }
     RustStyleSheet const& native_sheet() const { return m_native_sheet; }
-    CSSRuleList const& rules() const;
-    CSSRuleList& rules() { return const_cast<CSSRuleList&>(std::as_const(*this).rules()); }
 
-    CSSRuleList* css_rules() { return &rules(); }
-    CSSRuleList const* css_rules() const { return &rules(); }
-
-    // NB: For the rules that LibWeb writes itself, which skips what the CSSOM method checks about its caller.
-    WebIDL::ExceptionOr<unsigned> insert_rule(Utf16View rule, unsigned index);
+    // NB: For a test of what an edit of the rules does to a sheet that shares them. Returns whether the rule was inserted.
+    bool insert_rule(Utf16View rule, unsigned index);
     Optional<RustRule> parse_rule(Utf16View rule) const;
-    void remove_rule(u32 index);
-
-    void replace(Utf16String text, GC::Ref<WebIDL::Promise>);
-    void replace_rules(Utf16View text);
+    RustRuleList parse_rules(Utf16View text) const;
 
     void for_each_effective_rule_data(TraversalOrder, Function<void(RustRuleView const&, Utf16View)> const&) const;
     // Returns whether the match state of any media queries changed after evaluation.
     bool evaluate_media_queries(DOM::Document const&);
     bool evaluate_media_queries(DOM::Document const&, Parser::ValueParserFFI::NativeStyleSheetMediaEvaluation&);
-    void reload_fonts_after_media_query_change();
-    void synchronize_fonts_after_rule_change();
     void recalculate_rule_caches();
 
     ReadonlySpan<GC::Member<DOM::Node>> owning_documents_or_shadow_roots() const;
     void invalidate_owners();
     GC::Ptr<DOM::Document> owning_document() const;
     void set_disabled(bool);
-    void synchronize_fonts_after_disabled_change(GC::Ptr<DOM::Document>);
-    void forget_font_feature_values();
     void for_each_owning_style_scope(Function<void(StyleScope const&)> const&) const;
 
-    Optional<Utf16FlyString> default_namespace() const;
     RustNamespaceContext declared_namespaces() const;
-
-    Optional<Utf16FlyString> namespace_uri(Utf16View namespace_prefix) const;
-    void for_each_namespace(Function<void(Utf16View prefix, Utf16View uri)> const&) const;
-    RefPtr<FontFaceState> css_connected_font_face(u64 rule_identity) const;
-    void set_css_connected_font_face(u64 rule_identity, NonnullRefPtr<FontFaceState>);
-    void remove_css_connected_font_face(u64 rule_identity);
-    void disconnect_font_faces_in_rule(RustRule const&);
-    void disconnect_font_faces_in_rules(Parser::ValueParserFFI::NativeRuleList const*);
 
     Vector<NonnullRefPtr<StyleSheetImport>> const& import_rules() const { return m_import_rules; }
     bool has_counter_style_rules() const;
@@ -137,10 +106,7 @@ public:
     // Whether the sheet was injected into its document from outside of it, as by a WebExtension. See StyleScope.
     bool is_injected() const { return m_native_sheet.flag(RustStyleSheet::Flag::Injected); }
 
-    GC::Ptr<DOM::Document const> constructor_document() const;
     void set_constructor_document(GC::Ptr<DOM::Document const>);
-
-    bool disallow_modification() const { return m_native_sheet.flag(RustStyleSheet::Flag::DisallowModification); }
 
     // The text the sheet was parsed from, which its parse shares between the documents it serves.
     Optional<Utf16String> source_text() const;
@@ -174,7 +140,6 @@ public:
     Utf16String const& title() const;
     void set_title(Utf16String);
 
-    GC::Ref<MediaList> media() const;
     RustMediaList const& native_media_list() const { return m_native_sheet.media(); }
     void set_media(Utf16View);
 
@@ -192,25 +157,18 @@ public:
 private:
     StyleSheetState(RustRuleList, GC::Ptr<DOM::Document>, RustMediaList, Optional<::URL::URL> location, Optional<ReferrerPolicy::ReferrerPolicy> fetched_referrer_policy, StyleSheetImport const* import);
 
-    void set_rules(RustRuleList);
-    bool has_document_owner() const;
-
-    void set_constructed(bool constructed) { m_native_sheet.set_flag(RustStyleSheet::Flag::Constructed, constructed); }
-    void set_disallow_modification(bool disallow_modification) { m_native_sheet.set_flag(RustStyleSheet::Flag::DisallowModification, disallow_modification); }
+    void update_owner_chain();
 
     Parser::ParsingParams make_parsing_params() const;
 
     RustStyleSheet m_native_sheet;
-    mutable GC::Weak<CSSStyleSheet> m_cssom_sheet;
-    mutable GC::Weak<MediaList> m_media;
+    mutable GC::Weak<Bindings::RustInterfaceCell> m_cssom_sheet;
     WeakPtr<StyleSheetState> m_parent_style_sheet;
     Optional<::URL::URL> m_location;
     Optional<::URL::URL> m_requested_url;
     Optional<ReferrerPolicy::ReferrerPolicy> m_fetched_referrer_policy;
 
-    mutable GC::Weak<CSSRuleList> m_rules;
     GC::Ptr<DOM::Document> m_parsing_document;
-    HashMap<u64, WeakPtr<FontFaceState>> m_css_connected_font_faces;
     Vector<NonnullRefPtr<StyleSheetImport>> m_import_rules;
     HashMap<u64, NonnullRefPtr<StyleSheetImport>> m_imports;
 

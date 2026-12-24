@@ -13,6 +13,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{FunctionObject, Gc, Realm, Trace, Value, Vm};
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::event_handlers;
 use libweb_rust::dom::event_target::EventTargetCell;
 
@@ -24,6 +25,9 @@ use crate::bindings::services::web_bindings_relevant_settings_object_of_node_doc
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::event::AnyEvent;
 use crate::dom::event_handlers::{event_handler_idl_attribute_value, other_world_of_running_script};
+use crate::dom::event_target::{FlattenedOptions, add_an_event_listener, dispatch};
+use crate::html::window_or_worker_global_scope::{global_scope_objects, global_scope_objects_if_any};
+use libweb_rust::dom::node::NodeCell;
 
 unsafe extern "C" {
     fn web_bindings_create_event_target() -> *mut c_void;
@@ -36,29 +40,7 @@ unsafe extern "C" {
         event_target: *mut c_void,
         steps: &'static EventTargetOwnerSteps,
     );
-    fn web_bindings_has_event_listener(event_target: *mut c_void, r#type: ak::Span<'_, u8>) -> bool;
-    fn web_bindings_has_event_listeners(event_target: *mut c_void) -> bool;
-    fn web_bindings_add_event_listener_without_options(
-        event_target: *mut c_void,
-        r#type: ak::Span<'_, u8>,
-        callback: *mut c_void,
-    );
-    fn web_bindings_remove_event_listener_without_options(
-        event_target: *mut c_void,
-        r#type: ak::Span<'_, u8>,
-        callback: *mut c_void,
-    );
     fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
-    fn web_bindings_set_has_pending_activity(
-        settings_object: *mut c_void,
-        event_target: *mut c_void,
-        has_pending_activity: bool,
-    );
-    pub(crate) fn web_bindings_dispatch_event(target: *mut c_void, event: *mut c_void) -> bool;
-    fn web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(
-        target: *mut c_void,
-        event: *mut c_void,
-    ) -> bool;
 }
 
 /// The current high resolution time of the global object of the realm, which is the time stamp of an event that is
@@ -72,15 +54,11 @@ pub(crate) fn current_high_resolution_time(realm: Gc<Realm>) -> f64 {
 
 /// The current high resolution time of the relevant global object of the node document of `node`, which is the time
 /// stamp of an event that the user agent creates for it. https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-///
-/// # Safety
-///
-/// `node` must be a live node.
-pub(crate) unsafe fn current_high_resolution_time_of_node_document(node: *mut c_void) -> f64 {
-    // SAFETY: The caller guarantees the node is live, and LibWeb returns a live settings object.
+pub(crate) fn current_high_resolution_time_of_node_document(node: &NodeCell) -> f64 {
+    // SAFETY: The node is live, and LibWeb returns a live settings object.
     unsafe {
         web_high_resolution_time_current_high_resolution_time(web_bindings_relevant_settings_object_of_node_document(
-            node,
+            core::ptr::from_ref(node).cast_mut().cast(),
         ))
     }
 }
@@ -179,15 +157,19 @@ impl CppEventTarget {
         self.0.as_ptr()
     }
 
+    pub(crate) fn cell(&self) -> &EventTargetCell {
+        // SAFETY: The EventTarget is live.
+        unsafe { &*self.as_ptr().cast::<EventTargetCell>() }
+    }
+
     /// Whether the event listener list has a listener for the event type.
     pub(crate) fn has_event_listener(&self, event_type: &str) -> bool {
-        // SAFETY: The EventTarget is live, and the type is lent for the call.
-        unsafe { web_bindings_has_event_listener(self.as_ptr(), ak::Span::new(event_type.as_bytes())) }
+        let cx = on_main_thread(Vm::of_this_thread());
+        dom_bindings::has_event_listener(cx, self.cell(), &Utf16FlyString::from_utf8(event_type))
     }
 
     pub(crate) fn has_event_listeners(&self) -> bool {
-        // SAFETY: The EventTarget is live.
-        unsafe { web_bindings_has_event_listeners(self.as_ptr()) }
+        dom_bindings::has_event_listeners(on_main_thread(Vm::of_this_thread()), self.cell())
     }
 
     /// Adds an event listener for the event type whose callback is the function, with no options,
@@ -202,52 +184,55 @@ impl CppEventTarget {
         // NB: The IDL callback interface type value of the function, with the settings object of the realm as its
         //     callback context.
         let callback = CallbackInterface::create(cx.vm(), callback.upcast(), &settings_object);
-        // SAFETY: The EventTarget and the callback are live, and the type is lent for the call.
-        unsafe {
-            web_bindings_add_event_listener_without_options(
-                self.as_ptr(),
-                ak::Span::new(event_type.as_bytes()),
-                callback.as_ptr(),
-            );
-        }
+        self.add_event_listener_without_options(event_type, &callback);
     }
 
     /// Adds an event listener for the event type whose callback is the EventListener, with no options,
     /// https://dom.spec.whatwg.org/#add-an-event-listener
     pub(crate) fn add_event_listener_without_options(&self, event_type: &str, callback: &CallbackInterface) {
-        // SAFETY: The EventTarget and the callback are live, and the type is lent for the call.
-        unsafe {
-            web_bindings_add_event_listener_without_options(
-                self.as_ptr(),
-                ak::Span::new(event_type.as_bytes()),
-                callback.as_ptr(),
-            );
-        }
+        let callback = callback.cell();
+        add_an_event_listener(
+            Vm::of_this_thread(),
+            self.cell(),
+            Utf16FlyString::from_utf8(event_type),
+            Some((callback.callback_object(), callback.callback_context())),
+            Some(callback),
+            FlattenedOptions::default(),
+        );
     }
 
     /// Removes the event listener for the event type whose callback is the EventListener and whose capture is false,
     /// https://dom.spec.whatwg.org/#remove-an-event-listener
     pub(crate) fn remove_event_listener_without_options(&self, event_type: &str, callback: &CallbackInterface) {
-        // SAFETY: The EventTarget and the callback are live, and the type is lent for the call.
+        // SAFETY: The callback is a live object.
         unsafe {
-            web_bindings_remove_event_listener_without_options(
-                self.as_ptr(),
-                ak::Span::new(event_type.as_bytes()),
-                callback.as_ptr(),
+            dom_bindings::remove_event_listener(
+                on_main_thread(Vm::of_this_thread()),
+                self.cell(),
+                &Utf16FlyString::from_utf8(event_type),
+                callback.callback_object().as_non_null().cast(),
+                false,
             );
         }
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-dispatch
     pub(crate) fn dispatch_event(&self, event: impl Into<AnyEvent>) -> bool {
-        // SAFETY: The EventTarget and the event are live.
-        unsafe { web_bindings_dispatch_event(self.as_ptr(), event.into().as_ptr()) }
+        dispatch(Vm::of_this_thread(), self.cell(), event.into())
     }
 
     pub(crate) fn set_has_pending_activity(&self, realm: Gc<Realm>, has_pending_activity: bool) {
-        let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
-        // SAFETY: The settings object and the EventTarget are live.
-        unsafe { web_bindings_set_has_pending_activity(settings_object.as_ptr(), self.as_ptr(), has_pending_activity) };
+        let vm = Vm::of_this_thread();
+        let realm = settings_object_of_realm(vm, realm).realm();
+        let address = self.as_ptr().addr();
+        if has_pending_activity {
+            global_scope_objects(vm, realm)
+                .objects_with_pending_activity
+                .borrow_mut(vm)
+                .insert(address, self.clone());
+        } else if let Some(objects) = global_scope_objects_if_any(vm, realm) {
+            objects.objects_with_pending_activity.borrow_mut(vm).remove(&address);
+        }
     }
 
     /// Returns the legacyOutputDidListenersThrowFlag.
@@ -255,13 +240,11 @@ impl CppEventTarget {
         &self,
         event: impl Into<AnyEvent>,
     ) -> bool {
-        // SAFETY: The EventTarget and the event are live.
-        unsafe {
-            web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(
-                self.as_ptr(),
-                event.into().as_ptr(),
-            )
-        }
+        dom_bindings::dispatch_event_with_legacy_output_did_listeners_throw_flag(
+            on_main_thread(Vm::of_this_thread()),
+            event.into().cell(),
+            self.cell(),
+        )
     }
 }
 

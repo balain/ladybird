@@ -9,6 +9,7 @@ use std::ffi::c_void;
 
 use crate::url::BasicParseOptions;
 use crate::url::BlobUrlEntry;
+use crate::url::BlobUrlEntrySlot;
 use crate::url::HostKind;
 use crate::url::Url;
 use crate::url::UrlComponents;
@@ -79,17 +80,20 @@ pub struct RustUrl {
 }
 
 impl RustUrl {
-    pub fn from_url(url: &Url) -> Self {
+    pub fn from_url<Slot: BlobUrlEntrySlot>(url: &Url<String, Slot>) -> Self {
         Self {
             serialization: RustUrlByteSlice::from_str(url.as_str()),
             components: url.components(),
-            blob_url_entry: url.blob_url_entry().map_or(std::ptr::null(), BlobUrlEntry::as_ptr),
+            blob_url_entry: url
+                .blob_url_entry
+                .entry()
+                .map_or(std::ptr::null(), BlobUrlEntry::as_ptr),
         }
     }
 
     /// # Safety
     /// The serialization must be borrowed for 'a, and the components must describe it.
-    pub(crate) unsafe fn borrow<'a>(&self) -> UrlRef<'a> {
+    pub unsafe fn borrow<'a>(&self) -> UrlRef<'a> {
         Url {
             serialization: unsafe { self.serialization.borrow() }.unwrap_or(""),
             components: self.components,

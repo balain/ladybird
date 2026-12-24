@@ -186,28 +186,6 @@ impl InlineBoxPieceRecord {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct PaintableSideData {
-    // Invalidation also runs while paint geometry is borrowed. Keep this
-    // mutable cache state out of the plain-data row shared with C++.
-    pub(crate) overflow_style: Option<crate::painting::scrollable_overflow::OverflowStyle>,
-    // The filter a recommit cleared, kept so the next assignment can tell whether the box
-    // paints a different selection of fragments than before.
-    pub(crate) fragment_ownership_before_recommit:
-        Option<std::sync::Arc<crate::painting::fragment_ownership::FragmentOwnershipFilter>>,
-}
-
-impl PaintableSideData {
-    pub(crate) fn is_default(&self) -> bool {
-        // NB: Every field is named, so one added later has to say here what its default is.
-        let Self {
-            overflow_style,
-            fragment_ownership_before_recommit,
-        } = self;
-        overflow_style.is_none() && fragment_ownership_before_recommit.is_none()
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct CommittedBoxFragment {
     pub(crate) link: crate::layout::fragment_tree::FragmentLink,
@@ -287,11 +265,16 @@ impl CommittedSideData {
             .as_ref()
             .map_or(&[], |content| content.glyph_ink_of_lines())
     }
-    /// For a line root, the indices of the fragments of `node` among its fragments, in fragment order.
-    pub(crate) fn fragment_indices_of(&self, node: NodeSlotId) -> &[u32] {
+    /// For a line root, hands `callback` the index of each fragment of `node` among its fragments, and the fragment, in
+    /// fragment order, until it answers false. Answers whether it went through them all.
+    pub(crate) fn for_each_fragment_of(
+        &self,
+        node: NodeSlotId,
+        callback: impl FnMut(u32, &FragmentRecord) -> bool,
+    ) -> bool {
         self.inline_content
             .as_ref()
-            .map_or(&[], |content| content.fragment_indices_of(node))
+            .is_none_or(|content| content.for_each_fragment_of(node, callback))
     }
     pub(crate) fn fragmentless_break_lines_of(&self, node: NodeSlotId) -> &[u32] {
         self.inline_content

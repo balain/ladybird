@@ -32,44 +32,8 @@
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/SessionHistory.h>
-#include <LibWebView/Translator.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/ViewImplementation.h>
-
-[ExistingCpp]
-struct WebView::Translator::TargetLanguage {
-    String language;
-    bool needs_download;
-    bool faster_after_download;
-    bool higher_quality_available;
-    bool downloading;
-    Vector<String> languages_to_download;
-}
-
-[ExistingCpp]
-struct Core::GeolocationCoordinates {
-    double latitude;
-    double longitude;
-    double accuracy;
-    Optional<double> altitude;
-    Optional<double> altitude_accuracy;
-    Optional<double> heading;
-    Optional<double> speed;
-}
-
-[ExistingCpp]
-struct Core::GeolocationError {
-    Core::GeolocationError::Type type;
-    String message;
-}
-
-[ExistingCpp]
-struct WebView::ExtensionHistoryPage {
-    String url;
-    Optional<String> title;
-    i64 visit_count;
-    UnixDateTime last_visit_time;
-}
 
 [ExistingCpp]
 struct WebView::WindowReport {
@@ -151,6 +115,13 @@ struct Hub::NewViewRequest {
     bool is_tab;
 }
 
+struct Hub::RequestResponse {
+    bool had_network_error;
+    Optional<u32> response_code;
+    Vector<HTTP::Header> headers;
+    ByteString body;
+}
+
 // What the UI asks of the Hub.
 endpoint HubServer
 {
@@ -161,10 +132,9 @@ endpoint HubServer
     add_web_ui_page(String host, String title) =|
     send_web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_consume_user_activation(u64 web_ui_id) => (bool consumed)
-    fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private) =|
-    post_report(u64 request_id, URL::URL url, Vector<HTTP::Header> headers, ByteString body) =|
-    sync_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteString body) =|
-    stop_request(u64 request_id) =|
+    fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate is_private) => async (Hub::RequestResponse response)
+    post_report(URL::URL url, Vector<HTTP::Header> headers, ByteString body) => async (Hub::RequestResponse response)
+    sync_request(ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteString body) => async (Hub::RequestResponse response)
 
     toggle_devtools_enabled() =|
     check_for_updates(WebView::UpdateCheckTrigger trigger) =|
@@ -197,7 +167,7 @@ endpoint HubServer
     view_unload_by_user_check(u64 view_id) => (Optional<Vector<u64>> other_view_ids)
     view_unload_by_user(u64 view_id) =|
     forget_state_of_discarded_tab(u64 discarded_tab_state_id) =|
-    release_held_source_of_navigation(Utf16String navigation_id) =|
+    release_held_navigation(Utf16String navigation_id) =|
     view_history_step_at_delta(u64 view_id, i32 delta) => (Optional<i32> step)
     view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position) => (bool looked_up)
     view_page_description(u64 view_id) => (URL::URL url, String user_agent, Gfx::IntSize viewport_size, double device_pixel_ratio, double zoom_level)
@@ -205,20 +175,18 @@ endpoint HubServer
     view_set_site_permission(u64 view_id, URL::Origin origin, Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) =|
     view_did_show_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) =|
     view_did_choose_permission_prompt_device(u64 view_id, WebView::PermissionPromptRequest request, ByteString device_id) =|
-    view_load_navigation(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation) =|
-    view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) =|
-    view_open_navigation_in_new_window(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) =|
+    view_load_held_navigation(u64 view_id, Utf16String navigation_id) =|
     view_traverse_the_history_to_step(u64 view_id, i32 step) =|
     view_traverse_the_history_by_delta(u64 view_id, i32 delta) =|
     view_translate_to(u64 view_id, String target_language) =|
     view_show_original(u64 view_id) =|
     view_download_translation_languages(u64 view_id, String target_language) =|
     view_prefer_higher_quality_translation(u64 view_id, bool prefers_higher_quality) =|
-    view_download_url(u64 view_id, URL::URL url, bool prompt_for_path, Optional<String> image_mime_type) =|
     view_inspect_context_menu_element(u64 view_id) =|
     view_replace_context_menu_misspelling(u64 view_id, Utf16String replacement) =|
     view_ignore_misspelling(u64 view_id, Utf16String word) =|
     view_learn_misspelling(u64 view_id, Utf16String word) =|
+    view_do_context_menu_navigation_action(u64 view_id, u64 context_menu_id, WebView::ContextMenuNavigationTarget target, WebView::ContextMenuNavigationAction action) =|
     view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action) =|
     view_copy_context_menu_image(u64 view_id) =|
     view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers) =|
@@ -230,18 +198,18 @@ endpoint HubServer
     view_show_only_compositor_layers(u64 view_id, Vector<u64> layer_ids) =|
     view_show_all_compositor_layers(u64 view_id) =|
     view_reset_compositor_layer_raster_counts(u64 view_id) =|
-    view_file_picker_closed(u64 view_id, Vector<Web::HTML::SelectedFile> selected_files) =|
     view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap) =|
-    view_request_selected_text(u64 view_id, u64 request_id) =|
-    view_request_close_preflight(u64 view_id, u64 request_id) =|
-    view_request_page_dumps(u64 view_id, u64 request_id) =|
-    request_platform_features_description(u64 request_id) =|
+    view_request_selected_text(u64 view_id) => async (ByteString text)
+    view_request_close_preflight(u64 view_id) => async (bool may_close)
+    view_request_page_dumps(u64 view_id) => async (String dumps)
+    request_platform_features_description() => async (ByteString description)
     view_prepare_for_immediate_close(u64 view_id) =|
     view_prepare_for_close_without_prompting(u64 view_id, u64 close_id) =|
     finish_prepared_close(u64 close_id) =|
     pip_did_resize(u64 view_id, Gfx::IntSize size) =|
     pip_did_close(u64 view_id, bool video_keeps_playing) =|
     extension_sidebar_opened(u64 view_id) =|
+    extension_command_activated(u64 view_id, String shortcut) =|
     extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar) =|
     // The items of the extension for the menu of its toolbar button, which a click names as those of a context menu.
     extension_button_menu_items(u64 owner_view_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
@@ -250,8 +218,6 @@ endpoint HubServer
     extension_popup_did_show(u64 view_id) =|
     extension_popup_dismissed(u64 view_id) =|
     install_extension_from_file(ByteString path) =|
-    answer_extension_install(u64 request_id, bool accepted) =|
-    answer_extension_permission_prompt(u64 request_id, bool accepted) =|
     notification_shown(u64 id) =|
     notification_failed(u64 id) =|
     notification_clicked(u64 id) =|
@@ -262,21 +228,11 @@ endpoint HubServer
     geolocation_authorization_changed(Core::GeolocationAuthorization authorization) =|
     capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization) =|
     default_browser_status_changed(WebView::DefaultBrowserStatus status) =|
-    default_browser_make_default_finished(bool failed, Optional<String> system_message) =|
     gamepad_connected(Web::Gamepad::GamepadDescription description, Web::Gamepad::GamepadState state) =|
     gamepad_disconnected(u32 handle) =|
     gamepad_states_changed(Vector<Web::Gamepad::GamepadState> states) =|
     system_time_zone_changed() =|
-    translator_language_detected(u64 request_id, Optional<String> language) =|
-    translator_target_languages_ready(u64 request_id, Vector<WebView::Translator::TargetLanguage> target_languages) =|
-    translator_translation_finished(u64 request_id, Optional<Vector<Web::TranslationRun>> runs) =|
     translator_languages_changed() =|
-    spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) =|
-    spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) =|
-    spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) =|
-    spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement) =|
-    external_url_handler_resolved(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird) =|
-    external_url_launched(u64 request_id, bool launched) =|
     cancel_download(u64 id) =|
     pause_download(u64 id) =|
     resume_download(u64 id) =|
@@ -288,26 +244,11 @@ endpoint HubServer
     active_view_changed(Optional<u64> view_id) =|
     // A complete report of a window, at each change of it. See LibWebView/ExtensionTabs.h.
     window_did_report(WebView::WindowReport report) =|
-    // The UI did the request of window_request() with the ID, after it reported the windows that changed, or could not.
-    window_request_done(u64 request_id, Optional<String> error, Optional<u64> window_key) =|
-    // The pages that the UI found for extension_history_search(), and the changes of the history. See
-    // LibWebView/ExtensionPlaces.h.
-    extension_history_search_done(u64 search_id, Vector<WebView::ExtensionHistoryPage> pages) =|
     history_page_visited(WebView::ExtensionHistoryPage page) =|
     history_pages_removed(bool all_history, Vector<String> urls) =|
-    extension_bookmarks_read(u64 request_id, String items_json) =|
-    extension_closed_tabs_read(u64 request_id, String closed_tabs_json) =|
-    extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id) =|
     closed_tabs_changed() =|
-    answer_clipboard_text(u64 request_id, Utf16String text) =|
-    answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) =|
-    answer_download_path(u64 request_id, Optional<ByteString> path) =|
     update_settings(u64 change_id, ByteString changes_json) =|
     set_private_force_dark_for_host(String host, Optional<bool> enabled) =|
-    view_answer(u64 view_id, u64 answer_id, bool answer) =|
-    view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) =|
-    view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) =|
-    view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) =|
     destroy_view(u64 view_id) =|
     view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) =|
     view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) =|
@@ -320,6 +261,7 @@ endpoint HubServer
     view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) =|
     view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
+    view_check_single_word_search(u64 view_id, String input) => async (URL::URL url)
     view_load_html(u64 view_id, ByteString html) =|
     view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     view_set_window_position(u64 view_id, Gfx::IntPoint position) =|
@@ -335,13 +277,13 @@ endpoint HubServer
     page_host_destroy(u64 page_host_id) =|
     page_host_show_view(u64 page_host_id, Optional<u64> view_id) =|
     page_host_begin_synchronized_resize(u64 page_host_id, u64 token) =|
-    page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, Gfx::IntSize size) =|
-    page_host_commit_synchronized_resize(u64 page_host_id, u64 token) =|
+    page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, Gfx::IntSize size) => async ()
+    page_host_commit_synchronized_resize(u64 page_host_id, u64 token) => async ()
     view_set_page_host(u64 view_id, Optional<u64> page_host_id) =|
     // The UI hears of the first frame of a view that its page host shows in a remote layer, and of every frame while it
     // wants to.
     view_set_wants_frame_notifications(u64 view_id, bool wants_frame_notifications) =|
-    view_take_frame_snapshot(u64 view_id, u64 request_id) =|
+    view_take_frame_snapshot(u64 view_id) => async (Optional<Gfx::ShareableBitmap> snapshot)
     view_set_has_system_focus(u64 view_id, bool has_system_focus) =|
     view_open_url_in_new_tab(u64 view_id, URL::URL url, Web::HTML::ActivateTab activate_tab) =|
     view_open_url_in_new_window(u64 view_id, URL::URL url, WebView::IsPrivate is_private) =|
@@ -375,15 +317,12 @@ endpoint HubServer
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_cancel(u64 view_id) =|
-    view_alert_closed(u64 view_id) =|
-    view_confirm_closed(u64 view_id, bool accepted) =|
-    view_prompt_closed(u64 view_id, Optional<Utf16String> response) =|
+    // username: nothing if the user gave no credentials.
     view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
-    view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) =|
-    view_select_dropdown_closed(u64 view_id, u64 request_id, Optional<u32> selected_item_id) =|
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     view_toggle_page_mute_state(u64 view_id) =|
+    view_stop_sharing_display(u64 view_id) =|
     view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) =|
     view_request_close(u64 view_id) =|
     view_exit_fullscreen(u64 view_id) =|

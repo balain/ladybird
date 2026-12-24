@@ -9,6 +9,7 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/DOM/ElementLayout.h>
 #include <LibWeb/DOM/NodeClassHeadersGenerated.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/CustomElements/CustomElementName.h>
@@ -33,8 +34,8 @@ static void construct_element_payload(Node& node, u8 custom_element_state)
             // OPTIMIZATION: The constructor of DOM::Element gives the element the state that libweb_rust gave it again,
             //               so the state is not set once more after the payload is constructed.
             auto& element = GC::CellConstructionHook<T>::construct_payload_over(node, RustMadePrefix { .custom_element_state = custom_element_state });
-            // OPTIMIZATION: Most classes with a payload keep it too, such as HTMLInputElement, so the call through the
-            //               table of virtual functions, which would do nothing, is left out for them.
+            // OPTIMIZATION: Some classes with a payload keep it too, so the call through the table of virtual functions,
+            //               which would do nothing, is left out for them.
             if constexpr (!keeps_initialize_element_of_element<T>)
                 static_cast<Element&>(element).initialize_element();
             return;
@@ -55,16 +56,6 @@ void RustFFI::web_dom_construct_element_payload(Node* node, NodeClassId class_id
     default:
         VERIFY_NOT_REACHED();
     }
-}
-
-// NB: libweb_rust has the lists, see Rust/src/dom/element_interface.rs.
-ErrorOr<FixedArray<Utf16FlyString>> valid_local_names_for_given_html_element_interface(StringView html_element_interface_name)
-{
-    Vector<Utf16FlyString> names;
-    RustFFI::rust_dom_valid_local_names_for_given_html_element_interface(html_element_interface_name.bytes(), &names, [](void* context, ReadonlyBytes name) {
-        static_cast<Vector<Utf16FlyString>*>(context)->append(Utf16FlyString::from_ascii_without_validation(StringView { name }));
-    });
-    return FixedArray<Utf16FlyString>::create(names.span());
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom%3Aelement-interface

@@ -17,41 +17,12 @@
 
 namespace Web::WebDriver {
 
-GC::Ptr<Web::DOM::Node> get_node(StringView reference);
-String get_or_create_a_node_reference(HTML::BrowsingContext const&, Web::DOM::Node const&);
-bool node_reference_is_known(HTML::BrowsingContext const&, StringView reference);
-
-WEB_API String get_or_create_a_web_element_reference(HTML::BrowsingContext const&, Web::DOM::Node const& element);
-WEB_API JsonObject web_element_reference_object(HTML::BrowsingContext const&, Web::DOM::Node const& element);
 WEB_API bool represents_a_web_element(JsonValue const&);
 WEB_API String extract_web_element_reference(JsonObject const&);
-WEB_API ErrorOr<GC::Ref<Web::DOM::Element>, Web::WebDriver::Error> get_web_element_origin(Web::HTML::BrowsingContext const&, StringView origin);
-WEB_API ErrorOr<GC::Ref<Web::DOM::Element>, Web::WebDriver::Error> get_known_element(Web::HTML::BrowsingContext const&, StringView reference);
+WEB_API ErrorOr<GC::Ref<DOM::Element>, Error> get_known_element(HTML::BrowsingContext const&, StringView reference);
 
-bool is_element_stale(Web::DOM::Node const& element);
-WEB_API bool is_element_interactable(Web::HTML::BrowsingContext const&, Web::DOM::Element const&);
-bool is_element_pointer_interactable(Web::HTML::BrowsingContext const&, Web::DOM::Element const&);
-WEB_API bool is_element_keyboard_interactable(Web::DOM::Element const&);
-
-WEB_API bool is_element_editable(Web::DOM::Element const&);
-WEB_API bool is_element_mutable(Web::DOM::Element const&);
-WEB_API bool is_element_mutable_form_control(Web::DOM::Element const&);
-WEB_API bool is_element_non_typeable_form_control(Web::DOM::Element const&);
-
-WEB_API bool is_element_in_view(ReadonlySpan<GC::Ref<Web::DOM::Element>> paint_tree, Web::DOM::Element&);
-WEB_API bool is_element_obscured(ReadonlySpan<GC::Ref<Web::DOM::Element>> paint_tree, Web::DOM::Element&);
-WEB_API GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::BrowsingContext&, Web::DOM::Element&);
-
-String get_or_create_a_shadow_root_reference(HTML::BrowsingContext const&, Web::DOM::ShadowRoot const&);
-WEB_API JsonObject shadow_root_reference_object(HTML::BrowsingContext const&, Web::DOM::ShadowRoot const&);
-WEB_API ErrorOr<GC::Ref<Web::DOM::ShadowRoot>, Web::WebDriver::Error> get_known_shadow_root(HTML::BrowsingContext const&, StringView reference);
-bool is_shadow_root_detached(Web::DOM::ShadowRoot const&);
-
-WEB_API String element_rendered_text(DOM::Node&);
-
-ErrorOr<CSSPixelPoint, WebDriver::Error> in_view_center_point(DOM::Element const& element);
 // NB: The rectangle getBoundingClientRect() answers for the element, for the WebDriver commands outside LibWeb, which
 //     do not reach libweb_rust themselves.
-WEB_API CSSPixelRect bounding_client_rect(DOM::Element const& element);
+WEB_API CSSPixelRect bounding_client_rect(DOM::Element const&);
 
 }

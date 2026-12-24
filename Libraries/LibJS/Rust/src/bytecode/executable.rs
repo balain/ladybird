@@ -330,6 +330,7 @@ fn megamorphic_secondary_index(shape: Gc<Shape>, key: u64) -> usize {
 }
 
 /// The slot of a megamorphic cache's hash tables that holds the entry for `shape` and `key`, if one does.
+#[inline]
 fn megamorphic_slot_for_shape(data: &MegamorphicData, shape: Gc<Shape>, key: u64) -> Option<&PropertyLookupCacheEntry> {
     let is_for_shape = |slot: &&PropertyLookupCacheEntry| {
         let entry = slot.get();
@@ -464,6 +465,7 @@ impl PropertyLookupCache {
 
     /// The entries the interpreter looks through: every entry of a polymorphic cache, and the most recently used one
     /// of the others.
+    #[inline]
     pub fn entries(&self) -> &[PropertyLookupCacheEntry] {
         if let Some(data) = self.monomorphic_data() {
             return core::slice::from_ref(&data.entry);
@@ -1430,7 +1432,8 @@ impl ExternalMemorySize for Executable {
         };
         let cache_data_size =
             self.head.property_lookup_caches.len().min(usize::from(UNCACHED_SITE)) * size_of::<MonomorphicData>();
-        code_size + self.tables_memory_size() + cache_data_size + size_of_val(self.call_caches())
+        let feedback_size = self.feedback().map_or(0, ExecutableFeedback::external_memory_size);
+        code_size + self.tables_memory_size() + cache_data_size + feedback_size
     }
 }
 
@@ -1450,7 +1453,7 @@ const _: () = assert!(core::mem::offset_of!(Executable, head) == 0);
 
 impl CallCache {
     /// Whether the callee or the executable of the entry died in this collection, or moves in it.
-    fn has_dead_cell(&self, sweep: &Sweep<'_>) -> bool {
+    pub(super) fn has_dead_cell(&self, sweep: &Sweep<'_>) -> bool {
         let callee = self.callee.get();
         if callee == CALL_CACHE_EMPTY_CALLEE {
             return false;
@@ -1543,11 +1546,6 @@ impl Executable {
             .chain(dynamic_global_variable_caches.into_iter().flatten())
         {
             cache.entry.clear_if_it_has_a_dead_cell(sweep);
-        }
-        for cache in self.call_caches() {
-            if cache.has_dead_cell(sweep) {
-                cache.clear();
-            }
         }
         for cache in &self.head.object_shape_caches {
             if cache.get().is_some_and(|shape| sweep.is_dead_or_moving(shape)) {
@@ -1849,7 +1847,7 @@ impl Executable {
         let (line, column) = if entry.source_offset == SourceOffset::NONE {
             (0, 0)
         } else {
-            let position = self.code.position_source.lines.position(entry.source_offset.0);
+            let position = self.code.position_source.position(entry.source_offset.0);
             (position.line, position.column)
         };
         Some(SourceRange {
@@ -1958,7 +1956,7 @@ impl Executable {
             return None;
         }
         let position = |offset: SourceOffset| {
-            let position = self.code.position_source.lines.position(offset.0);
+            let position = self.code.position_source.position(offset.0);
             Position {
                 line: position.line,
                 column: position.column,

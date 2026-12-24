@@ -190,11 +190,14 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("Object flags");
     field!(w, "OBJECT_FLAGS", "Object.flags", "u16", Object, flags, 2, "nullable", "scalar");
     field!(w, "OBJECT_CLASS_BITS", "Object.class_bits", "u8", Object, class_bits, 1, "nullable", "scalar");
+    w.constant("OBJECT_FLAG_IS_EXTENSIBLE", object_flag::IS_EXTENSIBLE);
     w.constant("OBJECT_FLAG_HAS_MAGICAL_LENGTH", object_flag::HAS_MAGICAL_LENGTH_PROPERTY);
     w.constant("OBJECT_FLAG_MAY_INTERFERE", object_flag::MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS);
     w.constant("OBJECT_FLAG_IS_TYPED_ARRAY", object_flag::IS_TYPED_ARRAY);
     w.constant("OBJECT_FLAG_IS_FUNCTION", object_flag::IS_FUNCTION);
     w.constant("OBJECT_FLAG_IS_ECMASCRIPT_FUNCTION_OBJECT", object_flag::IS_ECMASCRIPT_FUNCTION_OBJECT);
+    // FunctionObject::set_builtin reserves zero for functions without a builtin.
+    w.constant("FUNCTION_BUILTIN_NUMBER_PROTOTYPE_TO_STRING", libjs_abi::Builtin::NumberPrototypeToString as u8 + 1);
     w.constant("OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION", object_flag::IS_RAW_NATIVE_FUNCTION);
     w.constant("OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION", object_flag::IS_DIRECT_GETTER_FUNCTION);
     w.constant("OBJECT_FLAG_IS_PLATFORM_OBJECT", object_flag::IS_PLATFORM_OBJECT);
@@ -272,8 +275,10 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("JIT_COMPILE_STATE_INSTALLED", JIT_COMPILE_STATE_INSTALLED);
     w.constant("TIER_UP_FUNCTION_ENTRY_COST", tier_up_costs::FUNCTION_ENTRY);
     w.constant("TIER_UP_LOOP_ITERATION_COST", tier_up_costs::LOOP_ITERATION);
-    offset!(w, "EXECUTABLE_FEEDBACK", ExecutableHead, feedback);
-    w.line("field Executable.feedback ExecutableFeedback EXECUTABLE_FEEDBACK embedded scalar");
+    field!(w, "EXECUTABLE_FEEDBACK_ARITH_DATA", "Executable.arith_feedback", "u64", ExecutableHead, feedback.arith, 8, "nullable", "scalar");
+    field!(w, "EXECUTABLE_FEEDBACK_VALUE_BUCKETS_DATA", "Executable.value_feedback_buckets", "u64", ExecutableHead, feedback.value_buckets, 8, "nullable", "scalar");
+    field!(w, "EXECUTABLE_FEEDBACK_CALL_DATA", "Executable.call_feedback", "u64", ExecutableHead, feedback.call, 8, "nullable", "scalar");
+    field!(w, "EXECUTABLE_FEEDBACK_KEYED_DATA", "Executable.keyed_feedback", "u64", ExecutableHead, feedback.keyed, 8, "nullable", "scalar");
 
     w.section("Feedback layout");
     w.constant("ARITH_FEEDBACK_INT32", arith_feedback::INT32);
@@ -286,15 +291,12 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("ARITH_FEEDBACK_BOOLEAN", arith_feedback::BOOLEAN);
     w.constant("ARITH_FEEDBACK_INT32_AND_DOUBLE", arith_feedback::INT32 | arith_feedback::DOUBLE);
     w.constant("ARITH_FEEDBACK_INT32_AND_OTHER", arith_feedback::INT32 | arith_feedback::OTHER);
-    offset!(w, "CALL_FEEDBACK_TARGET", CallFeedback, target);
     offset!(w, "CALL_FEEDBACK_FLAGS", CallFeedback, flags);
-    assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.target), 8);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.flags), 1);
     w.line(&format!(
-        "field CallFeedback.target u64 CALL_FEEDBACK_TARGET nullable scalar stride {}",
+        "field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar stride {}",
         size_of::<CallFeedback>()
     ));
-    w.line("field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar");
     offset!(w, "CALL_FEEDBACK_VALUE_BUCKET", CallFeedback, value_bucket);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.value_bucket), 2);
     w.line("field CallFeedback.value_bucket u16 CALL_FEEDBACK_VALUE_BUCKET nullable scalar");
@@ -325,14 +327,6 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
         keyed_feedback_bits::STRING_KEY | keyed_feedback_bits::MULTIPLE_KEYS | keyed_feedback_bits::OTHER_ELEMENTS,
     );
     w.constant("KEYED_FEEDBACK_TYPED_ARRAY_SHIFT", keyed_feedback_bits::TYPED_ARRAY_SHIFT);
-    offset!(w, "EXECUTABLE_FEEDBACK_ARITH_DATA", ExecutableFeedbackHead, arith);
-    w.line("field ExecutableFeedback.arith u64 EXECUTABLE_FEEDBACK_ARITH_DATA nullable scalar");
-    offset!(w, "EXECUTABLE_FEEDBACK_VALUE_BUCKETS_DATA", ExecutableFeedbackHead, value_buckets);
-    w.line("field ExecutableFeedback.value_buckets u64 EXECUTABLE_FEEDBACK_VALUE_BUCKETS_DATA nullable scalar");
-    offset!(w, "EXECUTABLE_FEEDBACK_CALL_DATA", ExecutableFeedbackHead, call);
-    w.line("field ExecutableFeedback.call u64 EXECUTABLE_FEEDBACK_CALL_DATA nullable scalar");
-    offset!(w, "EXECUTABLE_FEEDBACK_KEYED_DATA", ExecutableFeedbackHead, keyed);
-    w.line("field ExecutableFeedback.keyed u64 EXECUTABLE_FEEDBACK_KEYED_DATA nullable scalar");
 
     w.section("ExecutionContext layout");
     assert_eq!(align_of::<ExecutionContext>(), value_size);
@@ -359,6 +353,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "EXECUTION_CONTEXT_RETURNS_TO_NATIVE_CALLER", "ExecutionContext.returns_to_native_caller", "bool", ExecutionContext, returns_to_native_caller, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_RUNS_JIT_CODE", "ExecutionContext.runs_jit_code", "bool", ExecutionContext, runs_jit_code, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_CALLER_IS_DERIVED_CONSTRUCT", "ExecutionContext.caller_is_derived_construct", "bool", ExecutionContext, caller_is_derived_construct, 1, "nullable", "scalar");
+    field!(w, "EXECUTION_CONTEXT_RETURNS_PROMISE_TO_CALLER", "ExecutionContext.returns_promise_to_caller", "bool", ExecutionContext, returns_promise_to_caller, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_NEW_TARGET", "ExecutionContext.new_target", "Value", ExecutionContext, new_target, 8, "nullable", "scalar");
     let sizeof_execution_context = size!(w, "SIZEOF_EXECUTION_CONTEXT", ExecutionContext);
     w.line("field ExecutionContext.slots Sequence<Value> SIZEOF_EXECUTION_CONTEXT embedded scalar");
@@ -396,11 +391,13 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "VM_EXECUTION_GENERATION", VmHead, execution_generation);
     offset!(w, "VM_PRIMITIVE_STORAGE_CAGE_BASE", VmHead, primitive_storage_cage_base);
     offset!(w, "VM_HEAP_REGION_BASE", VmHead, heap_region_base);
+    offset!(w, "VM_CARD_TABLE", VmHead, card_table);
     offset!(w, "VM_NATIVE_FUNCTION_TABLE_DATA", VmHead, native_function_table_data);
     offset!(w, "VM_BREAKPOINT_CONTROLLER", VmHead, debugger);
     field!(w, "VM_KEYED_PROPERTY_LOOKUP_CACHE_ENTRIES", "VM.keyed_property_lookup_cache_entries", "u64", VmHead, keyed_property_lookup_cache_entries, 8, "nonnull", "scalar");
     w.line("field VM.primitive_storage_cage_base u64 VM_PRIMITIVE_STORAGE_CAGE_BASE nonnull scalar");
     w.line("field VM.heap_region_base u64 VM_HEAP_REGION_BASE nonnull scalar");
+    w.line("field VM.card_table u64 VM_CARD_TABLE nonnull scalar");
     w.line("field VM.native_function_table Sequence<NativeFunctionTableEntry> VM_NATIVE_FUNCTION_TABLE_DATA nonnull scalar");
     offset!(w, "VM_DISPATCH_TABLES", VmHead, dispatch_tables);
     w.line("field VM.dispatch_tables Sequence<u64> VM_DISPATCH_TABLES embedded scalar");
@@ -454,9 +451,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("CallCache layout");
     offset!(w, "CALL_CACHE_CALLEE", CallCache, callee);
     offset!(w, "CALL_CACHE_TARGET", CallCache, target);
+    offset!(w, "CALL_CACHE_FIRST_CALLEE", CallCache, first_callee);
     size!(w, "CALL_CACHE_SIZE", CallCache);
     w.line("field CallCache.callee u64 CALL_CACHE_CALLEE nullable scalar");
     w.line("field CallCache.target u64 CALL_CACHE_TARGET nullable scalar");
+    w.line("field CallCache.first_callee u64 CALL_CACHE_FIRST_CALLEE nullable scalar");
     w.constant("CALL_CACHE_TARGET_TAG_MASK", CALL_CACHE_TARGET_TAG_MASK);
     w.constant("CALL_CACHE_TARGET_NATIVE_FUNCTION", CALL_CACHE_TARGET_NATIVE_FUNCTION);
     w.constant("CALL_CACHE_TARGET_INDEX_SHIFT", CALL_CACHE_TARGET_INDEX_SHIFT);
@@ -536,7 +535,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "SHARED_FUNCTION_INSTANCE_DATA_EXECUTABLE", "SharedFunctionInstanceData.executable", "Executable", SharedFunctionInstanceData, executable, 4, "nullable", "compressed");
     field!(w, "SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA", "SharedFunctionInstanceData.asm_call_metadata", "u64", SharedFunctionInstanceData, asm_call_metadata, 8, "nullable", "scalar");
     w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_CAN_INLINE_CALL", asm_call_metadata::CAN_INLINE_CALL);
-    w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION", asm_call_metadata::NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION);
+    w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_CAN_INLINE_ASYNC_CALL", asm_call_metadata::CAN_INLINE_ASYNC_CALL);
+    w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_FUNCTION_ENVIRONMENT_NEEDED", asm_call_metadata::FUNCTION_ENVIRONMENT_NEEDED);
     w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_USES_THIS", asm_call_metadata::USES_THIS);
     w.constant("SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_STRICT", asm_call_metadata::STRICT);
 
@@ -546,8 +546,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("PrimitiveString layout");
     field!(w, "PRIMITIVE_STRING_DEFERRED_KIND_AND_FLAGS", "PrimitiveString.deferred_kind_and_flags", "u8", PrimitiveString, deferred_kind_and_flags, 1, "nullable", "scalar");
     field!(w, "PRIMITIVE_STRING_LENGTH_IN_UTF16_CODE_UNITS", "PrimitiveString.length_in_utf16_code_units", "u32", PrimitiveString, length_in_utf16_code_units, 4, "nullable", "scalar");
-    assert_eq!(size_of_field(|string: &PrimitiveString| &string.utf16_string), 8);
-    let utf16_string_offset = offset!(w, "PRIMITIVE_STRING_UTF16_STRING", PrimitiveString, utf16_string);
+    assert_eq!(size_of_field(|string: &PrimitiveString| &string.storage), 8);
+    let utf16_string_offset = offset!(w, "PRIMITIVE_STRING_UTF16_STRING", PrimitiveString, storage);
     w.line("field PrimitiveString.utf16_data Utf16StringData PRIMITIVE_STRING_UTF16_STRING nullable scalar");
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_NONE", DeferredKind::None as u8);
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_INLINE", DeferredKind::Inline as u8);
@@ -608,19 +608,22 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("TypedArrayBase layout");
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, array_length);
-    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, byte_offset);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length);
+    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
-    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
+    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, window.cached_data_offset, 8, "nullable", "scalar");
     w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
+    let card_shift = 9;
+    w.constant("CARD_SHIFT", card_shift);
+    let _ = writeln!(w.static_assertions, "const _: () = assert!(libgc_api::layout::CARD_SHIFT == {card_shift});");
 
     w.section("ByteLength layout");
     w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
     size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, array_length.length);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, window.length.length);
     w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, array_length.alternative_index);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, window.length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");
     w.constant("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);

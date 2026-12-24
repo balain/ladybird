@@ -29,9 +29,6 @@ extern "C" void* ladybird_gfx_decoded_image_frame_retain(void const* frame, Gfx:
         .id = typed_frame.id(),
         .width = typed_frame.width(),
         .height = typed_frame.height(),
-        .natural_width = typed_frame.natural_size().width(),
-        .natural_height = typed_frame.natural_size().height(),
-        .image_id = typed_frame.image_id(),
         .bitmap_format_value = to_underlying(typed_frame.format()),
         .alpha_type_value = to_underlying(typed_frame.alpha_type()),
         .pixels = typed_frame.pixels().data(),
@@ -58,6 +55,12 @@ DecodedImageFrame::SharedIdentity::~SharedIdentity()
 {
     if (auto observer = s_identity_destruction_observer.load(AK::MemoryOrder::memory_order_acquire))
         observer(*this);
+}
+
+u64 DecodedImageFrame::allocate_id()
+{
+    static Atomic<u64> s_next_id { 1 };
+    return s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
 }
 
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_shared_memory(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
@@ -114,13 +117,12 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_with_id(u64 id, Bitmap cons
     return frame;
 }
 
-DecodedImageFrame DecodedImageFrame::with_new_id() const
+DecodedImageFrame DecodedImageFrame::with_pixels_reinterpreted_in(ColorSpace color_space) const
 {
     auto frame = *this;
-    frame.m_identity = adopt_ref(*new SharedIdentity(next_id()));
+    frame.m_identity = adopt_ref(*new SharedIdentity(allocate_id()));
     frame.m_identity->m_gain_map = m_identity->m_gain_map;
-    frame.m_identity->m_natural_size = m_identity->m_natural_size;
-    frame.m_identity->m_image_id = m_identity->m_image_id;
+    frame.m_color_space = move(color_space);
     return frame;
 }
 

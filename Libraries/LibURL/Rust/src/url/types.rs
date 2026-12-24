@@ -314,6 +314,17 @@ impl From<UrlRef<'_>> for Url {
     }
 }
 
+impl Url {
+    /// The URL without its blob URL entry, which may only be read on the thread of the entry.
+    pub fn into_url_without_blob_url_entry(self) -> Url<String, ()> {
+        Url {
+            serialization: self.serialization,
+            components: self.components,
+            blob_url_entry: (),
+        }
+    }
+}
+
 impl From<Url> for String {
     fn from(url: Url) -> Self {
         url.serialization
@@ -723,5 +734,9 @@ impl Url {
     // https://url.spec.whatwg.org/#concept-url-blob-entry
     pub fn blob_url_entry(&self) -> Option<&BlobUrlEntry> {
         self.blob_url_entry.as_ref()
+    }
+
+    pub fn set_blob_url_entry(&mut self, entry: Option<BlobUrlEntry>) {
+        self.blob_url_entry = entry;
     }
 }

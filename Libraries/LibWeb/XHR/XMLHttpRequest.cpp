@@ -27,7 +27,6 @@
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Page/Page.h>
@@ -40,7 +39,6 @@ namespace Web::XHR {
 extern "C" {
 
 // Defined in Bindings/Rust/src/xhr/exports.rs.
-void* web_rust_xhr_create(HTML::EnvironmentSettingsObject&);
 void web_rust_xhr_process_request_body_chunk_length(void* xhr, Fetch::Infrastructure::Request*, u64 request_body_length, u64 bytes_length);
 void web_rust_xhr_process_request_end_of_body(void* xhr, Fetch::Infrastructure::Request*, u64 request_body_length);
 void web_rust_xhr_process_response(void* xhr, Fetch::Infrastructure::Request*, Fetch::Infrastructure::ResponseView*);
@@ -54,11 +52,6 @@ Fetch::Infrastructure::Body* web_xhr_document_as_body(Streams::ReadableStream& s
 Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Bindings::HostDefined const&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
 void web_xhr_pause_until_sync_send_is_over(void* sync_send);
 DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding);
-}
-
-GC::Ref<XMLHttpRequest> XMLHttpRequest::create(HTML::EnvironmentSettingsObject& settings_object)
-{
-    return *static_cast<XMLHttpRequest*>(web_rust_xhr_create(settings_object));
 }
 
 bool web_xhr_document_is_html_document(DOM::Document const& document)
@@ -198,7 +191,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
     // 5. If finalMIME is an HTML MIME type, then:
     Optional<Utf16String> charset;
     GC::Ptr<DOM::Document> document;
-    auto& global_scope = HTML::global_window_or_worker_global_scope(relevant_settings_object);
+    auto& global_scope = as<DOM::EventTarget>(relevant_settings_object.global_object_impl());
     auto& page = [&]() -> Page& {
         if (auto* window = as_if<HTML::Window>(&global_scope))
             return window->page();
@@ -215,7 +208,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
             charset = Utf16String::from_utf8(*final_encoding_name);
 
         // 5.2. If charset is null, prescan the first 1024 bytes of xhr’s received bytes and if that does not terminate unsuccessfully then let charset be the return value.
-        document = DOM::Document::create(page, global_scope.this_impl());
+        document = DOM::Document::create(page, global_scope);
         if (!charset.has_value())
             if (auto found_charset = HTML::run_prescan_byte_stream_algorithm(received_bytes); found_charset.has_value())
                 charset = Utf16String::from_utf8(*found_charset);
@@ -236,7 +229,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
 
     // 6. Otherwise, let document be a document that represents the result of running the XML parser with XML scripting support disabled on xhr’s received bytes. If that fails (unsupported character encoding, namespace well-formedness error, etc.), then return null.
     else {
-        document = DOM::XMLDocument::create(page, global_scope.this_impl(), response->url().value_or({}));
+        document = DOM::Document::create<DOM::XMLDocument>(page, global_scope, response->url().value_or({}));
         if (!Web::build_xml_document(*document, received_bytes, final_encoding_name, XMLScriptingSupport::Disabled))
             return nullptr;
     }

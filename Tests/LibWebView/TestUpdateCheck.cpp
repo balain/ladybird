@@ -37,7 +37,8 @@ static constexpr auto RELEASES = R"~~~({
       "downloads": [
         { "platform": "source", "name": "ladybird-2026.46.10-source.tar.xz" },
         { "platform": "macOS", "architecture": "arm64", "name": "ladybird-2026.46.10-macOS-arm64.dmg", "minimum_macos_version": "15.0" },
-        { "platform": "Linux", "architecture": "x86_64", "name": "ladybird-2026.46.10-Linux-x86_64.AppImage" }
+        { "platform": "Linux", "architecture": "x86_64", "name": "ladybird-2026.46.10-Linux-x86_64.AppImage" },
+        { "platform": "Windows", "architecture": "x64", "name": "ladybird-2026.46.10-Windows-x64.exe" }
       ],
       "repositories": {
         "apt": {
@@ -175,6 +176,32 @@ TEST_CASE(an_appimage_takes_the_newest_appimage_of_its_architecture)
     EXPECT_EQ(newest_for(linux_system(InstallMethod::AppImage, Architecture::X86_64)), "2026.46.10"sv);
     EXPECT_EQ(newest_for(linux_system(InstallMethod::AppImage, Architecture::AArch64)), "2026.46.9"sv);
     EXPECT(!newest_for(linux_system(InstallMethod::AppImage, Architecture::Other)).has_value());
+}
+
+TEST_CASE(a_windows_installation_takes_the_newest_windows_download_of_its_architecture)
+{
+    EXPECT_EQ(newest_for(linux_system(InstallMethod::Windows, Architecture::X86_64)), "2026.46.10"sv);
+    EXPECT(!newest_for(linux_system(InstallMethod::Windows, Architecture::AArch64)).has_value());
+    EXPECT(!newest_for(linux_system(InstallMethod::Windows, Architecture::Other)).has_value());
+}
+
+TEST_CASE(a_check_result_follows_from_the_newest_release_for_the_system)
+{
+    using Kind = WebView::UpdateCheckResult::Kind;
+    WebView::AvailableUpdate newest { .version = "2026.46.10"_string, .release_notes = {}, .install_method = InstallMethod::Windows };
+
+    auto result = WebView::update_check_result_for(newest, "2026.46.9"sv);
+    EXPECT_EQ(result.kind, Kind::UpdateAvailable);
+    EXPECT_EQ(result.update->version, "2026.46.10"sv);
+
+    EXPECT_EQ(WebView::update_check_result_for(newest, "2026.46.10"sv).kind, Kind::UpToDate);
+
+    result = WebView::update_check_result_for(newest, "2026.47.0"sv);
+    EXPECT_EQ(result.kind, Kind::NewerThanReleases);
+    EXPECT_EQ(result.update->version, "2026.46.10"sv);
+
+    EXPECT_EQ(WebView::update_check_result_for({}, "2026.46.10"sv).kind, Kind::NoReleaseForSystem);
+    EXPECT_EQ(WebView::update_check_result_for(newest, "1.0-dev"sv).kind, Kind::UpToDate);
 }
 
 TEST_CASE(a_feed_without_releases_is_an_error)

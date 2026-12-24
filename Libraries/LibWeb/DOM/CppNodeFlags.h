@@ -10,13 +10,13 @@
 
 namespace Web::DOM {
 
-// The flags of a node that only C++ reads and writes, which the node keeps in the last byte of its core (see
-// Rust/src/dom/node_core.rs), beside the core's own flags, so that DOM::Node does not grow.
+// Shared with Rust's CppNodeFlags (see Rust/src/dom/node_core.rs). Keep these in the
+// last byte of the node core, beside its other flags, so that DOM::Node does not grow.
 struct CppNodeFlags {
     bool has_layout_box : 1 { false };
     bool has_committed_box : 1 { false };
-    // OPTIMIZATION: Whether an element or Text node holds an assigned slot, see Node::has_assigned_slot() and
-    //               SlottableMixin::set_assigned_slot().
+    // OPTIMIZATION: Whether an element or Text node holds an assigned slot, which libweb_rust sets, see
+    //               Node::has_assigned_slot().
     bool has_assigned_slot : 1 { false };
     bool inside_blocking_wheel_event_handler : 1 { false };
     bool style_arrival_pending : 1 { false };

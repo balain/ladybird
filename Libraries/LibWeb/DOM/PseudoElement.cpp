@@ -14,7 +14,6 @@
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::DOM {
 
@@ -80,13 +79,12 @@ void SyntheticPseudoElement::update_animated_properties(Badge<Web::Animations::E
 
 static void republish_clip_path_references_if_needed(GC::Ptr<Element> originating_element, CSS::PseudoElement type, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
 {
-    if (type != CSS::PseudoElement::Before && type != CSS::PseudoElement::After)
+    if (!originating_element || (type != CSS::PseudoElement::Before && type != CSS::PseudoElement::After))
         return;
-    if (!originating_element || is<SVG::SVGElement>(*originating_element) || originating_element->style_node_id() == 0)
+    if (!old_style.may_name_svg_resource() && !new_style.may_name_svg_resource())
         return;
-    if (!Layout::clip_path_is_url(old_style) && !Layout::clip_path_is_url(new_style))
-        return;
-    Layout::publish_pseudo_element_clip_path_references(*originating_element);
+    Layout::RustFFI::rust_svg_publish_pseudo_element_clip_paths(originating_element->document().layout_node_arena().host(), originating_element.ptr(), old_style.groups(),
+        originating_element->style_record_groups(CSS::PseudoElement::Before), originating_element->style_record_groups(CSS::PseudoElement::After));
 }
 
 void SyntheticPseudoElement::replace_installed_style(Layout::BegunRead const& read, CSS::InstalledStyle style)
@@ -100,7 +98,7 @@ void SyntheticPseudoElement::replace_installed_style(Layout::BegunRead const& re
     // The pseudo-element holds the record it installed before until the engine takes the new one in, so the layout node
     // reads what it moves from before the pseudo-element lets go of it.
     if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->set_style_record_identity(m_installed_style);
+        layout_node->set_style_record_identity(m_installed_style, *m_originating_element);
     if (auto style_node_id = m_originating_element->style_node_id(); style_node_id != 0)
         CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(style_computer.style_engine().host(), style_node_id, to_underlying(type()), {}, style_record_identity.value(), held_before.record_pointer());
     republish_clip_path_references_if_needed(m_originating_element, type(), held_before, m_installed_style);
@@ -116,7 +114,7 @@ void SyntheticPseudoElement::swap_in_style_record(Layout::BegunRead const& read,
         return;
     auto held_before = exchange(m_installed_style, move(style));
     if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->set_style_record_identity(m_installed_style);
+        layout_node->set_style_record_identity(m_installed_style, *m_originating_element);
     republish_clip_path_references_if_needed(m_originating_element, type(), held_before, m_installed_style);
 }
 

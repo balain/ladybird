@@ -22,12 +22,10 @@
 #include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWeb/CSS/StyleStructRef.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
@@ -106,30 +104,30 @@ inline Gfx::ScalingMode to_gfx_scaling_mode(ImageRendering css_value, Gfx::IntSi
 }
 
 // Every ComputedValues style value group, in vtable registration order:
-// G(enumerator, member path, sharing-info name).
-#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)                          \
-    G(InheritedListTableValues, m_inherited.list_table, "inheritedListTable")    \
-    G(InheritedUIValues, m_inherited.ui, "inheritedUI")                          \
-    G(InheritedSVGValues, m_inherited.svg, "inheritedSVG")                       \
-    G(InheritedTextValues, m_inherited.text, "inheritedText")                    \
-    G(FontValues, m_inherited.font, "font")                                      \
-    G(AnimationValues, m_noninherited.animation, "animation")                    \
-    G(SVGResetValues, m_noninherited.svg_reset, "svgReset")                      \
-    G(GridValues, m_noninherited.grid, "grid")                                   \
-    G(AnchorValues, m_noninherited.anchor, "anchor")                             \
-    G(ContentValues, m_noninherited.content_data, "content")                     \
-    G(AlignmentValues, m_noninherited.alignment, "alignment")                    \
-    G(MiscLayoutValues, m_noninherited.misc_layout, "miscLayout")                \
-    G(MiscInteractionValues, m_noninherited.misc_interaction, "miscInteraction") \
-    G(EffectsValues, m_noninherited.effects, "effects")                          \
-    G(MaskValues, m_noninherited.mask_data, "mask")                              \
-    G(TextResetValues, m_noninherited.text_reset, "textReset")                   \
-    G(TransformValues, m_noninherited.transform, "transform")                    \
-    G(BackgroundValues, m_noninherited.background, "background")                 \
-    G(BorderValues, m_noninherited.border, "border")                             \
-    G(SizingValues, m_noninherited.sizing, "sizing")                             \
-    G(SurroundValues, m_noninherited.surround, "surround")                       \
-    G(BoxValues, m_noninherited.box, "box")
+// G(enumerator, member path).
+#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)       \
+    G(InheritedListTableValues, m_inherited.list_table)       \
+    G(InheritedUIValues, m_inherited.ui)                      \
+    G(InheritedSVGValues, m_inherited.svg)                    \
+    G(InheritedTextValues, m_inherited.text)                  \
+    G(FontValues, m_inherited.font)                           \
+    G(AnimationValues, m_noninherited.animation)              \
+    G(SVGResetValues, m_noninherited.svg_reset)               \
+    G(GridValues, m_noninherited.grid)                        \
+    G(AnchorValues, m_noninherited.anchor)                    \
+    G(ContentValues, m_noninherited.content_data)             \
+    G(AlignmentValues, m_noninherited.alignment)              \
+    G(MiscLayoutValues, m_noninherited.misc_layout)           \
+    G(MiscInteractionValues, m_noninherited.misc_interaction) \
+    G(EffectsValues, m_noninherited.effects)                  \
+    G(MaskValues, m_noninherited.mask_data)                   \
+    G(TextResetValues, m_noninherited.text_reset)             \
+    G(TransformValues, m_noninherited.transform)              \
+    G(BackgroundValues, m_noninherited.background)            \
+    G(BorderValues, m_noninherited.border)                    \
+    G(SizingValues, m_noninherited.sizing)                    \
+    G(SurroundValues, m_noninherited.surround)                \
+    G(BoxValues, m_noninherited.box)
 
 class StyleEngine;
 
@@ -277,11 +275,6 @@ public:
 
     RefPtr<StyleValue const> computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
 
-    // The stored Rust style value that IS the property's computed value, for the properties that
-    // keep one; null for every other property, and for a stored value that is currently absent.
-    // Callers can serialize straight from the returned handle without minting a wrapper.
-    RustStyleValueHandle const* stored_style_value_handle(PropertyID) const;
-
     // The style record this style is a view of, or is copied from, where it has one.
     StyleRecordRef const& record() const { return m_record; }
 
@@ -295,17 +288,6 @@ public:
     void const* style_group_payload(StyleGroupIndex) const;
 
     static constexpr size_t inherited_style_group_count = 7;
-
-    // Calls back with (name, shared_with_parent, is_default) for every style value group,
-    // for introspecting how well group sharing is working (see internals.styleGroupSharingInfo()).
-    template<typename Callback>
-    void for_each_style_group_sharing_state(ComputedValues const* parent, Callback callback) const
-    {
-#define LIBWEB_VISIT_STYLE_GROUP(name, path, sharing_name) \
-    callback(sharing_name##sv, parent ? path.ptr_equals(parent->path) : false, path.is_default());
-        LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(LIBWEB_VISIT_STYLE_GROUP)
-#undef LIBWEB_VISIT_STYLE_GROUP
-    }
 
     bool is_property_important(PropertyID) const;
 
@@ -324,7 +306,6 @@ public:
     Float float_() const { return float_from_reset_bits(m_noninherited.reset_bits); }
     ContentVisibility content_visibility() const { return static_cast<ContentVisibility>(m_noninherited.misc_layout->content_visibility); }
     ReadonlySpan<ComputedValuesFFI::ComputedCursor> cursor() const { return m_inherited.ui->cursor_span(); }
-    NonnullRefPtr<StyleValue const> computed_content() const { return m_noninherited.content_data->computed_content_value(); }
     bool content_is_normal() const { return m_noninherited.content_data->content_is_normal(); }
     Display display() const { return display_from_ffi_display(m_noninherited.box->display); }
     Display display_before_box_type_transformation() const { return display_from_ffi_display(m_noninherited.box->display_before_box_type_transformation); }
@@ -370,9 +351,7 @@ public:
 
     Gfx::FontCascadeList const& font_list() const { return m_inherited.font->font_list_value(); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
-    double font_size_for_lengths() const { return m_inherited.font->font_size_for_lengths(); }
     double font_weight() const { return m_inherited.font->font_weight; }
-    CSSPixels line_height() const { return m_inherited.font->line_height_used_value(); }
 
     int math_depth() const { return m_inherited.font->math_depth; }
 
@@ -459,8 +438,6 @@ public:
 
         WEB_API Gfx::FontCascadeList const& font_list_value() const;
         FontStyleKeyword font_style_keyword() const;
-        CSSPixels line_height_used_value() const { return CSSPixels::from_raw(ComputedValuesFFI::rust_font_values_line_height_used_raw(this)); }
-        double font_size_for_lengths() const { return ComputedValuesFFI::rust_font_values_font_size_for_lengths(this); }
     };
 
 private:
@@ -514,11 +491,6 @@ public:
 
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
-
-        Optional<URL> mask_source_url() const;
-        // https://drafts.fxtf.org/css-masking/#the-clip-path
-        // TODO: Support basic shapes and geometry boxes.
-        Optional<URL> clip_path_value() const;
     };
 
     struct TextResetValues : ComputedValuesFFI::TextResetValues {
@@ -534,7 +506,6 @@ public:
     struct ContentValues : ComputedValuesFFI::ContentValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::ContentValues);
 
-        NonnullRefPtr<StyleValue const> computed_content_value() const;
         bool content_is_normal() const;
     };
 

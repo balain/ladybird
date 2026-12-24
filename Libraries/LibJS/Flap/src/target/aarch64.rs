@@ -115,6 +115,7 @@ pub(crate) enum MemoryAddressing {
     Base,
     UnsignedImmediate,
     UnscaledImmediate,
+    PreIndexed,
     Register,
     ShiftedRegister(AddressIndexShift),
 }
@@ -362,6 +363,7 @@ define_machine_opcodes! {
     [Multiply64] => Self::Multiply64 => [[R, R, R]] printing simple!("mul"; native(0), native(1), native(2));
     [SignedMultiplyLong32] => Self::SignedMultiplyLong32 => [[R, R, R]] printing simple!("smull"; native(0), word(1), word(2));
     [CompareRegister(IntegerWidth)] => Self::CompareRegister(width) => [[R, R]] printing simple!("cmp"; integer(0, width), integer(1, width));
+    [CompareTag] => Self::CompareTag => [[R, R]] printing simple!("cmp"; native(0), native(1), SimpleOperand::Literal("lsr #48"));
     [CompareImmediate(IntegerWidth)] => Self::CompareImmediate(width) => [[R, I]] encoding {
         immediate(1).is_some_and(|value| (0..=4095).contains(&value))
     } printing simple!("cmp"; integer(0, width), SimpleOperand::HashImmediate(1, false));
@@ -558,7 +560,7 @@ fn memory_address_is_encodable(
                     .displacement
                     .is_some_and(|offset| unsigned_memory_offset_fits(width, offset))
         }
-        MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             address.index.is_none()
                 && address.scale.is_none()
                 && address
@@ -1017,7 +1019,7 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Pinned: x19(dispatch), x20(vm), x21(ip), x26(pb), x27(values), x28(exec_ctx)
     // x21 = ip (instruction pointer = pb + pc), the primary dispatch register.
     // x25 is only used when DSL code writes to pc directly (rare).
-    // x22 = INT32_TAG, x23 = BOOLEAN_TAG, x24 = heap region base.
+    // x22 = INT32_TAG, x23 = primitive storage cage mask, x24 = heap region base.
     // d8 is pinned to hold CANON_NAN_BITS (callee-saved FP register).
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -1077,13 +1079,11 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Used by canonicalize_nan to avoid materializing the constant each time.
     emit_mov_imm(out, registers::X9, canon_nan);
     w!(out, "    fmov d8, x9              // d8 = CANON_NAN_BITS");
-    // Pin frequently-compared tag constants in callee-saved registers.
-    let int32_tag = runtime[KnownLayoutConstant::Int32Tag];
-    let boolean_tag = runtime[KnownLayoutConstant::BooleanTag];
-    emit_mov_imm(out, registers::X22, int32_tag);
+    emit_mov_imm(out, registers::X22, runtime[KnownLayoutConstant::Int32Tag]);
     w!(out, "    // x22 = INT32_TAG");
-    emit_mov_imm(out, registers::X23, boolean_tag);
-    w!(out, "    // x23 = BOOLEAN_TAG");
+    // The mask is fixed before interpreter entry. Keep it across calls for typed array and feedback accesses.
+    emit_symbol_addr(out, "x23", "asm_cage_offset_mask", fmt);
+    w!(out, "    ldr x23, [x23]");
     w!(out, "    // x24 = heap region base");
 
     // Dispatch to first instruction (x21 = pb + entry_point)
@@ -1176,11 +1176,16 @@ fn format_machine_memory_address(address: &MachineMemoryAddress, addressing: Mem
             };
             format!("[{}]", address.base)
         }
-        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             let (None, None, Some(offset)) = (address.index, address.scale, address.displacement) else {
                 unreachable!("finalized AArch64 immediate address has invalid components")
             };
-            format!("[{}, #{offset}]", address.base)
+            let writeback = if addressing == MemoryAddressing::PreIndexed {
+                "!"
+            } else {
+                ""
+            };
+            format!("[{}, #{offset}]{writeback}", address.base)
         }
         MemoryAddressing::Register => {
             let (Some(index), None, None) = (address.index, address.scale, address.displacement) else {
@@ -1603,6 +1608,24 @@ mod tests {
         assert!(is_logical_immediate(IntegerWidth::U64, 0xffff));
         assert!(!is_logical_immediate(IntegerWidth::U64, 0));
         assert!(!is_logical_immediate(IntegerWidth::U64, u64::MAX));
+    }
+
+    #[test]
+    fn advances_the_instruction_pointer_in_the_opcode_load_when_the_size_fits() {
+        let dispatch = |size| {
+            let mut program = coff_program(vec![SourceInstruction {
+                opcode: opcode(Operation::Control(
+                    crate::target::description::ControlOperation::DispatchNext,
+                )),
+                operands: vec![],
+            }]);
+            program.handlers[0].size = Some(size);
+            generate(&program)
+        };
+        assert!(dispatch(255).contains("    ldrb w9, [x21, #255]!"));
+        let large = dispatch(256);
+        assert!(large.contains("    add x21, x21, #256"));
+        assert!(!large.contains("    ldrb w9, [x21, #256]!"));
     }
 
     #[test]

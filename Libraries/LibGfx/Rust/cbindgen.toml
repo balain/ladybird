@@ -11,6 +11,9 @@ tab_width = 4
 no_includes = true
 sys_includes = ["stdint.h", "stddef.h"]
 usize_is_size_t = true
+includes = ["AK/Span.h", "AK/Utf16FlyString.h", "LibGfx/Forward.h"]
+# NB: See LibIPC/TransportHandleFFI.h, which only the callers of these functions need.
+after_includes = "\nstruct LadybirdIPCTransportHandle;"
 namespaces = ["Gfx", "FFI"]
 
 # The byte layout the filter codec writes is defined by these enums, and the C++ reader that
@@ -29,7 +32,20 @@ include = [
     "HbDrawState",
     "HbOtMathGlyphVariant",
     "HbOtMathGlyphPart",
+    "HbAatLayoutFeatureSelectorInfo",
+    "HbOtNameEntry",
+    "HbOtVarAxisInfo",
+    "HbVariation",
+    "FontFacts",
+    "TypefaceFacts",
+    "FrozenFontListRef",
 ]
+
+# NB: The spans and strings that Rust lends or borrows have the layout of AK's.
+[export.rename]
+"Span" = "AK::ReadonlySpan"
+"Utf16FlyString" = "AK::Utf16FlyString"
+"FfiTransportHandle" = "LadybirdIPCTransportHandle"
 
 [parse]
 parse_deps = false

@@ -24,6 +24,7 @@ use super::node_ref::NodeRef;
 use super::raw_buffer::{RawBuffer, reallocate};
 use super::strings::FlyStringField;
 use crate::stage::MainThread;
+use crate::stage::OnMainThread;
 
 /// Where the cell of an event holds its core, in bytes from its start, which the bindings assert.
 pub const EVENT_CORE_OFFSET: usize = 24;
@@ -479,6 +480,11 @@ impl EventCore {
     }
 
     #[inline(always)]
+    pub fn set_composed(&self, composed: bool) {
+        self.composed.set(composed);
+    }
+
+    #[inline(always)]
     pub fn unset_canceled(&self) {
         self.canceled.set(false);
     }
@@ -664,15 +670,27 @@ pub struct EventRef {
 
 impl EventRef {
     /// The event `cell` is, as an FFI entry point that holds a main thread token is handed it.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be a live event, which the caller keeps alive for as long as the reference is held.
+    /// The reference to the cell shows that it is live, and the stack that holds the result keeps it alive from there.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &EventCell, _main_thread: &MainThread<'_>) -> Self {
+    pub(crate) fn from_cell(cell: &EventCell, _main_thread: &MainThread<'_>) -> Self {
         Self {
             cell: NonNull::from(cell),
         }
+    }
+
+    /// The event `cell` is, which the caller holds on the stack for as long as it holds the reference.
+    #[inline(always)]
+    pub fn of(_: impl OnMainThread, cell: &EventCell) -> Self {
+        Self {
+            cell: NonNull::from(cell),
+        }
+    }
+
+    /// The start of the event's cell, as the bindings take it.
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &EventCell {
+        // SAFETY: The event is alive for as long as the reference is held.
+        unsafe { self.cell.as_ref() }
     }
 
     /// Whether the event's isTrusted attribute is initialized to true.

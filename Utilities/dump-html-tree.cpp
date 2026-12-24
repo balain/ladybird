@@ -17,13 +17,13 @@
 #include <LibGfx/Palette.h>
 #include <LibMain/Main.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/DOM/QualifiedName.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
@@ -92,7 +92,7 @@ private:
     GC::Ptr<Web::Page> m_page;
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Queue<Web::QueuedInputEvent> m_input_event_queue;
-    Web::HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = NumericLimits<u64>::max() };
+    Web::HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = Web::HTML::CrossProcessId::in_process_namespace_id };
 };
 
 GC_DEFINE_ALLOCATOR(DumpHTMLTreePageClient);
@@ -180,13 +180,13 @@ static void dump_children(Web::DOM::Node const& node, size_t indent)
         dump_tree(*child, indent);
 }
 
-static void dump_attribute(Web::DOM::Attr const& attribute, size_t indent)
+static void dump_attribute(Web::DOM::QualifiedName const& name, Utf16String const& value, size_t indent)
 {
     dump_line_prefix(indent);
-    out("@{}", attribute.name());
-    if (attribute.namespace_uri().has_value())
-        out(" namespace=\"{}\"", namespace_label(attribute.namespace_uri()));
-    outln(" value=\"{}\"", escape_for_dump(attribute.value()));
+    out("@{}", name.as_string());
+    if (name.namespace_().has_value())
+        out(" namespace=\"{}\"", namespace_label(name.namespace_()));
+    outln(" value=\"{}\"", escape_for_dump(value));
 }
 
 static void dump_element(Web::DOM::Element const& element, size_t indent)
@@ -197,20 +197,21 @@ static void dump_element(Web::DOM::Element const& element, size_t indent)
         out(" prefix=\"{}\"", element.prefix().value());
     outln(" namespace=\"{}\">", namespace_label(element.namespace_uri()));
 
-    element.for_each_attribute([&](auto const& attribute) {
-        dump_attribute(attribute, indent + 1);
+    element.for_each_attribute([&](Web::DOM::QualifiedName const& name, Utf16String const& value) {
+        dump_attribute(name, value, indent + 1);
     });
 
-    if (auto shadow_root = element.shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
+    if (auto shadow_root = element.shadow_root(); shadow_root && !is_user_agent_internal(*shadow_root)) {
+        auto flags = shadow_root_core(*shadow_root).flags;
         dump_line_prefix(indent + 1);
-        out("#shadow-root mode=\"{}\"", shadow_root->mode() == Web::DOM::ShadowRootMode::Open ? "open"sv : "closed"sv);
-        if (shadow_root->declarative())
+        out("#shadow-root mode=\"{}\"", is_closed(*shadow_root) ? "closed"sv : "open"sv);
+        if (flags & Web::DOM::RustFFI::SHADOW_ROOT_DECLARATIVE)
             out(" declarative");
-        if (shadow_root->clonable())
+        if (flags & Web::DOM::RustFFI::SHADOW_ROOT_CLONABLE)
             out(" clonable");
-        if (shadow_root->serializable())
+        if (flags & Web::DOM::RustFFI::SHADOW_ROOT_SERIALIZABLE)
             out(" serializable");
-        if (shadow_root->delegates_focus())
+        if (flags & Web::DOM::RustFFI::SHADOW_ROOT_DELEGATES_FOCUS)
             out(" delegates-focus");
         outln();
         dump_children(*shadow_root, indent + 2);
@@ -239,12 +240,12 @@ static void dump_tree(Web::DOM::Node const& node, size_t indent)
         auto const& doctype = as<Web::DOM::DocumentType>(node);
         dump_line_prefix(indent);
         out("<!DOCTYPE");
-        if (!doctype.name().is_empty())
-            out(" {}", doctype.name());
-        if (!doctype.public_id().is_empty())
-            out(" public_id=\"{}\"", escape_for_dump(doctype.public_id()));
-        if (!doctype.system_id().is_empty())
-            out(" system_id=\"{}\"", escape_for_dump(doctype.system_id()));
+        if (auto name = doctype.node_name(); !name.is_empty())
+            out(" {}", name);
+        if (auto public_id = Web::DOM::document_type_public_id(doctype); !public_id.is_empty())
+            out(" public_id=\"{}\"", escape_for_dump(public_id));
+        if (auto system_id = Web::DOM::document_type_system_id(doctype); !system_id.is_empty())
+            out(" system_id=\"{}\"", escape_for_dump(system_id));
         outln(">");
         break;
     }
@@ -258,24 +259,22 @@ static void dump_tree(Web::DOM::Node const& node, size_t indent)
         break;
     case Web::DOM::NodeType::TEXT_NODE:
         dump_line_prefix(indent);
-        outln("#text \"{}\"", escape_for_dump(as<Web::DOM::CharacterData>(node).data()));
+        outln("#text \"{}\"", escape_for_dump(Web::DOM::data_of(as<Web::DOM::CharacterData>(node))));
         break;
     case Web::DOM::NodeType::COMMENT_NODE:
         dump_line_prefix(indent);
-        outln("#comment \"{}\"", escape_for_dump(as<Web::DOM::CharacterData>(node).data()));
+        outln("#comment \"{}\"", escape_for_dump(Web::DOM::data_of(as<Web::DOM::CharacterData>(node))));
         break;
     case Web::DOM::NodeType::CDATA_SECTION_NODE:
         dump_line_prefix(indent);
-        outln("#cdata-section \"{}\"", escape_for_dump(as<Web::DOM::CharacterData>(node).data()));
+        outln("#cdata-section \"{}\"", escape_for_dump(Web::DOM::data_of(as<Web::DOM::CharacterData>(node))));
         break;
     case Web::DOM::NodeType::PROCESSING_INSTRUCTION_NODE:
         dump_line_prefix(indent);
-        outln("#processing-instruction \"{}\"", escape_for_dump(as<Web::DOM::CharacterData>(node).data()));
-        break;
-    case Web::DOM::NodeType::ATTRIBUTE_NODE:
-        dump_attribute(as<Web::DOM::Attr>(node), indent);
+        outln("#processing-instruction \"{}\"", escape_for_dump(Web::DOM::data_of(as<Web::DOM::CharacterData>(node))));
         break;
     case Web::DOM::NodeType::INVALID:
+    case Web::DOM::NodeType::ATTRIBUTE_NODE:
     case Web::DOM::NodeType::ENTITY_REFERENCE_NODE:
     case Web::DOM::NodeType::ENTITY_NODE:
     case Web::DOM::NodeType::NOTATION_NODE:
@@ -346,7 +345,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     [[maybe_unused]] auto& event_loop = Core::EventLoop::initialize_for_current_thread();
     Web::Platform::EventLoopPlugin::install(*new Web::Platform::EventLoopPlugin);
-    Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(false));
+    Web::Platform::FontPlugin::install(false);
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
 
     auto page_client = DumpHTMLTreePageClient::create();

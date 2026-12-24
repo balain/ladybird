@@ -9,7 +9,7 @@
 //! Where the ink of the glyphs of a run is, from the extents and outlines HarfBuzz gives for them.
 
 use crate::font::FontHandle;
-use crate::harfbuzz::{self, HbDrawFuncs, HbDrawState, HbGlyphExtents};
+use crate::harfbuzz::{self, HbDrawFuncs, HbDrawState, HbGlyphExtents, ImmutableDrawFuncs};
 use crate::text_layout::PlacedGlyph;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
@@ -24,7 +24,7 @@ fn max<T: PartialOrd>(a: T, b: T) -> T {
 }
 
 /// The horizontal and vertical scale of the font's HarfBuzz font, or None if either is not positive.
-fn harfbuzz_scale(font: &FontHandle) -> Option<(c_int, c_int)> {
+pub(crate) fn harfbuzz_scale(font: &FontHandle) -> Option<(c_int, c_int)> {
     let mut x_scale: c_int = 0;
     let mut y_scale: c_int = 0;
     // SAFETY: The handle keeps the font, and with it its immutable HarfBuzz font, live.
@@ -93,7 +93,7 @@ pub(crate) fn ink_bounding_box(font: &FontHandle, glyphs: impl Iterator<Item = P
             continue;
         };
         let origin_x = glyph.x * scale;
-        let origin_y = (glyph.y + facts.ascent) * scale;
+        let origin_y = (glyph.y + facts.metrics.ascent) * scale;
         // HarfBuzz extents have y pointing up, so `height` is negative for ink above the baseline.
         bounds.unite(Rect {
             x: origin_x + extents.x_bearing as f32 * units_to_pixels_x,
@@ -376,21 +376,12 @@ unsafe extern "C" fn cubic_to(
     ink_extent.add_cubic(current_point, control1, control2, to);
 }
 
-/// HarfBuzz's draw functions that feed an `InkExtentInBand`.
-struct InkExtentDrawFuncs(*mut HbDrawFuncs);
-
-// SAFETY: The draw functions are made immutable before anything else sees them, and HarfBuzz lets any number of threads
-//         draw with an immutable hb_draw_funcs_t at once: drawing reads the callbacks and changes nothing in it.
-unsafe impl Send for InkExtentDrawFuncs {}
-// SAFETY: See the Send implementation above.
-unsafe impl Sync for InkExtentDrawFuncs {}
-
 // NB: HarfBuzz emits the implicit line that closes each contour as a regular line_to before close_path, so only
 //     the segment callbacks are needed. The quadratic callback must be set, otherwise HarfBuzz converts quadratic
 //     segments to cubics.
 fn ink_extent_draw_funcs() -> *mut HbDrawFuncs {
     // NB: Made once and never let go of, as each copy of the crate makes its own, which only costs one more.
-    static INK_EXTENT_DRAW_FUNCS: OnceLock<InkExtentDrawFuncs> = OnceLock::new();
+    static INK_EXTENT_DRAW_FUNCS: OnceLock<ImmutableDrawFuncs> = OnceLock::new();
     INK_EXTENT_DRAW_FUNCS
         .get_or_init(|| {
             // SAFETY: The draw functions are this thread's own until they are made immutable and published.
@@ -399,11 +390,10 @@ fn ink_extent_draw_funcs() -> *mut HbDrawFuncs {
                 harfbuzz::hb_draw_funcs_set_line_to_func(funcs, line_to, std::ptr::null_mut(), None);
                 harfbuzz::hb_draw_funcs_set_quadratic_to_func(funcs, quadratic_to, std::ptr::null_mut(), None);
                 harfbuzz::hb_draw_funcs_set_cubic_to_func(funcs, cubic_to, std::ptr::null_mut(), None);
-                harfbuzz::hb_draw_funcs_make_immutable(funcs);
-                InkExtentDrawFuncs(funcs)
+                ImmutableDrawFuncs::new(funcs)
             }
         })
-        .0
+        .as_ptr()
 }
 
 /// Pairs of [start, end] device-pixel x values, relative to the run's baseline origin, where glyph ink intersects the
@@ -428,7 +418,7 @@ pub(crate) fn glyph_intercepts(
     let facts = font.facts();
     let units_to_pixels_x = f64::from(facts.pixel_size) * f64::from(scale) / f64::from(x_scale);
     let units_to_pixels_y = f64::from(facts.pixel_size) * f64::from(scale) / f64::from(y_scale);
-    let font_ascent = facts.ascent;
+    let font_ascent = facts.metrics.ascent;
 
     let mut intervals = Vec::new();
     for glyph in glyphs {

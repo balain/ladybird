@@ -112,9 +112,10 @@ struct LiveContentVersionsOfFrame<'a> {
 impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
     fn canvas_content_generation(&self, canvas: CanvasId) -> u64 {
         self.live_content
-            .canvases
+            .canvas_generations
             .get(&canvas.0)
-            .map_or(0, |canvas| canvas.content_generation)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn video_frame_id(&self, video_sink: VideoSinkHandle) -> Option<u64> {
@@ -1464,7 +1465,7 @@ impl ContextPresenting {
         }
         let headroom_of_display_for_gain_maps = env
             .window_server_may_show_high_dynamic_range
-            .then(|| self.quantized_high_dynamic_range_headroom())
+            .then_some(env.high_dynamic_range_headroom_of_display)
             .flatten();
         let live_stack = self.layers.live_stack.as_mut().unwrap();
         let tile_keys_by_layer = &mut live_stack.tile_keys;

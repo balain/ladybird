@@ -13,6 +13,7 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibURL/URL.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/NavigateParams.h>
@@ -34,16 +35,18 @@ public:
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-id
     CrossProcessId id() const { return m_id; }
 
-    GC::Ptr<Navigable> parent() const { return m_parent; }
+    GC::Ptr<Navigable> parent() const { return m_core.parent; }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
     GC::Ptr<NavigableContainer> container() const;
     // NB: A page sets the container of the local navigable it created to populate the content navigable's next
     //     document there, before the navigable is the content navigable, and clears it if it never becomes one.
-    void set_container(Badge<NavigableContainer, Page>, GC::Ptr<NavigableContainer> container) { m_container = container; }
+    void set_container(GC::Ptr<NavigableContainer>);
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container-document
     GC::Ptr<DOM::Document> container_document() const;
+
+    DOM::RustFFI::NavigableCore& core() { return m_core; }
 
     Page& page() { return m_page; }
     Page const& page() const { return m_page; }
@@ -55,8 +58,9 @@ public:
     template<typename T>
     bool fast_is() const = delete;
 
-    virtual bool has_been_destroyed() const = 0;
-    virtual void set_has_been_destroyed() = 0;
+    // https://github.com/whatwg/html/issues/9690
+    [[nodiscard]] bool has_been_destroyed() const { return m_core.has_been_destroyed; }
+    virtual void set_has_been_destroyed();
 
     bool is_in_a_destroyed_subtree() const;
 
@@ -89,16 +93,16 @@ public:
     virtual GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const = 0;
 
     virtual ReplicatedContainerState container_state() const = 0;
-    bool container_is_in_document_tree() const { return container_state().is_in_document_tree; }
-    SandboxingFlagSet container_iframe_sandboxing_flag_set() const { return container_state().iframe_sandboxing_flag_set; }
-    SandboxingFlagSet container_document_active_sandboxing_flag_set() const { return container_state().document_active_sandboxing_flag_set; }
+    bool container_is_in_document_tree() const { return container_state().element.is_in_document_tree; }
+    SandboxingFlagSet container_iframe_sandboxing_flag_set() const { return container_state().element.iframe_sandboxing_flag_set; }
+    SandboxingFlagSet container_document_active_sandboxing_flag_set() const { return container_state().document.active_sandboxing_flag_set; }
 
     // https://w3c.github.io/webappsec-permissions-policy/#algo-create-from-response
     // NB: Given this navigable's container, whose state another process can report.
     PermissionsPolicy::PermissionsPolicy create_a_permissions_policy_from_a_response(URL::Origin const&, HTTP::HeaderList const& response_header_list) const;
-    Optional<Utf16FlyString> container_local_name() const { return container_state().local_name; }
+    Optional<Utf16FlyString> container_local_name() const { return container_state().element.local_name; }
     Optional<Utf16FlyString> container_name() const;
-    ReferrerPolicy::ReferrerPolicy container_iframe_referrer_policy() const { return container_state().iframe_referrer_policy; }
+    ReferrerPolicy::ReferrerPolicy container_iframe_referrer_policy() const { return container_state().element.iframe_referrer_policy; }
 
     virtual bool delays_the_load_event_of_its_container() const = 0;
 
@@ -111,29 +115,20 @@ public:
 
     bool allowed_by_sandboxing_to_navigate(Navigable const& target, SourceSnapshotParams const&) const;
 
-    enum class MayNavigateToAFragment : bool {
-        No,
-        Yes,
-    };
-    bool is_too_deeply_nested_to_load(URL::URL const&, MayNavigateToAFragment = MayNavigateToAFragment::Yes) const;
+    virtual void continue_navigation_in_active_document_agent(PreparedNavigation) = 0;
 
 protected:
     explicit Navigable(GC::Ref<Page>);
     void set_id(CrossProcessId id) { m_id = id; }
     void set_parent(GC::Ptr<Navigable>);
 
-    virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) = 0;
-
     virtual void visit_edges(Cell::Visitor&) override;
 
 private:
     CrossProcessId m_id;
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
-    GC::Ptr<Navigable> m_parent;
-
-    // Implied link between navigable and its container.
-    GC::Ptr<NavigableContainer> m_container;
+    // NB: libweb_rust defines this state, see Rust/src/html/navigable.rs.
+    DOM::RustFFI::NavigableCore m_core {};
 
     GC::Ref<Page> m_page;
 };

@@ -7,9 +7,8 @@
 #include <AK/ByteString.h>
 #include <LibAudio/RecordStream.h>
 #include <LibAudio/SampleSpecification.h>
-#include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
-#include <LibGC/Weak.h>
+#include <LibGC/WeakInlines.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
@@ -17,13 +16,16 @@
 #include <LibWeb/MediaCapture/TrackMedia.h>
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 #include <LibWeb/MediaCapture/VideoTrackEncoder.h>
+#include <LibWeb/MediaClient/RemoteLiveAudioSource.h>
+#include <LibWeb/MediaClient/RemoteLivePictureSource.h>
 #include <LibWeb/Page/Page.h>
 
 namespace Web::MediaCapture {
 
 GC_DEFINE_ALLOCATOR(TrackMedia);
 
-static constexpr auto VIDEO_REFRESH_INTERVAL = AK::Duration::from_seconds(1);
+static constexpr size_t MAXIMUM_KEPT_VIDEO_FRAMES = 120;
+static constexpr size_t MAXIMUM_KEPT_VIDEO_BYTES = 8 * MiB;
 
 // A single make-up gain point for audio delivered by this track's source.
 // FIXME: This is where the autoGainControl constraint belongs once constraint processing can
@@ -58,7 +60,7 @@ void AudioFrameFanout::deliver(float const* samples, size_t frame_count, u8 chan
         return;
 
     auto sample_count = frame_count * channel_count;
-    if (m_silenced.load(AK::MemoryOrder::memory_order_relaxed)) {
+    if (is_silenced()) {
         // A muted or disabled track delivers silence in the same shape as the live signal,
         // so consumers keep observing the track's timing and format.
         // https://w3c.github.io/mediacapture-main/#dfn-enabled
@@ -101,6 +103,12 @@ void TrackMedia::visit_edges(Cell::Visitor& visitor)
 
 void TrackMedia::notify_video_sinks_of_output_change()
 {
+    if (m_video_picture_source) {
+        if (m_track->output_is_disabled())
+            m_video_encoders.clear();
+        else
+            ensure_video_encoders();
+    }
     // A sink may remove itself, or add another, while it hears of the change.
     auto sinks = m_video_sinks;
     for (auto const& sink : sinks) {
@@ -109,29 +117,17 @@ void TrackMedia::notify_video_sinks_of_output_change()
     }
 }
 
-// Whenever a MediaStreamTrack is muted or disabled (or both) the consumer gets zero-information-content, which means
-// silence for audio and black frames for video.
-// https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow
-// NB: Like other browsers, the sinks of a muted track that is enabled keep what they were last given.
-void TrackMedia::video_enabled_state_changed()
-{
-    // NB: While the track is disabled, its sinks make their own black frames. A source of pictures isn't encoded until
-    //     the track is enabled again, which starts its sinks over from a key frame. A source of encoded frames goes on
-    //     giving them, which tells the sinks the size of its pictures.
-    if (m_video_picture_source) {
-        stop_video_encoders();
-        encode_last_video_picture();
-    }
-}
-
 void TrackMedia::leave_source()
 {
     // NB: Every track of a device holds a stream of it, and the process keeps the device's capture open while any does.
     stop_audio_capture();
-    stop_video_encoders();
-    m_last_video_picture = nullptr;
-    if (auto source = move(m_video_picture_source))
+    m_video_encoders.clear();
+    forget_kept_video_frames();
+    if (auto source = move(m_video_picture_source)) {
+        for (auto& sink : m_video_sinks)
+            sink->picture_subscription.unsubscribe();
         source->remove_track(*m_track);
+    }
     if (auto source = move(m_encoded_video_source))
         source->remove_track(*m_track);
 }
@@ -158,31 +154,40 @@ void TrackMedia::remove_ended_callback(EndedCallbackId id)
 void TrackMedia::share_source_with_clone(TrackMedia& clone)
 {
     auto clone_is_live = clone.m_track->track_ready_state() == MediaStreamTrackState::Live;
+    clone.m_capture_device_kind = m_capture_device_kind;
     clone.m_platform_device_id = m_platform_device_id;
 
-    // NB: The tracks of a microphone or a camera end when the permission is taken away; the clone of such a track ends
-    //     with it.
+    // NB: The tracks of a microphone or a camera end when the permission is taken away, and those of a display when
+    //     their document unloads; the clone of such a track ends with it.
     if (auto media_devices = m_media_devices.ptr()) {
-        media_devices->track_was_cloned({}, *clone.m_track);
+        media_devices->track_was_cloned(*clone.m_track);
         clone.m_media_devices = m_media_devices;
     }
-    if (clone_is_live && m_track->is_audio() && m_platform_device_id.has_value())
+    if (clone_is_live && m_capture_device_kind == CaptureDeviceKind::Microphone)
         clone.start_audio_capture();
-    if (clone_is_live && m_video_picture_source) {
+    // NB: The clone shows the source's latest picture without waiting for a new one.
+    if (clone_is_live && m_video_picture_source)
         clone.set_video_picture_source(*m_video_picture_source);
-        // The clone shows what this track is showing, without waiting for the source to have something new.
-        clone.m_last_video_picture = m_last_video_picture;
-    }
     // NB: The clone of a track whose source gives encoded frames starts from that source's next key frame, which its
     //     sinks ask for as they are added.
     if (clone_is_live && m_encoded_video_source)
         clone.set_encoded_video_source(*m_encoded_video_source);
 }
 
-void TrackMedia::set_media_devices(Badge<MediaDevices>, MediaDevices& media_devices, Utf16String platform_device_id)
+void TrackMedia::set_media_devices(MediaDevices& media_devices, CaptureDeviceKind capture_device_kind, Optional<Utf16String> platform_device_id)
 {
+    m_capture_device_kind = capture_device_kind;
     m_platform_device_id = move(platform_device_id);
     m_media_devices = media_devices;
+}
+
+NonnullRefPtr<AudioTrackSource> TrackMedia::audio_source()
+{
+    if (auto source = m_audio_source.strong_ref())
+        return source.release_nonnull();
+    auto source = adopt_ref(*new AudioTrackSource(m_audio_fanout));
+    m_audio_source = source->make_weak_ptr();
+    return source;
 }
 
 void TrackMedia::add_audio_sink(NonnullRefPtr<AudioFrameSink> sink)
@@ -202,9 +207,25 @@ void TrackMedia::deliver_audio_frames(float const* samples, size_t frame_count, 
 
 void TrackMedia::add_video_sink(NonnullRefPtr<VideoFrameSink> sink)
 {
+    remove_detached_video_sinks();
     sink->needs_key_frame = true;
-    m_video_sinks.append(move(sink));
-    request_video_key_frame();
+    m_video_sinks.append(sink);
+    if (m_video_picture_source && sink->picture_subscription.on_subscribe) {
+        sink->picture_subscription.subscribe(*m_video_picture_source);
+        return;
+    }
+
+    auto is_rendering = !m_track->muted() && m_track->track_ready_state() == MediaStreamTrackState::Live;
+    if (!is_rendering || m_video_frames_since_key_frame.is_empty()) {
+        request_video_key_frame();
+        return;
+    }
+    sink->needs_key_frame = false;
+    auto const kept_frames = m_video_frames_since_key_frame;
+    for (size_t i = 0; i < kept_frames.size() && sink->on_frame; i++) {
+        auto const& frame = kept_frames[i];
+        sink->on_frame({ .codec_id = frame.codec_id, .is_key_frame = i == 0, .captured_at = frame.captured_at, .data = frame.data.bytes() });
+    }
 }
 
 void TrackMedia::remove_video_sink(VideoFrameSink const& sink)
@@ -225,12 +246,43 @@ static Media::CodecID codec_for(VideoFrameSink const& sink)
     return sink.codec.value_or(VideoTrackEncoder::supported_codecs().first());
 }
 
+bool TrackMedia::encodes_for(VideoFrameSink const& sink, Media::CodecID codec) const
+{
+    return !sink.picture_subscription.on_subscribe && codec_for(sink) == codec;
+}
+
 void TrackMedia::deliver_video_frame(EncodedVideoFrame const& frame)
 {
     remove_detached_video_sinks();
     auto is_rendering = !m_track->muted() && m_track->track_ready_state() == MediaStreamTrackState::Live;
+    keep_video_frame_for_new_sinks(frame, is_rendering);
     if (give_video_frame_to_sinks(frame, is_rendering, {}))
         request_video_key_frame();
+}
+
+void TrackMedia::keep_video_frame_for_new_sinks(EncodedVideoFrame const& frame, bool is_rendering)
+{
+    if (frame.is_key_frame || !is_rendering)
+        forget_kept_video_frames();
+    if (!is_rendering || (!frame.is_key_frame && m_video_frames_since_key_frame.is_empty()))
+        return;
+    if (m_video_frames_since_key_frame.size() >= MAXIMUM_KEPT_VIDEO_FRAMES || m_video_byte_count_since_key_frame + frame.data.size() > MAXIMUM_KEPT_VIDEO_BYTES) {
+        forget_kept_video_frames();
+        return;
+    }
+    auto data = ByteBuffer::copy(frame.data);
+    if (data.is_error()) {
+        forget_kept_video_frames();
+        return;
+    }
+    m_video_frames_since_key_frame.append({ .codec_id = frame.codec_id, .captured_at = frame.captured_at, .data = data.release_value() });
+    m_video_byte_count_since_key_frame += frame.data.size();
+}
+
+void TrackMedia::forget_kept_video_frames()
+{
+    m_video_frames_since_key_frame.clear();
+    m_video_byte_count_since_key_frame = 0;
 }
 
 bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool is_rendering, Optional<Media::CodecID> codec_of_sinks)
@@ -239,7 +291,7 @@ bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool 
     // A sink may remove itself, or add another, while it is given the frame.
     auto sinks = m_video_sinks;
     for (auto const& sink : sinks) {
-        if (codec_of_sinks.has_value() && codec_for(sink) != codec_of_sinks.value())
+        if (codec_of_sinks.has_value() && !encodes_for(sink, codec_of_sinks.value()))
             continue;
         if (!is_rendering) {
             sink->needs_key_frame = true;
@@ -258,11 +310,10 @@ bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool 
 
 void TrackMedia::request_video_key_frame()
 {
-    if (m_video_picture_source || m_last_video_picture) {
+    if (m_video_picture_source) {
         for (auto& [_, encoder] : m_video_encoders)
             encoder->request_key_frame();
-        // The source may not have another picture for a while: a canvas has one when it is next drawn to.
-        encode_last_video_picture();
+        ensure_video_encoders();
         return;
     }
     if (m_encoded_video_source)
@@ -277,6 +328,7 @@ void TrackMedia::set_encoded_video_source(NonnullRefPtr<EncodedVideoSource> sour
         return;
     if (auto previous_source = move(m_encoded_video_source))
         previous_source->remove_track(*m_track);
+    forget_kept_video_frames();
     m_encoded_video_source = source;
     source->add_track(*m_track);
 }
@@ -289,90 +341,46 @@ void TrackMedia::set_video_picture_source(NonnullRefPtr<VideoPictureSource> sour
     source->add_track(*m_track);
 }
 
-void TrackMedia::deliver_video_picture(NonnullRefPtr<Media::I420Picture> picture, MonotonicTime captured_at)
+Optional<Gfx::IntSize> TrackMedia::video_picture_size() const
 {
-    if (m_track->track_ready_state() != MediaStreamTrackState::Live)
-        return;
-    auto size_changed = !m_last_video_picture || m_last_video_picture->width() != picture->width() || m_last_video_picture->height() != picture->height();
-    m_last_video_picture = move(picture);
-    // The sinks of a disabled track are given no pictures, so they hear of their size this way.
-    if (!m_track->enabled() && size_changed)
-        notify_video_sinks_of_output_change();
-    encode_last_video_picture(captured_at);
+    if (!m_video_picture_source)
+        return {};
+    return m_video_picture_source->picture_size();
 }
 
-// Everything that takes a track's video takes it encoded: an element plays it through a pipeline in another process,
-// which decodes what it is sent, and a sender sends it. A sender says which codec it sends.
+// A sender takes a track's video encoded, and says which codec it sends.
 // FIXME: A sender should encode for itself, at the bitrate that was negotiated for it and that the network allows.
-void TrackMedia::encode_last_video_picture(Optional<MonotonicTime> captured_at)
+void TrackMedia::ensure_video_encoders()
 {
     remove_detached_video_sinks();
-    if (!m_last_video_picture || m_video_sinks.is_empty())
+    if (!m_video_picture_source || m_track->output_is_disabled() || m_track->track_ready_state() != MediaStreamTrackState::Live)
         return;
-    // The sinks of a disabled track make their own black frames. A muted track has nothing new to give, so its sinks
-    // keep the last picture they were given.
-    if (m_track->output_is_disabled())
-        return;
-    auto picture = NonnullRefPtr { *m_last_video_picture };
-
-    auto now = MonotonicTime::now();
-    m_last_video_encode_time = now;
-
     for (auto const& sink : m_video_sinks) {
         auto codec = codec_for(sink);
-        if (m_video_encoders.contains(codec))
+        if (sink->picture_subscription.on_subscribe || m_video_encoders.contains(codec))
             continue;
-        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, [weak_self = GC::Weak { *this }](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ByteBuffer data) {
+        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, *m_video_picture_source, [weak_self = GC::Weak { *this }](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ReadonlyBytes data) {
             if (auto self = weak_self.ptr())
-                self->deliver_encoded_video_picture({ .codec_id = codec_id, .is_key_frame = is_key_frame, .captured_at = captured_at, .data = data.bytes() });
+                self->deliver_encoded_video_picture({ .codec_id = codec_id, .is_key_frame = is_key_frame, .captured_at = captured_at, .data = data });
         }));
-    }
-    for (auto& [_, encoder] : m_video_encoders)
-        encoder->encode(picture, captured_at.value_or(now));
-
-    // Repeat the last picture of an idle source so receivers can distinguish it from a lost stream and detect gaps.
-    if (!m_video_refresh_timer) {
-        m_video_refresh_timer = Core::Timer::create_repeating(VIDEO_REFRESH_INTERVAL, [weak_self = GC::Weak { *this }] {
-            auto self = weak_self.ptr();
-            if (self && MonotonicTime::now() - self->m_last_video_encode_time >= VIDEO_REFRESH_INTERVAL)
-                self->encode_last_video_picture();
-        });
-        m_video_refresh_timer->start();
     }
 }
 
 void TrackMedia::deliver_encoded_video_picture(EncodedVideoFrame const& frame)
 {
+    remove_detached_video_sinks();
     auto is_rendering = m_track->track_ready_state() == MediaStreamTrackState::Live;
     if (!give_video_frame_to_sinks(frame, is_rendering, frame.codec_id))
         return;
-    // NB: The encoder has the picture this frame was made from, so it isn't given another to make the key frame from
-    //     unless the source has stopped giving them; the refresh sees to that.
     if (auto encoder = m_video_encoders.get(frame.codec_id); encoder.has_value())
         (*encoder)->request_key_frame();
 }
 
 void TrackMedia::stop_unwanted_video_encoders()
 {
-    Vector<Media::CodecID> unwanted;
-    for (auto& [codec, _] : m_video_encoders) {
-        if (!m_video_sinks.contains([&](auto const& sink) { return codec_for(sink) == codec; }))
-            unwanted.append(codec);
-    }
-    for (auto codec : unwanted) {
-        if (auto encoder = m_video_encoders.take(codec); encoder.has_value())
-            (*encoder)->stop();
-    }
-    if (m_video_encoders.is_empty())
-        m_video_refresh_timer = nullptr;
-}
-
-void TrackMedia::stop_video_encoders()
-{
-    m_video_refresh_timer = nullptr;
-    for (auto& [_, encoder] : m_video_encoders)
-        encoder->stop();
-    m_video_encoders.clear();
+    m_video_encoders.remove_all_matching([&](auto codec, auto const&) {
+        return !m_video_sinks.contains([&](auto const& sink) { return encodes_for(sink, codec); });
+    });
 }
 
 void TrackMedia::start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> on_started)
@@ -461,14 +469,15 @@ void TrackMedia::start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> 
 void TrackMedia::audio_source_ended()
 {
     if (auto media_devices = m_media_devices.ptr())
-        media_devices->track_source_ended({}, *m_track);
+        media_devices->track_source_ended(*m_track);
 }
 
 void TrackMedia::video_source_ended()
 {
+    m_video_encoders.clear();
     // A track that some MediaDevices made ends in a task, with its ended event; any other has nobody to tell.
     if (auto media_devices = m_media_devices.ptr())
-        media_devices->track_source_ended({}, *m_track);
+        media_devices->track_source_ended(*m_track);
     else
         m_track->end();
 }
@@ -496,7 +505,6 @@ extern "C" {
 TrackMedia* web_track_media_create();
 void web_track_media_set_track(TrackMedia*, MediaStreamTrack*);
 void web_track_media_set_silenced(TrackMedia*, bool silenced);
-void web_track_media_video_enabled_state_changed(TrackMedia*);
 void web_track_media_notify_video_sinks_of_output_change(TrackMedia*);
 void web_track_media_leave_source(TrackMedia*);
 void web_track_media_run_ended_callbacks(TrackMedia*);
@@ -517,11 +525,6 @@ void web_track_media_set_silenced(TrackMedia* media, bool silenced)
     media->set_silenced(silenced);
 }
 
-void web_track_media_video_enabled_state_changed(TrackMedia* media)
-{
-    media->video_enabled_state_changed();
-}
-
 void web_track_media_notify_video_sinks_of_output_change(TrackMedia* media)
 {
     media->notify_video_sinks_of_output_change();
@@ -540,6 +543,102 @@ void web_track_media_run_ended_callbacks(TrackMedia* media)
 void web_track_media_share_source_with_clone(TrackMedia* media, TrackMedia* clone)
 {
     media->share_source_with_clone(*clone);
+}
+}
+
+// The context of callbacks into Rust, destroyed with the last of them.
+struct RustCallbackContext : public RefCounted<RustCallbackContext> {
+    RustCallbackContext(void* context, void (*destroy)(void*))
+        : context(context)
+        , destroy(destroy)
+    {
+    }
+    ~RustCallbackContext() { destroy(context); }
+
+    void* context;
+    void (*destroy)(void*);
+};
+
+extern "C" {
+
+// Called by Bindings/Rust/src/html/media_stream_playback.rs.
+u64 web_track_media_add_ended_callback(TrackMedia*, void* context, void (*callback)(void*), void (*destroy)(void*));
+void web_track_media_remove_ended_callback(TrackMedia*, u64 id);
+void web_track_media_request_video_key_frame(TrackMedia*);
+AudioTrackSource::Subscription* web_track_media_subscribe_to_audio_source(TrackMedia*, void* context, void (*on_subscribe)(void*, MediaClient::RustFFI::RemoteLiveAudioSource const*), void (*destroy)(void*));
+void web_audio_track_source_unsubscribe(AudioTrackSource::Subscription*);
+VideoFrameSink* web_video_frame_sink_create(void* context, void (*on_frame)(void*, Media::CodecID, bool is_key_frame, i64 captured_at_in_nanoseconds, ReadonlyBytes), void (*on_subscribe)(void*, MediaClient::RustFFI::RemoteLivePictureSource const*), void (*on_output_change)(void*), void (*destroy)(void*));
+void web_video_frame_sink_switch_off(VideoFrameSink*);
+void web_video_frame_sink_release(VideoFrameSink*);
+void web_track_media_add_video_sink(TrackMedia*, VideoFrameSink*);
+void web_track_media_remove_video_sink(TrackMedia*, VideoFrameSink*);
+
+u64 web_track_media_add_ended_callback(TrackMedia* media, void* context, void (*callback)(void*), void (*destroy)(void*))
+{
+    return media->add_ended_callback([context = adopt_ref(*new RustCallbackContext(context, destroy)), callback] {
+        callback(context->context);
+    });
+}
+
+void web_track_media_remove_ended_callback(TrackMedia* media, u64 id)
+{
+    media->remove_ended_callback(id);
+}
+
+void web_track_media_request_video_key_frame(TrackMedia* media)
+{
+    media->request_video_key_frame();
+}
+
+AudioTrackSource::Subscription* web_track_media_subscribe_to_audio_source(TrackMedia* media, void* context, void (*on_subscribe)(void*, MediaClient::RustFFI::RemoteLiveAudioSource const*), void (*destroy)(void*))
+{
+    return new AudioTrackSource::Subscription(*media->audio_source(), [context = adopt_ref(*new RustCallbackContext(context, destroy)), on_subscribe](MediaClient::RemoteLiveAudioSource const& source) {
+        on_subscribe(context->context, &source.rust_source());
+    });
+}
+
+void web_audio_track_source_unsubscribe(AudioTrackSource::Subscription* subscription)
+{
+    delete subscription;
+}
+
+VideoFrameSink* web_video_frame_sink_create(void* context, void (*on_frame)(void*, Media::CodecID, bool is_key_frame, i64 captured_at_in_nanoseconds, ReadonlyBytes), void (*on_subscribe)(void*, MediaClient::RustFFI::RemoteLivePictureSource const*), void (*on_output_change)(void*), void (*destroy)(void*))
+{
+    auto callback_context = adopt_ref(*new RustCallbackContext(context, destroy));
+    auto sink = adopt_ref(*new VideoFrameSink);
+    sink->on_frame = [callback_context, on_frame](EncodedVideoFrame const& frame) {
+        on_frame(callback_context->context, frame.codec_id, frame.is_key_frame, frame.captured_at.nanoseconds(), frame.data);
+    };
+    sink->picture_subscription.on_subscribe = [callback_context, on_subscribe](MediaClient::RemoteLivePictureSource const& source) {
+        on_subscribe(callback_context->context, &source.rust_source());
+    };
+    sink->on_output_change = [callback_context, on_output_change] {
+        on_output_change(callback_context->context);
+    };
+    return &sink.leak_ref();
+}
+
+void web_video_frame_sink_switch_off(VideoFrameSink* sink)
+{
+    sink->on_frame = nullptr;
+    sink->picture_subscription.unsubscribe();
+    sink->picture_subscription.on_subscribe = nullptr;
+    sink->on_output_change = nullptr;
+}
+
+void web_video_frame_sink_release(VideoFrameSink* sink)
+{
+    sink->unref();
+}
+
+void web_track_media_add_video_sink(TrackMedia* media, VideoFrameSink* sink)
+{
+    media->add_video_sink(*sink);
+}
+
+void web_track_media_remove_video_sink(TrackMedia* media, VideoFrameSink* sink)
+{
+    media->remove_video_sink(*sink);
 }
 }
 

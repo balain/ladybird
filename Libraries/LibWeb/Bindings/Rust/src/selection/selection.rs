@@ -14,12 +14,11 @@
 //! Selection/Selection.cpp, whose Selection::Selection is a thin shell of the object for the C++ callers.
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::dom::bindings::{RangeCell, RangeException};
+use libweb_rust::dom::bindings::RangeCell;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::selection::caret_navigation::SelectionAlteration;
 use libweb_rust::selection::core::{
@@ -36,24 +35,6 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abstract_range::cell_of_range;
 use crate::dom::node_iterator::node_of_wrapper;
 use crate::dom::range::{Range, range_exception};
-
-unsafe extern "C" {
-    /// Writes the selected text of the text control the selection of the document is within to `text`, and answers
-    /// whether there is one. Otherwise, brings the layout up to date where `range_has_contents` holds.
-    fn web_selection_stringify_text_control_or_update_layout(
-        document: *mut c_void,
-        range_has_contents: bool,
-        text: &mut usize,
-    ) -> bool;
-}
-
-/// What a method of a selection that the C++ callers call answers: none, or the exception it throws.
-#[repr(C)]
-pub(crate) struct SelectionOutcome {
-    exception: SelectionException,
-    range_exception: RangeException,
-    argument: u32,
-}
 
 fn object_of_range(range: &RangeCell) -> Ref<Range> {
     // SAFETY: The range of a selection is a live Range.
@@ -88,42 +69,13 @@ fn into_exception(error: SelectionError) -> Exception {
                 "InvalidNodeTypeError",
                 "Selection.selectAllChildren() with DocumentType node",
             ),
-            SelectionException::None | SelectionException::Range => {
-                unreachable!("an error is an exception")
-            }
         },
     };
     Exception::Dom(name, Utf16String::from_utf8(message))
 }
 
-fn error_into_outcome(error: SelectionError) -> SelectionOutcome {
-    match error {
-        SelectionError::Selection(exception) => SelectionOutcome {
-            exception,
-            range_exception: RangeException::None,
-            argument: 0,
-        },
-        SelectionError::Range(range_exception, argument) => SelectionOutcome {
-            exception: SelectionException::Range,
-            range_exception,
-            argument,
-        },
-    }
-}
-
 fn into_webidl(result: SelectionResult) -> WebIdlResult<()> {
     result.map_err(into_exception)
-}
-
-fn into_outcome(result: SelectionResult) -> SelectionOutcome {
-    match result {
-        Ok(()) => SelectionOutcome {
-            exception: SelectionException::None,
-            range_exception: RangeException::None,
-            argument: 0,
-        },
-        Err(error) => error_into_outcome(error),
-    }
 }
 
 /// A boundary point, https://dom.spec.whatwg.org/#concept-range-bp, whose node the range or the caller keeps alive.
@@ -455,30 +407,8 @@ impl Selection {
 
     // https://w3c.github.io/selection-api/#dom-selection-stringifier
     fn stringify(&self) -> Utf16String {
-        let range = self.core.range();
-        // SAFETY: The selection keeps the range alive.
-        let range_has_contents =
-            range.is_some_and(|range| unsafe { !libweb_rust::dom::range::range_collapsed(range.as_ref().core()) });
-        // If the selection is within a textarea or input element, it must return the selected substring in its value.
-        let mut text = 0;
-        // SAFETY: The document is live, and C++ writes a string whose reference passes to the caller.
-        if unsafe {
-            web_selection_stringify_text_control_or_update_layout(
-                selection_core::document_cell(&self.core).as_ptr(),
-                range_has_contents,
-                &mut text,
-            )
-        } {
-            // SAFETY: As above.
-            return unsafe { Utf16String::from_raw_owned(text) };
-        }
-        match range {
-            // SAFETY: The selection keeps the range alive, and the bindings run on the main thread.
-            Some(range) if range_has_contents => unsafe {
-                selection_core::stringify_range(OnMainThreadByContract::new(), range.as_ref())
-            },
-            _ => Utf16String::default(),
-        }
+        // SAFETY: The bindings run on the main thread.
+        unsafe { selection_core::stringify(OnMainThreadByContract::new(), &self.core) }
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-stringifier
@@ -489,7 +419,7 @@ impl Selection {
 
 fn node_to_js(cx: &BrandedCallContext<'_>, node: &NodeCell) -> CppInterface {
     // SAFETY: The range keeps the node alive, and the wrapper is a wrapper of a Node.
-    unsafe { CppInterface::from_wrapper(wrap_node(cx, DomNode::from_cell(node))) }
+    unsafe { CppInterface::from_wrapper(wrap_node(cx, DomNode::from(node))) }
 }
 
 fn null_or(node: Option<BoundaryPoint<'_>>) -> *mut c_void {
@@ -500,11 +430,6 @@ fn null_or(node: Option<BoundaryPoint<'_>>) -> *mut c_void {
 
 fn selection_of(selection: &InterfaceCell) -> Ref<Selection> {
     selection.object::<Selection>()
-}
-
-fn node_from_abi<'a>(node: *mut c_void) -> Option<&'a NodeCell> {
-    // SAFETY: C++ passes a live node, or null.
-    NonNull::new(node).map(|node| unsafe { node.cast::<NodeCell>().as_ref() })
 }
 
 /// A new selection of the document, which C++ creates as it initializes the document.
@@ -568,46 +493,12 @@ pub extern "C" fn web_selection_is_collapsed(selection: &InterfaceCell) -> bool 
     selection.implementation::<Selection>().is_collapsed_steps()
 }
 
+/// collapse() with a node that `offset` is in.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_selection_remove_all_ranges(selection: &InterfaceCell) {
-    selection_of(selection).remove_all_ranges_steps();
-}
-
-/// collapse(), with a null node or not.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_collapse(
-    selection: &InterfaceCell,
-    node: *mut c_void,
-    offset: u32,
-) -> SelectionOutcome {
-    into_outcome(selection_of(selection).collapse_steps(node_from_abi(node), offset))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_set_base_and_extent(
-    selection: &InterfaceCell,
-    anchor_node: &NodeCell,
-    anchor_offset: u32,
-    focus_node: &NodeCell,
-    focus_offset: u32,
-) -> SelectionOutcome {
-    // SAFETY: C++ passes live nodes, on the main thread.
-    into_outcome(unsafe {
-        selection_core::set_base_and_extent(
-            OnMainThreadByContract::new(),
-            &selection_of(selection).core,
-            (anchor_node, anchor_offset),
-            (focus_node, focus_offset),
-        )
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_select_all_children(selection: &InterfaceCell, node: &NodeCell) -> SelectionOutcome {
-    // SAFETY: C++ passes a live node, on the main thread.
-    into_outcome(unsafe {
-        selection_core::select_all_children(OnMainThreadByContract::new(), &selection_of(selection).core, node)
-    })
+pub extern "C" fn web_selection_collapse(selection: &InterfaceCell, node: &NodeCell, offset: u32) {
+    if selection_of(selection).collapse_steps(Some(node), offset).is_err() {
+        unreachable!("the offset is in the node");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -625,12 +516,6 @@ pub extern "C" fn web_selection_contains_node(
             allow_partial_containment,
         )
     }
-}
-
-/// The stringifier of the selection, as a string whose reference passes to C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_to_string(selection: &InterfaceCell) -> usize {
-    selection.implementation::<Selection>().stringify().into_raw()
 }
 
 /// The TextAffinity of the focus of the selection.

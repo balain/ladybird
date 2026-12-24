@@ -21,14 +21,10 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "AllowShared",
         "AttributeCallbackName",
         "CEReactions",
-        # The Rust bindings convert JS values to the dictionary, which keeps its C++ struct for the C++ steps that take it.
-        "ConvertedInRust",
         # Cache the immutable getter result in an engine-private receiver slot.
         "CachedAccessor",
         "CachedAttribute",
         "Clamp",
-        # The Rust getter of an attribute returns the object that its C++ getter returns.
-        "CppGetter",
         "CreatesPromise",
         "Default",
         "DefinesAsyncIteratorReturn",
@@ -46,7 +42,6 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "HTMLConstructor",
         "ImplementedAs",
         "ImplementedIn",
-        "ImplementedInBindings",
         "InvalidValueDefault",
         "LegacyFactoryFunction",
         "LegacyLenientSetter",
@@ -63,8 +58,6 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         # The construct exists only while the navigator claims the named engine, which alone has it.
         "NavigatorCompatibilityMode",
         "NeedsCallerRealm",
-        # The C++ implementation of a member with C++ steps takes the settings object of the realm of the call.
-        "NeedsSettingsObject",
         "NewObject",
         # Script of another wrapper world gets a clone of an object of the interface, or null, never a wrapper of it.
         "NotSharedAcrossWorlds",
@@ -80,17 +73,12 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "ReturnsJSValue",
         # The operation hands script values of other wrapper worlds on purpose, which only a test hook may do.
         "ReturnsValuesOfOtherWorlds",
-        # The Rust bindings check the this value and convert the arguments, and the C++ method runs the steps.
-        "RustBindings",
         "SameObject",
         "SecureContext",
         "Serializable",
         "Transferable",
         "URL",
         "Unscopable",
-        "Utf16FlyString",
-        "WithFinalizer",
-        "WithGCVisitor",
         "WithInitializer",
     }
 )

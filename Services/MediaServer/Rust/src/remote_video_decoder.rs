@@ -5,7 +5,7 @@
  */
 
 use crate::ipc_types::video_decoder_client;
-use crate::ipc_types::video_decoder_server;
+use crate::ipc_types::{Media_DecoderCreationResult, Media_HostedDecoderInfo, video_decoder_server};
 use ak::error::{Error, ErrorOr};
 use ak::time::{Duration, MonotonicTime};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, WritableSharedMemoryMapping};
@@ -13,8 +13,9 @@ use libcore_rust::event_loop_handle::EventLoopHandle;
 use libipc_rust::transport::{Transport, TransportCallback};
 use libipc_rust::wire::Misbehavior;
 use libipc_rust::{Connection, DispatcherSlot};
-use libmedia_rust::codec_id::track_type_from_codec_id;
+use libmedia_rust::codec_id::{CodecID, track_type_from_codec_id};
 use libmedia_rust::codec_parameters::{ParsedCodec, normalize_parsed_codec_for_support_keying};
+use libmedia_rust::codecs::vp9;
 use libmedia_rust::coded_frame::CodedFrame;
 use libmedia_rust::color::color_metadata::ColorMetadata;
 use libmedia_rust::decoder_capabilities::DecoderCapabilities;
@@ -30,6 +31,7 @@ use libmedia_rust::video_decoder::{
 use libmedia_rust::video_decoder_registry::{DecoderSearch, VideoDecoderInSet};
 use libmedia_rust::video_frame::VideoFrame;
 use libmedia_rust::video_frame_pool::create_received_video_frame;
+use libmediadecoders_rust::ready_outputs::ReadyOutputs;
 use libmediadecoders_rust::video_bitstream_analysis::VideoBitstreamAnalysis;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -108,20 +110,16 @@ struct State {
     // The server's answers are not wanted anymore, though the frames the decoder handed out still go back to it.
     decoder_was_destroyed: bool,
 
-    outputs: VecDeque<Output>,
+    outputs: ReadyOutputs<Output>,
     submissions_in_flight: VecDeque<SubmissionInFlight>,
+    // Each frame submitted in this generation may fail once, and the session itself may fail once.
+    failures_the_server_may_report: usize,
     // When the server last showed that it is not stuck, by answering or by being given something new to answer.
     last_progress_time: MonotonicTime,
     server_decoder_has_any_decode_in_progress: bool,
-    // The server's decoder to start from.
-    first_hosted_decoder_index: u32,
-    decoder_search: DecoderSearch,
     // Which of the server's decoders it created, once it has, and that decoder's latest name.
-    created_hosted_decoder_index: Option<u32>,
-    created_decoder_restricts_to_base_layer: bool,
+    created_decoder: Option<Media_HostedDecoderInfo>,
     decoder_name: String,
-    failure: Option<DecoderError>,
-    drained: bool,
 
     // Called under the mutex when the server reports something the decoder's caller is not already waiting for, so
     // that destroying the decoder, which clears it, ends its calls.
@@ -173,7 +171,7 @@ impl State {
         if self.submissions_in_flight_of_current_generation() > 0 || self.server_decoder_has_any_decode_in_progress {
             return true;
         }
-        !self.outputs.is_empty() || self.failure.is_some()
+        !self.outputs.is_empty()
     }
 
     fn tell_caller_of_new_state_while_locked(&self, completion: DecodeCompletion) {
@@ -200,17 +198,13 @@ impl SharedState {
                 generation: 0,
                 connection_was_lost: false,
                 decoder_was_destroyed: false,
-                outputs: VecDeque::new(),
+                outputs: ReadyOutputs::new(),
                 submissions_in_flight: VecDeque::new(),
+                failures_the_server_may_report: 1,
                 last_progress_time: MonotonicTime::now_coarse(),
                 server_decoder_has_any_decode_in_progress: false,
-                first_hosted_decoder_index: 0,
-                decoder_search: DecoderSearch::FromIndexOnward,
-                created_hosted_decoder_index: None,
-                created_decoder_restricts_to_base_layer: false,
+                created_decoder: None,
                 decoder_name: String::new(),
-                failure: None,
-                drained: false,
                 decode_completed_callback: None,
                 caller_is_waiting_for_output: false,
                 storage_freed_callback: None,
@@ -222,17 +216,16 @@ impl SharedState {
 
     // The outputs are returned to be dropped after the mutex is released, since releasing their frames takes it.
     #[must_use]
-    fn forget_server_while_locked(&self, state: &mut State) -> VecDeque<Output> {
+    fn forget_server_while_locked(&self, state: &mut State) -> ReadyOutputs<Output> {
         state.connection_was_lost = true;
         state.connection = ThreadSafeWeakRef::default();
         let forgotten_outputs = std::mem::take(&mut state.outputs);
         state.server_is_waiting_for_storage = false;
         state.submissions_in_flight.clear();
+        state.failures_the_server_may_report = 1;
         state.server_decoder_has_any_decode_in_progress = false;
-        state.created_hosted_decoder_index = None;
-        state.failure = None;
+        state.created_decoder = None;
         self.server_decoder_state_changed.notify_all();
-        state.drained = false;
         forgotten_outputs
     }
 }
@@ -661,7 +654,7 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
             let storage_was_freed = state.clear_server_wait_for_storage_while_locked();
             state.note_progress_while_locked();
             let decoder_name = state.decoder_name.clone();
-            state.outputs.push_back(Output {
+            state.outputs.push(Output {
                 frame: frame.take().unwrap(),
                 decoder_name,
             });
@@ -687,20 +680,6 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
         Ok(())
     }
 
-    fn coded_frame_consumed(
-        &mut self,
-        message: video_decoder_client::messages::CodedFrameConsumed,
-    ) -> Result<(), Misbehavior> {
-        self.with_decoder(message.decoder_id, |state| {
-            if !state.submissions_in_flight.is_empty() {
-                state.submissions_in_flight.pop_front();
-            }
-            state.note_progress_while_locked();
-            CallerWakeup::default()
-        });
-        Ok(())
-    }
-
     fn any_decode_in_progress_changed(
         &mut self,
         message: video_decoder_client::messages::AnyDecodeInProgressChanged,
@@ -709,38 +688,6 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
             state.server_decoder_has_any_decode_in_progress = message.any_decode_is_in_progress;
             CallerWakeup::default()
         });
-        Ok(())
-    }
-
-    fn decoder_created(&mut self, message: video_decoder_client::messages::DecoderCreated) -> Result<(), Misbehavior> {
-        let video_decoder_client::messages::DecoderCreated {
-            decoder_id,
-            hosted_decoder_index,
-            name,
-            restricts_to_base_layer,
-        } = message;
-        let mut index_is_valid = true;
-        self.with_decoder(decoder_id, |state| {
-            let mut index_was_asked_for = hosted_decoder_index >= state.first_hosted_decoder_index;
-            if state.decoder_search == DecoderSearch::OnlyAtIndex {
-                index_was_asked_for = hosted_decoder_index == state.first_hosted_decoder_index;
-            }
-            if !index_was_asked_for || hosted_decoder_index >= MAXIMUM_DECODER_COUNT_IN_SET {
-                index_is_valid = false;
-                return CallerWakeup::default();
-            }
-            state.note_progress_while_locked();
-            state.created_hosted_decoder_index = Some(hosted_decoder_index);
-            state.created_decoder_restricts_to_base_layer = restricts_to_base_layer;
-            state.decoder_name = String::from_utf8_lossy(name.as_bytes()).into_owned();
-            CallerWakeup::default()
-        });
-        if !index_is_valid {
-            return Err(self.disconnect_misbehaving_server(
-                "decoder creation",
-                &Error::from_string_literal("Created a decoder outside the range it was asked for"),
-            ));
-        }
         Ok(())
     }
 
@@ -764,36 +711,42 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
                 &Error::from_string_literal("Failed with a category that only a media stream reports"),
             ));
         }
+        if matches!(
+            error.category(),
+            DecoderErrorCategory::NeedsMoreInput
+                | DecoderErrorCategory::TryAgain
+                | DecoderErrorCategory::EndOfStream
+                | DecoderErrorCategory::NeedsResubmission
+        ) {
+            return Err(self.disconnect_misbehaving_server(
+                "decoder failure",
+                &Error::from_string_literal("Failed with a category that is not a failure"),
+            ));
+        }
+        let mut failed_more_often_than_allowed = false;
         self.with_decoder(decoder_id, |state| {
             if generation != state.generation {
                 return CallerWakeup::default();
             }
-            let storage_was_freed = state.clear_server_wait_for_storage_while_locked();
-            state.note_progress_while_locked();
-            if state.failure.is_none() {
-                state.failure = Some(error);
-            }
-            CallerWakeup {
-                has_something_to_take: true,
-                storage_was_freed,
-            }
-        });
-        Ok(())
-    }
-
-    fn decoder_drained(&mut self, message: video_decoder_client::messages::DecoderDrained) -> Result<(), Misbehavior> {
-        self.with_decoder(message.decoder_id, |state| {
-            if message.generation != state.generation {
+            let Some(failures_the_server_may_still_report) = state.failures_the_server_may_report.checked_sub(1) else {
+                failed_more_often_than_allowed = true;
                 return CallerWakeup::default();
-            }
+            };
+            state.failures_the_server_may_report = failures_the_server_may_still_report;
             let storage_was_freed = state.clear_server_wait_for_storage_while_locked();
             state.note_progress_while_locked();
-            state.drained = true;
+            state.outputs.push_failure(error);
             CallerWakeup {
                 has_something_to_take: true,
                 storage_was_freed,
             }
         });
+        if failed_more_often_than_allowed {
+            return Err(self.disconnect_misbehaving_server(
+                "decoder failure",
+                &Error::from_string_literal("Reported more failures than frames were submitted"),
+            ));
+        }
         Ok(())
     }
 
@@ -975,28 +928,72 @@ impl RemoteVideoDecoder {
             state.connection_was_lost = false;
             state.connection = connection.clone();
             state.decoder_id = decoder_id;
-            state.first_hosted_decoder_index = self.hosted_decoder_index;
-            state.decoder_search = self.decoder_search;
             state.note_progress_while_locked();
             generation = state.generation;
         }
         self.ring = None;
         self.server_loss_was_reported = false;
 
+        let first_hosted_decoder_index = self.hosted_decoder_index;
+        let decoder_search = self.decoder_search;
         let connection_is_open = connection.with_target(|connection| {
             connection.register_decoder(decoder_id, self.state.clone());
-            let _ = connection
+            connection
                 .connection
-                .post(video_decoder_server::messages::CreateDecoder {
-                    decoder_id,
-                    generation,
-                    codec: self.codec,
-                    first_hosted_decoder_index: self.hosted_decoder_index,
-                    decoder_search: self.decoder_search,
-                    codec_initialization_data: self.codec_configuration.clone(),
-                });
+                .call(
+                    video_decoder_server::messages::CreateDecoder {
+                        decoder_id,
+                        generation,
+                        codec: self.codec,
+                        first_hosted_decoder_index,
+                        decoder_search,
+                        codec_initialization_data: self.codec_configuration.clone(),
+                    },
+                    move |response| {
+                        let Some(connection) = VideoDecoderClientConnection::current_on_connection_thread() else {
+                            return;
+                        };
+                        let result = match response {
+                            Ok(response) => response.result,
+                            Err(libipc_rust::CallError::Disconnected) => return,
+                            Err(libipc_rust::CallError::Abandoned) => {
+                                Media_DecoderCreationResult::Failed(DecoderError::with_description(
+                                    DecoderErrorCategory::Memory,
+                                    "Could not start a video decoder",
+                                ))
+                            }
+                        };
+                        let mut valid = true;
+                        connection.with_decoder(decoder_id, |state| {
+                            state.note_progress_while_locked();
+                            match result {
+                                Media_DecoderCreationResult::Created(info)
+                                    if info.hosted_decoder_index < MAXIMUM_DECODER_COUNT_IN_SET
+                                        && info.hosted_decoder_index >= first_hosted_decoder_index
+                                        && (decoder_search != DecoderSearch::OnlyAtIndex
+                                            || info.hosted_decoder_index == first_hosted_decoder_index) =>
+                                {
+                                    state.decoder_name = String::from_utf8_lossy(info.name.as_bytes()).into_owned();
+                                    state.created_decoder = Some(info);
+                                }
+                                Media_DecoderCreationResult::Failed(error)
+                                    if !is_stream_control_flow(error.category()) =>
+                                {
+                                    state.outputs.push_failure(error);
+                                }
+                                _ => valid = false,
+                            }
+                            CallerWakeup::default()
+                        });
+                        if !valid {
+                            ak::dbgln!("Invalid decoder creation reply, disconnecting.");
+                            connection.shutdown();
+                        }
+                    },
+                )
+                .is_ok()
         });
-        if connection_is_open.is_none() {
+        if connection_is_open != Some(true) {
             let _outputs_of_the_unopened_connection;
             let mut state = self.state.mutex.lock().unwrap();
             _outputs_of_the_unopened_connection = self.state.forget_server_while_locked(&mut state);
@@ -1017,12 +1014,12 @@ impl RemoteVideoDecoder {
             if state.connection_was_lost {
                 break Ok(None);
             }
-            if let Some(created_hosted_decoder_index) = state.created_hosted_decoder_index {
-                self.hosted_decoder_index = created_hosted_decoder_index;
+            if let Some(info) = state.created_decoder.take() {
+                self.hosted_decoder_index = info.hosted_decoder_index;
                 self.name = state.decoder_name.clone();
-                break Ok(Some(state.created_decoder_restricts_to_base_layer));
+                break Ok(Some(info.restricts_to_base_layer));
             }
-            if let Some(failure) = state.failure.take() {
+            if let Some(failure) = state.outputs.take_failure_at_front() {
                 break Err(failure);
             }
             // Once the server is found stuck, its connection's death ends the wait.
@@ -1203,7 +1200,13 @@ impl VideoDecoder for RemoteVideoDecoder {
             self.codec_configuration = try_copy_bytes(configuration)?.into_vec();
         }
 
+        let mut frame_count = 1;
+        if self.codec.codec_id() == CodecID::VP9 {
+            frame_count = vp9::frame_count(frame_to_send.data()).max(1);
+        }
+
         let mut state = self.state.mutex.lock().unwrap();
+        state.failures_the_server_may_report = state.failures_the_server_may_report.saturating_add(frame_count);
         let generation = state.generation;
         state.submissions_in_flight.push_back(SubmissionInFlight {
             ring_serial: self.ring_serial,
@@ -1212,24 +1215,37 @@ impl VideoDecoder for RemoteVideoDecoder {
             generation,
         });
         state.note_progress_while_locked();
+        let decoder_id = state.decoder_id;
+        let submission = video_decoder_server::messages::SubmitCodedFrame {
+            decoder_id,
+            generation,
+            ring_offset,
+            size: frame_to_send.data().len() as u64,
+            presentation_timestamp: coded_frame.presentation_timestamp(),
+            decode_timestamp: coded_frame.decode_timestamp(),
+            duration: coded_frame.duration(),
+            flags: coded_frame.flags(),
+            maximum_scene_luminance: coded_frame.maximum_scene_luminance(),
+            bitstream_metadata: analyzed_frame.bitstream_metadata,
+            new_codec_configuration,
+            intent,
+            output_target: self.output_target,
+        };
         state.connection.with_target(|connection| {
-            let _ = connection
-                .connection
-                .post(video_decoder_server::messages::SubmitCodedFrame {
-                    decoder_id: state.decoder_id,
-                    generation: state.generation,
-                    ring_offset,
-                    size: frame_to_send.data().len() as u64,
-                    presentation_timestamp: coded_frame.presentation_timestamp(),
-                    decode_timestamp: coded_frame.decode_timestamp(),
-                    duration: coded_frame.duration(),
-                    flags: coded_frame.flags(),
-                    maximum_scene_luminance: coded_frame.maximum_scene_luminance(),
-                    bitstream_metadata: analyzed_frame.bitstream_metadata,
-                    new_codec_configuration,
-                    intent,
-                    output_target: self.output_target,
+            let _ = connection.connection.call(submission, move |response| {
+                // Connection loss wakes all decoders, and a decoder that is gone answers nothing.
+                if response.is_err() {
+                    return;
+                }
+                let Some(connection) = VideoDecoderClientConnection::current_on_connection_thread() else {
+                    return;
+                };
+                connection.with_decoder(decoder_id, |state| {
+                    state.submissions_in_flight.pop_front();
+                    state.note_progress_while_locked();
+                    CallerWakeup::default()
                 });
+            });
         });
         Ok(())
     }
@@ -1237,15 +1253,40 @@ impl VideoDecoder for RemoteVideoDecoder {
     fn signal_end_of_stream(&mut self) {
         self.reached_end_of_stream = true;
         let mut state = self.state.mutex.lock().unwrap();
-        state.drained = false;
         state.note_progress_while_locked();
+        let decoder_id = state.decoder_id;
+        let generation = state.generation;
         state.connection.with_target(|connection| {
-            let _ = connection
+            if connection
                 .connection
-                .post(video_decoder_server::messages::SignalEndOfStream {
-                    decoder_id: state.decoder_id,
-                    generation: state.generation,
-                });
+                .call(
+                    video_decoder_server::messages::SignalEndOfStream { decoder_id },
+                    move |response| {
+                        // A flush or a decoder failure interrupts the drain. Connection loss wakes all decoders.
+                        if response.is_err() {
+                            return;
+                        }
+                        let Some(connection) = VideoDecoderClientConnection::current_on_connection_thread() else {
+                            return;
+                        };
+                        connection.with_decoder(decoder_id, |state| {
+                            if generation != state.generation {
+                                return CallerWakeup::default();
+                            }
+                            let storage_was_freed = state.clear_server_wait_for_storage_while_locked();
+                            state.note_progress_while_locked();
+                            state.outputs.mark_end_of_stream();
+                            CallerWakeup {
+                                has_something_to_take: true,
+                                storage_was_freed,
+                            }
+                        });
+                    },
+                )
+                .is_err()
+            {
+                VideoDecoderClientConnection::disconnect_from_unresponsive_server(state.connection.clone());
+            }
         });
     }
 
@@ -1262,7 +1303,7 @@ impl VideoDecoder for RemoteVideoDecoder {
             Duration::from_milliseconds(MILLISECONDS_WITHOUT_PROGRESS_UNTIL_SERVER_IS_STUCK.load(Ordering::Relaxed));
         let mut server_was_found_stuck = false;
 
-        let output;
+        let frame;
         {
             let mut state = self.state.mutex.lock().unwrap();
             loop {
@@ -1284,16 +1325,17 @@ impl VideoDecoder for RemoteVideoDecoder {
                     ));
                 }
 
-                if let Some(first_output) = state.outputs.pop_front() {
-                    self.name = first_output.decoder_name.clone();
-                    output = first_output;
-                    break;
-                }
-                if let Some(failure) = state.failure.take() {
-                    return Err(failure);
+                match state.outputs.pop_front() {
+                    Some(Ok(output)) => {
+                        self.name = output.decoder_name;
+                        frame = output.frame;
+                        break;
+                    }
+                    Some(Err(failure)) => return Err(failure),
+                    None => {}
                 }
                 if self.reached_end_of_stream {
-                    if state.drained {
+                    if state.outputs.reached_end_of_stream() {
                         return Err(DecoderError::with_description(
                             DecoderErrorCategory::EndOfStream,
                             "The decoder has been drained",
@@ -1341,7 +1383,6 @@ impl VideoDecoder for RemoteVideoDecoder {
             }
         }
 
-        let frame = &output.frame;
         let mut color_metadata = *container_color_metadata;
         color_metadata.adopt_specified_values(frame.color_metadata());
         Ok(Arc::new(VideoFrame::new(
@@ -1367,9 +1408,8 @@ impl VideoDecoder for RemoteVideoDecoder {
         {
             let mut state = self.state.mutex.lock().unwrap();
             state.generation = state.generation.wrapping_add(1);
+            state.failures_the_server_may_report = 1;
             outputs = std::mem::take(&mut state.outputs);
-            state.failure = None;
-            state.drained = false;
             state.server_is_waiting_for_storage = false;
             state.note_progress_while_locked();
             state.connection.with_target(|connection| {

@@ -9,7 +9,6 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
-#include <LibWeb/HTML/ImageBitmapRenderingContext.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
@@ -41,22 +40,21 @@ static void queue_form_control_paint_facts(HTML::HTMLInputElement const& input)
 
 void push_form_control_paint_facts(HTML::HTMLInputElement& input)
 {
-    using enum HTML::HTMLInputElement::TypeAttributeState;
-    if (input.has_layout_box() && first_is_one_of(input.type_state(), Checkbox, RadioButton))
+    using enum HTML::InputTypeState;
+    if (input.has_layout_box() && first_is_one_of(HTML::input_type_state(input), Checkbox, RadioButton))
         queue_form_control_paint_facts(input);
 }
 
 static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 {
     // NB: The output bitmap of an ImageBitmapRenderingContext is painted as the image of the canvas.
-    if (auto const* bitmap_renderer = canvas.canvas_bitmap_renderer_context()) {
+    using ContextMode = HTML::CanvasContextMode;
+    auto context_mode = HTML::canvas_context_mode(canvas);
+    if (context_mode == ContextMode::BitmapRenderer) {
         Layout::RustFFI::FfiReplacedImagePaintFacts image_facts {};
-        image_facts.natural.width = CSSPixels(canvas.width());
-        image_facts.natural.height = CSSPixels(canvas.height());
-        if (auto const* frame = bitmap_renderer->frame()) {
-            image_facts.content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
-            image_facts.content.frame = frame;
-        }
+        image_facts.natural.width = CSSPixels(DOM::RustFFI::rust_html_canvas_width(&canvas));
+        image_facts.natural.height = CSSPixels(DOM::RustFFI::rust_html_canvas_height(&canvas));
+        image_facts.frame = HTML::canvas_bitmap_renderer_frame(canvas);
         queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
             Layout::RustFFI::render_state_set_element_image_paint_facts(host, element, image_facts);
         });
@@ -64,12 +62,12 @@ static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
     }
 
     Layout::RustFFI::FfiCanvasPaintFacts facts {};
-    facts.has_context = !canvas.context().has<Empty>();
-    if (auto content_size = canvas.canvas_surface_content_size(); content_size.has_value()) {
+    facts.has_context = context_mode != ContextMode::None && context_mode != ContextMode::Placeholder;
+    if (auto content_size = HTML::canvas_surface_content_size(canvas); content_size.has_value()) {
         facts.has_content = true;
         facts.content_width = content_size->width();
         facts.content_height = content_size->height();
-        facts.canvas_id = canvas.canvas_id().value().value();
+        facts.canvas_id = HTML::compositor_canvas_id(canvas).value().value();
     }
     // Where the facts changed, the canvas's paint cache goes with them.
     queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
@@ -85,7 +83,7 @@ void push_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 
 static Optional<u64> composited_context_id_for_navigable_container(HTML::NavigableContainer const& navigable_container)
 {
-    auto content_navigable = navigable_container.content_navigable();
+    auto content_navigable = HTML::content_navigable(navigable_container);
     if (!content_navigable || content_navigable->has_been_destroyed())
         return {};
     Optional<Web::CompositorContextId> context_id;
@@ -95,7 +93,7 @@ static Optional<u64> composited_context_id_for_navigable_container(HTML::Navigab
     } else {
         auto const& local_navigable = as<HTML::LocalNavigable>(*content_navigable);
         if (local_navigable.has_compositor_context()) {
-            auto const* hosted_document = navigable_container.content_document_without_origin_check();
+            auto const* hosted_document = HTML::content_document_without_origin_check(navigable_container);
             if (!hosted_document || !hosted_document->is_render_blocked())
                 context_id = local_navigable.compositor_context().id();
         }
@@ -108,7 +106,7 @@ static Optional<u64> composited_context_id_for_navigable_container(HTML::Navigab
 bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DOM::Document const& document)
 {
     bool has_composited_context = false;
-    for (auto const* navigable_container : HTML::NavigableContainer::all_instances()) {
+    for (auto navigable_container : HTML::all_navigable_containers()) {
         if (&navigable_container->document() != &document)
             continue;
         auto const* layout_node = navigable_container->layout_node(read);
@@ -129,36 +127,36 @@ bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DO
 static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
 {
     // An element that shows another element's frames paints whatever that element would.
-    auto const& video_element = element.visual_source() ? *element.visual_source() : element;
+    auto visual_source = HTML::video_visual_source(element);
+    auto const& video_element = visual_source ? *visual_source : element;
 
     // https://w3c.github.io/picture-in-picture/#pip
     // It is RECOMMENDED that video frames are not rendered in the page and in the Picture-in-Picture window at the
     // same time but if they are, they MUST be kept in sync.
     auto representation = element.is_picture_in_picture_element()
-        ? HTML::HTMLVideoElement::Representation::TransparentBlack
-        : video_element.current_representation();
+        ? DOM::RustFFI::VideoRepresentation::TransparentBlack
+        : HTML::current_video_representation(video_element);
 
     Layout::RustFFI::FfiVideoPaintFacts facts {};
     switch (representation) {
-    case HTML::HTMLVideoElement::Representation::FirstVideoFrame:
-    case HTML::HTMLVideoElement::Representation::VideoFrame: {
+    case DOM::RustFFI::VideoRepresentation::FirstVideoFrame:
+    case DOM::RustFFI::VideoRepresentation::VideoFrame: {
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::VideoFrame;
-        auto sink_handle = video_element.video_sink_handle();
-        if (sink_handle.has_value() && video_element.natural_media_size().has_value()) {
+        auto sink_handle = HTML::video_sink_handle(video_element);
+        if (auto natural_size = HTML::natural_video_media_size(video_element); sink_handle.has_value() && natural_size.has_value()) {
             facts.has_video_frame = true;
-            auto src_size = video_element.natural_media_size()->to_type<int>();
+            auto src_size = natural_size->to_type<int>();
             facts.video_src_width = src_size.width();
             facts.video_src_height = src_size.height();
             facts.video_sink_handle = sink_handle->value();
         }
         break;
     }
-    case HTML::HTMLVideoElement::Representation::PosterFrame:
+    case DOM::RustFFI::VideoRepresentation::PosterFrame:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::PosterFrame;
-        if (auto const& poster_frame = video_element.poster_frame(); poster_frame.has_value())
-            facts.poster_frame = &poster_frame.value();
+        facts.poster_frame = HTML::video_poster_frame(video_element);
         break;
-    case HTML::HTMLVideoElement::Representation::TransparentBlack:
+    case DOM::RustFFI::VideoRepresentation::TransparentBlack:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::TransparentBlack;
         break;
     }
@@ -184,7 +182,7 @@ void push_replaced_image_paint_facts(DOM::Element const& element)
 
 void push_video_paint_facts(HTML::HTMLVideoElement const& video_element)
 {
-    video_element.for_each_visual_clone([](HTML::HTMLVideoElement& clone) {
+    HTML::for_each_visual_clone(video_element, [](HTML::HTMLVideoElement& clone) {
         push_video_paint_facts(clone);
     });
     if (!video_element.has_layout_box())

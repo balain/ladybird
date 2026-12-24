@@ -1,0 +1,8 @@
+#include <AK/ByteBuffer.h>
+
+endpoint EncodedAudioReader
+{
+    // The sample index counts time at the encoder's rate, including any audio it dropped.
+    // The writer drops packets while the reader has several to answer.
+    packet_encoded(u64 first_sample_index, ByteBuffer data) => async ()
+}

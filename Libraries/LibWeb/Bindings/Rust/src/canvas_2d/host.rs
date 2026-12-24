@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use libcompositing_rust::display_list::canvas_2d_recorder::{
-    AlphaType, ColorSpace, Transport, is_valid_canvas_2d_size,
+    AlphaType, ColorSpace, PendingBatch, Transport, is_valid_canvas_2d_size,
 };
 use libcompositing_rust::display_list::commands::{CanvasId, FontResourceId, ImageFrameResourceId};
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
@@ -251,11 +251,11 @@ impl Transport for CompositorTransport {
         }
     }
 
-    fn append_command(&self, record: &[u8]) {
+    fn append_command(&self, record: &[u8], canvas_read: Option<CanvasId>) {
         let canvas_id = self.recording_canvas_id();
         self.stream
             .borrow_mut()
-            .append_command(self.connection_serial, canvas_id, record);
+            .append_command(self.connection_serial, canvas_id, record, canvas_read);
     }
 
     fn add_font(&self, font: &FontHandle) -> FontResourceId {
@@ -277,8 +277,8 @@ impl Transport for CompositorTransport {
             .record_present(self.connection_serial, canvas_id);
     }
 
-    fn pending_command_count(&self) -> usize {
-        self.stream.borrow().pending_command_count()
+    fn pending_batch(&self) -> PendingBatch {
+        self.stream.borrow().pending_batch()
     }
 
     fn flush(&self) {

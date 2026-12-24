@@ -1,5 +1,6 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/Time.h>
 #include <LibCompositing/DisplayList/Canvas2DCommandStreamSegment.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/Forward.h>
@@ -12,27 +13,25 @@
 #include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibMedia/VideoSinkHandle.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/InputTrace.h>
 
 endpoint CompositorWebContentServer
 {
-    add_video_sink(Media::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page) =|
-    remove_video_sink(Media::VideoSinkHandle video_sink_handle) =|
-    release_video_frame_hold(Media::VideoSinkHandle video_sink_handle, u64 generation) =|
-    // Answered with video_sink_is_up_to_date() once the sink's frame follows its clock, which waits for it to tick.
-    bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle, u64 token) =|
+    [RustReceiver] add_video_sink(Media::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page) =|
+    [RustReceiver] remove_video_sink(Media::VideoSinkHandle video_sink_handle) =|
+    [RustReceiver] release_video_frame_hold(Media::VideoSinkHandle video_sink_handle, u64 generation) =|
+    // Answer once the sink's frame follows its clock, which waits for it to tick.
+    [RustReceiver] bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle) => deferred ()
 
-    // A channel to the image decoder of this WebContent, which the frames of its animated images come through.
-    connect_to_image_decoder(IPC::TransportHandle handle) =|
-    // The image frame with the id shows the frames of the image decoder's session, once the image is started.
-    add_animated_image(u64 frame_id, i64 session_id, Gfx::IntSize size, Gfx::ColorSpace color_space, Vector<u32> frame_durations_in_milliseconds, u32 loop_count) =|
-    remove_animated_image(u64 frame_id) =|
-    start_animated_image(u64 frame_id) =|
-    stop_animated_image(u64 frame_id) =|
-    animated_image_state_for_testing(u64 frame_id) => (bool is_animating, u32 frame_index, u32 shown_frame_index, u32 loops_completed)
+    // A channel to the image decoder of this WebContent, which decodes the images it registers.
+    connect_to_image_decoder(IPC::ChannelEnd<ImageDecoderClientEndpoint> end) =|
+    // Whether the compositor waits for that decoder, which WebContent then keeps although it has no use for it itself.
+    image_decoder_is_in_use() => async (bool is_in_use)
+    // Has an animated image that is registered start over from the time, or stay on the frame it shows without one.
+    set_image_animation_start_time(Compositing::ImageFrameResourceId image_id, Optional<MonotonicTime> start_time) =|
+    animated_image_state_for_testing(Compositing::ImageFrameResourceId image_id) => (bool is_animating, u32 frame_index, u32 shown_frame_index, u32 loops_completed, bool is_open_in_decoder, Gfx::IntSize shown_frame_size)
 
     [RustReceiver] set_parent_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id) =|
     [RustReceiver] stop_presenting_to_client(Web::CompositorContextId context_id) =|
@@ -47,6 +46,18 @@ endpoint CompositorWebContentServer
     // takes its place.
     register_image_frames(Vector<Compositing::DisplayListImageFrameResource> image_frames) =|
     unregister_image_frame(Compositing::ImageFrameResourceId image_frame_id) =|
+    // An encoded image is registered like an image frame. The compositor has it decoded, over the channel to the image
+    // decoder, while a display list draws it: a still image at the size its draws need, and the frames of an animated
+    // image as their time comes.
+    register_encoded_images(Vector<Compositing::EncodedImageResource> images) =|
+    // Answers once the image is decoded, or cannot be. The reduction is for an image that no display list draws yet.
+    [RustReceiver] decode_still_image(Compositing::ImageFrameResourceId image_id, u8 reduction_denominator) => async (bool is_decoded)
+    // The size of the pixels the image has, which is empty for one that has none.
+    [RustReceiver] still_image_pixels_for_testing(Compositing::ImageFrameResourceId image_id) => (Gfx::IntSize size)
+    // Whether a still image that is drawn is yet to be decoded.
+    [RustReceiver] still_images_await_pixels_for_testing() => (bool await_pixels)
+    [RustReceiver] discard_pixels_of_still_images_for_testing(bool includes_needed_pixels) => (u64 image_count)
+    [RustReceiver] set_delay_before_decoding_still_images_smaller_for_testing(Optional<u32> delay_in_milliseconds) =|
 
     // The fonts that a display list draws go ahead of it, in describe_display_list_fonts. The context keeps the fonts
     // and the image frames that its display list and its visual context tree draw. Only Rust sends and receives the
@@ -70,10 +81,20 @@ endpoint CompositorWebContentServer
     // Unpremultiplied pixels are RGBA8888 and premultiplied ones BGRA8888, as rows of the size answered.
     [RustReceiver, RustSender] read_back_canvas_2d_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Web::Bindings::PredefinedColorSpace color_space, Core::AnonymousBuffer pixels) => (Gfx::IntSize size)
 
-    allocate_placeholder_canvas() => (Compositing::CanvasId canvas_id, u64 secret)
-    release_placeholder_canvas(Compositing::CanvasId canvas_id) =|
-    commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean) =|
-    get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect) => (Gfx::ShareableBitmap pixels, bool origin_clean)
+    // A requested frame is captured at once. Any other is captured once it is due at the rate and somebody reads the
+    // pictures, unless the canvas is drawn to before that. So are the frames committed later to a placeholder canvas.
+    [RustReceiver] capture_canvas(u64 capture_id, Compositing::CanvasId canvas_id, double maximum_frame_rate, bool is_requested) =|
+    // Captures the pixels of an image frame, as a bitmap renderer canvas shows it.
+    [RustReceiver] capture_image_frame(u64 capture_id, Compositing::ImageFrameResourceId image_frame_id, double maximum_frame_rate, bool is_requested) =|
+    [RustReceiver] attach_canvas_capture_reader(u64 capture_id, IPC::ChannelEnd<PictureFeedServerEndpoint> pictures) =|
+    [RustReceiver] stop_canvas_capture(u64 capture_id) =|
+
+    // A placeholder shows transparent black of the size until a frame is committed to it.
+    [RustReceiver, RustSender] allocate_placeholder_canvas(Gfx::IntSize size) => (Compositing::CanvasId canvas_id, u64 secret)
+    [RustReceiver, RustSender] release_placeholder_canvas(Compositing::CanvasId canvas_id) =|
+    [RustReceiver] commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean) =|
+    // The pixels come back as premultiplied BGRA8888 rows of the size answered, in sRGB.
+    [RustReceiver, RustSender] get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect, Core::AnonymousBuffer pixels) => (Gfx::IntSize size, bool origin_clean)
 
     // A display list is rasterized with the fonts and the registered image frames staged for it under a token that the
     // next rasterize_display_list, rasterize_display_list_without_reply or create_snapshot names. The first two rasterize
@@ -115,9 +136,9 @@ endpoint CompositorWebContentServer
 
     [RustReceiver] invalidate_wheel_event_listener_state(Web::CompositorContextId context_id, u64 generation) =|
     [RustReceiver] invalidate_keyboard_scroll_state(Web::CompositorContextId context_id, u64 generation) => ()
-    [RustReceiver] take_wheel_event_from_main_thread(Web::CompositorContextId context_id, Web::MouseEvent event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing) => (Compositing::WheelEventAnswer answer)
-    [RustReceiver] wheel_event_let_through(Web::CompositorContextId context_id, Compositing::WheelStepLetThrough step, Compositing::AsyncScrollOperationTracking operation_tracking) => (Compositing::WheelEventAnswer answer)
-    [RustReceiver] wheel_event_canceled(Web::CompositorContextId context_id, u64 wheel_gesture_id) =|
+    [RustReceiver, RustSender] take_wheel_event_from_main_thread(Web::CompositorContextId context_id, Web::MouseEvent event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing) => (Compositing::WheelEventAnswer answer)
+    [RustReceiver, RustSender] wheel_event_let_through(Web::CompositorContextId context_id, Compositing::WheelStepLetThrough step, Compositing::AsyncScrollOperationTracking operation_tracking) => (Compositing::WheelEventAnswer answer)
+    [RustReceiver, RustSender] wheel_event_canceled(Web::CompositorContextId context_id, u64 wheel_gesture_id) =|
     [RustReceiver, RustSender] apply_scroll_requests(Web::CompositorContextId context_id, Vector<Compositing::ScrollRequest> scroll_requests) =|
     [RustReceiver] scroll_state_for_testing(Web::CompositorContextId context_id, Web::AsyncScrollNodeStableID stretched_scroller) => (String scroll_state)
     // Returns once the compositor has handled every message WebContent sent before it.
@@ -131,13 +152,11 @@ endpoint CompositorWebContentServer
     [RustReceiver] viewport_size_updated(Web::CompositorContextId context_id, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress window_resize_in_progress) =|
     [RustReceiver] request_rendering_opportunity(Web::CompositorContextId context_id, double maximum_frames_per_second) =|
     [RustReceiver] hurry_rendering_opportunity(Web::CompositorContextId context_id) =|
-    [RustReceiver, RustSender] present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect) =|
+    [RustReceiver, RustSender] present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, u64 generation) =|
     // For the screenshot the Browser asked for, has the processes that own the context's descendants in other processes
-    // paint them, and answers with remote_descendants_prepared_for_screenshot() once the compositor has their frames.
-    prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id) =|
+    // paint them, and answers once the compositor has their frames.
+    prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id) => async ()
     // The frames of the screenshot the Browser asked for have been handed over. The screenshot is of the context's
     // area of the given size, whose top left corner is at origin, in device pixels from the viewport's.
     screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin) =|
-    // Answers paint_contexts_for_screenshot() once this process has handed the compositor the contexts' frames.
-    did_paint_contexts_for_screenshot(u64 preparation_id) =|
 }

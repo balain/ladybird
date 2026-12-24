@@ -16,10 +16,9 @@ use super::credential::{Credential, CredentialData};
 use super::credential_user_data::CredentialUserData;
 use super::federated_credential_operations::create_federated_credential;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{Inherits, Ref, Wrappable};
+use crate::bindings::interface::{Ref, Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::domurl::url_input;
 
 /// https://w3c.github.io/webappsec-credential-management/#dictdef-federatedcredentialrequestoptions
 #[expect(dead_code, reason = "get() does not read the options yet")]
@@ -38,6 +37,7 @@ pub(crate) struct FederatedCredentialInit {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct FederatedCredential {
     credential: Credential,
     user_data: CredentialUserData,
@@ -45,17 +45,12 @@ pub(crate) struct FederatedCredential {
     protocol: Option<Utf16String>,
     // https://w3c.github.io/webappsec-credential-management/#dom-credential-origin-slot
     #[gc(untraced)]
-    #[cfg_attr(web_idl_bindings, expect(dead_code, reason = "no algorithm reads [[origin]] yet"))]
     origin: Origin,
 }
 
 impl Wrappable for FederatedCredential {}
 
-impl Inherits<Credential> for FederatedCredential {
-    fn parent(&self) -> &Credential {
-        &self.credential
-    }
-}
+inherits!(FederatedCredential, Credential, credential);
 
 impl FederatedCredential {
     pub(crate) fn new(init: FederatedCredentialInit, origin: Origin) -> Self {
@@ -88,7 +83,7 @@ impl FederatedCredential {
         }
 
         // AD-HOC: Aligning with how Chromium retrieves the origin by parsing the URL from data.provider.
-        let Some(url) = basic_parse(url_input(data.provider.units()), BasicParseOptions::new()) else {
+        let Some(url) = basic_parse(data.provider.units(), BasicParseOptions::new()) else {
             return Err(Exception::Dom(
                 "SyntaxError",
                 Utf16String::from_ascii(b"'provider' is not a valid url."),

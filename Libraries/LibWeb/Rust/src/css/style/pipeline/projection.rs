@@ -510,6 +510,11 @@ impl ElementFacts {
     }
 
     #[must_use]
+    pub(super) fn assigned_slot(&self) -> Option<StyleNodeID> {
+        self.lists.assigned_slot()
+    }
+
+    #[must_use]
     pub(super) fn tree_scope(&self) -> TreeScopeID {
         self.tree_scope
     }
@@ -780,7 +785,7 @@ impl ProjectionGeneration {
     /// element.
     pub(in crate::css::style) fn element_inheritance_parent(&self, node: StyleNodeID) -> Option<StyleNodeID> {
         let row = self.committed.get(node.element_slot())?;
-        if let Some(slot) = row.facts.lists.assigned_slot() {
+        if let Some(slot) = row.facts.assigned_slot() {
             return Some(slot);
         }
         let parent = row.links.parent?;
@@ -1762,15 +1767,60 @@ impl Projection {
         })
     }
 
-    /// Visit every dispatch probe the element carries: each dispatch key, an attribute's under every
-    /// name a selector can reach it by, with the value of the attribute that supplied it.
-    pub(in crate::css::style) fn for_each_dispatch_probe(
+    /// Visit the element's dispatch keys, including every name under which a selector
+    /// can match an attribute. Keys outside `reachable` may be skipped.
+    pub(in crate::css::style) fn for_each_dispatch_key(
         &self,
         facts: &ElementFacts,
         is_document_root: bool,
-        visit: impl FnMut(DispatchKey, Option<StyleAtomID>),
+        reachable: u64,
+        mut visit: impl FnMut(DispatchKey),
     ) {
-        for_each_dispatch_probe(facts, &self.catalogs.name_forms, is_document_root, visit);
+        visit(DispatchKey::Universal);
+        for fact in facts.states.facts() {
+            visit(DispatchKey::State(fact));
+        }
+        if is_document_root {
+            visit(DispatchKey::Root);
+        }
+        if facts.heading_level() != 0 {
+            visit(DispatchKey::Heading);
+        }
+        visit(DispatchKey::TagName(facts.tag()));
+        // Every remaining key comes from the lists. Skip opening them if no bucket
+        // can use any of their keys. A collision only makes us check more keys.
+        if reachable & facts.lists.bloom() == 0 {
+            return;
+        }
+        let folded_tag = facts.folded_tag();
+        if !folded_tag.is_none() {
+            visit(DispatchKey::TagName(folded_tag));
+        }
+        if !facts.id().is_none() {
+            visit(DispatchKey::Id(facts.id()));
+        }
+        for &class in facts.classes() {
+            visit(DispatchKey::Class(class));
+        }
+        if !facts.directionality().is_none() {
+            visit(DispatchKey::Directionality(facts.directionality()));
+        }
+        for &state in facts.custom_states() {
+            visit(DispatchKey::CustomState(state));
+        }
+        for &part in facts.parts() {
+            visit(DispatchKey::Part(part));
+        }
+        for attribute in facts.attributes() {
+            // Every name a selector can reach this attribute by, since a compound dispatches under one
+            // of them and which one depends on how the selector wrote it.
+            let keys = attribute_name_keys(&self.catalogs.name_forms, attribute.name);
+            for (index, &name) in keys.iter().enumerate() {
+                if !name.is_none() && !keys[..index].contains(&name) {
+                    visit(DispatchKey::AttributeName(name));
+                }
+            }
+        }
     }
 
     /// Add the atoms the rows hold to `atoms`, with the other forms of each attribute name one
@@ -1844,7 +1894,7 @@ impl Projection {
     #[must_use]
     pub(in crate::css::style) fn is_reached_from_other_trees(&self, node: StyleNodeID, facts: &ElementFacts) -> bool {
         debug_assert!(node.text_index().is_none());
-        facts.lists.assigned_slot().is_some()
+        facts.assigned_slot().is_some()
             || self
                 .shadow(node)
                 .is_some_and(|links| links.shadow_root.is_some() || !links.part_hosts.as_slice().is_empty())
@@ -1999,7 +2049,7 @@ impl Projection {
     pub(in crate::css::style) fn assigned_slot_of(&self, node: StyleNodeID) -> Option<StyleNodeID> {
         match node.text_index() {
             Some(_) => self.text_assigned_slots.get(&node).copied(),
-            None => self.committed.get(node.element_slot())?.facts.lists.assigned_slot(),
+            None => self.committed.get(node.element_slot())?.facts.assigned_slot(),
         }
     }
 
@@ -2054,11 +2104,17 @@ impl Projection {
             return self.text_assigned_slots.get(&node).copied();
         }
         let row = self.committed.get(node.element_slot())?;
-        if let Some(slot) = row.facts.lists.assigned_slot() {
-            return Some(slot);
-        }
-        let parent = row.links.parent?;
-        Some(self.host_of(parent).unwrap_or(parent))
+        self.inheritance_parent_from_links(row.links.parent, row.facts.assigned_slot())
+    }
+
+    /// The inheritance parent when the caller already has an element's parent and slot.
+    #[must_use]
+    pub(super) fn inheritance_parent_from_links(
+        &self,
+        parent: Option<StyleNodeID>,
+        assigned_slot: Option<StyleNodeID>,
+    ) -> Option<StyleNodeID> {
+        assigned_slot.or_else(|| parent.map(|parent| self.host_of(parent).unwrap_or(parent)))
     }
 
     /// The parent an element has in the flat tree: its slot, the host of the shadow root it is a
@@ -2139,7 +2195,7 @@ impl Projection {
                 let row = self.committed.get(child.element_slot())?;
                 debug_assert_eq!(row.links.parent, Some(node));
                 next = row.links.next_element_sibling;
-                if row.facts.lists.assigned_slot().unwrap_or(parent) == node {
+                if row.facts.assigned_slot().unwrap_or(parent) == node {
                     return Some(child);
                 }
             }
@@ -2249,7 +2305,7 @@ fn relations_of(row: &Row) -> Option<TreeRelations> {
         previous_element_sibling: row.links.previous_element_sibling,
         next_element_sibling: row.links.next_element_sibling,
         tree_scope: row.facts.tree_scope(),
-        assigned_slot: row.facts.lists.assigned_slot(),
+        assigned_slot: row.facts.assigned_slot(),
     })
 }
 
@@ -2476,55 +2532,6 @@ fn subtree_keys_of(lists: &FactLists, name_forms: &Catalog<AttributeNameForms>) 
         }
     }
     keys
-}
-
-/// See [`Projection::for_each_dispatch_probe`].
-fn for_each_dispatch_probe(
-    facts: &ElementFacts,
-    name_forms: &Catalog<AttributeNameForms>,
-    is_document_root: bool,
-    mut visit: impl FnMut(DispatchKey, Option<StyleAtomID>),
-) {
-    visit(DispatchKey::Universal, None);
-    for fact in facts.states.facts() {
-        visit(DispatchKey::State(fact), None);
-    }
-    if is_document_root {
-        visit(DispatchKey::Root, None);
-    }
-    if facts.heading_level() != 0 {
-        visit(DispatchKey::Heading, None);
-    }
-    visit(DispatchKey::TagName(facts.tag()), None);
-    let folded_tag = facts.folded_tag();
-    if !folded_tag.is_none() {
-        visit(DispatchKey::TagName(folded_tag), None);
-    }
-    if !facts.id().is_none() {
-        visit(DispatchKey::Id(facts.id()), None);
-    }
-    for &class in facts.classes() {
-        visit(DispatchKey::Class(class), None);
-    }
-    if !facts.directionality().is_none() {
-        visit(DispatchKey::Directionality(facts.directionality()), None);
-    }
-    for &state in facts.custom_states() {
-        visit(DispatchKey::CustomState(state), None);
-    }
-    for &part in facts.parts() {
-        visit(DispatchKey::Part(part), None);
-    }
-    for attribute in facts.attributes() {
-        // Every name a selector can reach this attribute by, since a compound dispatches under one
-        // of them and which one depends on how the selector wrote it.
-        let keys = attribute_name_keys(name_forms, attribute.name);
-        for (index, &name) in keys.iter().enumerate() {
-            if !name.is_none() && !keys[..index].contains(&name) {
-                visit(DispatchKey::AttributeName(name), Some(attribute.value));
-            }
-        }
-    }
 }
 
 impl<'a> ProjectionRow<'a> {
@@ -3435,12 +3442,16 @@ mod tests {
         projection.commit();
         let facts = projection.facts(element(4)).unwrap();
         let mut probes = Vec::new();
-        projection.for_each_dispatch_probe(facts, true, |key, value| probes.push((key, value)));
-        assert!(probes.contains(&(DispatchKey::Root, None)));
-        assert!(probes.contains(&(DispatchKey::AttributeName(HREF), Some(HREF_VALUE))));
-        assert!(probes.contains(&(DispatchKey::AttributeName(StyleAtomID(22)), Some(HREF_VALUE))));
-        for (key, _) in probes {
-            assert_ne!(facts.dispatch_bloom(true) & dispatch_bloom_bit(key), 0);
+        projection.for_each_dispatch_key(facts, true, u64::MAX, |key| probes.push(key));
+        assert!(probes.contains(&DispatchKey::Root));
+        assert!(probes.contains(&DispatchKey::AttributeName(HREF)));
+        assert!(probes.contains(&DispatchKey::AttributeName(StyleAtomID(22))));
+        for key in probes {
+            let bit = dispatch_bloom_bit(key);
+            assert_ne!(facts.dispatch_bloom(true) & bit, 0);
+            let mut found = false;
+            projection.for_each_dispatch_key(facts, true, bit, |candidate| found |= candidate == key);
+            assert!(found, "skipped {key:?}");
         }
         assert_eq!(facts.dispatch_bloom(false) & dispatch_bloom_bit(DispatchKey::Root), 0);
 
@@ -3583,8 +3594,12 @@ mod tests {
         // A new root for the host unpairs the old one.
         projection.mint(element(2));
         projection.mint(element(6));
-        projection.set_shadow_root(element(1), element(2));
-        projection.set_shadow_root(element(1), element(6));
+        projection.write_for_test(|writer| {
+            let mut writes = writer.writes();
+            assert_eq!(writes.set_shadow_root(element(1), element(2)), Some(true));
+            assert_eq!(writes.set_shadow_root(element(1), element(2)), None);
+            assert_eq!(writes.set_shadow_root(element(1), element(6)), Some(true));
+        });
         assert_eq!(projection.host_of(element(2)), None);
         assert_eq!(projection.host_of(element(6)), Some(element(1)));
     }

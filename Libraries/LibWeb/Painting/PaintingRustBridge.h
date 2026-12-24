@@ -38,7 +38,6 @@ WEB_API void dump_layout_tree(StringBuilder&, Layout::Node const&, bool interact
 
 WEB_API Compositing::RustFFI::FfiVisualContextTreeInputs visual_context_tree_inputs(DOM::Document&);
 WEB_API void register_geometry_host(Layout::NodeArena&);
-WEB_API void rust_update_visual_viewport_transform(Layout::BegunRead const&, DOM::Document&);
 struct InspectorOverlayInputs {
     Layout::Node const* highlighted_layout_node { nullptr };
     Color tooltip_color;
@@ -80,7 +79,6 @@ WEB_API void render_vector_images(Layout::BegunRead const&, DOM::Document&);
 WEB_API void publish_rust_display_list_recording(Layout::BegunRead const&, DOM::Document&);
 // Dumps the display list the document recorded last.
 WEB_API Utf16String serialize_painting_dump(Layout::BegunRead const&, DOM::Document const&, DisplayListDumpOptions const&);
-WEB_API Utf16String display_list_dump_changes(Optional<StringView> previous_jsonl, StringView jsonl);
 
 struct OwnersOfVisualContextNodes {
     // Zero for a document without a visual context tree.

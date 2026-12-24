@@ -5,20 +5,50 @@
  */
 
 #include "HeadlessTest.h"
+#include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibCore/ThreadEventQueue.h>
+#include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGamepad/SDLGamepadSource.h>
+#include <LibGfx/SystemTheme.h>
 #include <LibWebView/GamepadManager.h>
+#include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/Utilities.h>
+#include <LibWebView/WebContentClient.h>
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
 
 namespace Test {
+
+Web::HTML::CrossProcessId next_renderer_allocated_id(WebView::WebContentClient const& client)
+{
+    static u64 s_next_local_id = 1'000'000'000;
+    return { .namespace_id = *client.cross_process_id_namespace(), .local_id = s_next_local_id++ };
+}
+
+NonnullOwnPtr<WebView::HeadlessWebView> create_view()
+{
+    static auto theme = [] {
+        auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+        return MUST(Gfx::load_system_theme(theme_path.string()));
+    }();
+    return WebView::HeadlessWebView::create(theme, { 800, 600 });
+}
+
+bool spin_until(Function<bool()> condition, AK::Duration timeout)
+{
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(timeout, [&] { timed_out = true; });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return timed_out || condition(); });
+    return condition();
+}
 
 HeadlessApplication::HeadlessApplication(Optional<ByteString> ladybird_binary_path)
     : WebView::Application(move(ladybird_binary_path))
@@ -39,6 +69,10 @@ HeadlessTestEnvironment::HeadlessTestEnvironment(StringView name, unsigned timeo
     // Each source suite runs in a fresh process. Keep its deadline even if its event loop stops making progress.
     alarm(timeout_seconds);
 
+    // NB: Other threads can post through the previous test's event loop until it's destroyed, which comes after its
+    //     events are discarded. Those posts are for its application, which is gone, too.
+    Core::ThreadEventQueue::current().discard_pending_events();
+
     MUST(Core::Directory::create(m_directory, Core::Directory::CreateDirectories::Yes));
     // NB: The browser and its helpers keep their settings, profiles and caches in the test's directory, so that no test
     //     reads or writes the profile of the user, such as the extensions installed there.
@@ -52,7 +86,9 @@ HeadlessTestEnvironment::HeadlessTestEnvironment(StringView name, unsigned timeo
 
 HeadlessTestEnvironment::~HeadlessTestEnvironment()
 {
-    Core::ThreadEventQueue::destroy_current();
+    // NB: The queue outlives the test's event loop, for the rest of the process, since other threads may still post to
+    //     it. Its events are dropped, as they're for the test's application, which is gone.
+    Core::ThreadEventQueue::current().discard_pending_events();
     // NB: Helper processes that are still exiting may remove their own files from the directory as it is removed, which
     //     ends that removal early, so it is tried again.
     for (int attempt = 1;; ++attempt) {

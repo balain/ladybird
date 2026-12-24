@@ -83,7 +83,7 @@ use super::web_gl_rendering_context_base::{
 };
 use super::web_gl_shader::WebGLShader;
 use super::web_gl_uniform_location::WebGLUniformLocation;
-use crate::bindings::interface::{NavigatorCompatibilityMode, navigator_compatibility_mode};
+use crate::bindings::interface::{Inherits, NavigatorCompatibilityMode, navigator_compatibility_mode};
 
 /// VENDOR, RENDERER, VERSION, and SHADING_LANGUAGE_VERSION name the browser's WebGL implementation rather than the
 /// GPU, whose own strings are only behind WEBGL_debug_renderer_info. Each engine words them its own way, so the answer
@@ -695,7 +695,9 @@ impl<V: Version> RenderingContext<V> {
             // https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/
             // In WebGL 1.0 contexts, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT is accepted as the pname parameter.
             GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
-                if self.is_webgl2() || self.extension_enabled("EXT_color_buffer_half_float") =>
+                if self.is_webgl2()
+                    || self.extension_enabled("EXT_color_buffer_half_float")
+                    || self.extension_enabled("WEBGL_color_buffer_float") =>
             {
                 // An INVALID_OPERATION error is generated if attachment is DEPTH_STENCIL_ATTACHMENT and pname is
                 // FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT.
@@ -741,6 +743,10 @@ impl<V: Version> RenderingContext<V> {
         let Some(program_handle) = self.handle_of_program_or_shader(program) else {
             return Ok(Value::NULL);
         };
+        // NB: GL has not been told of the deletion of an object that is still in use.
+        if pname == GL_DELETE_STATUS {
+            return Ok(Value::from_bool(program.parent().is_marked_for_deletion()));
+        }
         // NB: GL answers a query only after the replayer executes all the commands published before it, which include
         //     the link. Thus the answer is false without a query until the replayer has executed the link.
         if pname == GL_COMPLETION_STATUS_KHR && self.proxy.replayer_is_behind(program.flush_with_last_link()) {
@@ -762,9 +768,7 @@ impl<V: Version> RenderingContext<V> {
                 }
             }
 
-            GL_DELETE_STATUS | GL_LINK_STATUS | GL_VALIDATE_STATUS | GL_COMPLETION_STATUS_KHR => {
-                Ok(Value::from_bool(is_gl_true(result)))
-            }
+            GL_LINK_STATUS | GL_VALIDATE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
             _ => Ok(null_with_invalid_enum_error(self)),
         }
     }
@@ -831,6 +835,10 @@ impl<V: Version> RenderingContext<V> {
         let Some(shader_handle) = self.handle_of_program_or_shader(shader) else {
             return Ok(Value::NULL);
         };
+        // NB: GL has not been told of the deletion of an object that is still in use.
+        if pname == GL_DELETE_STATUS {
+            return Ok(Value::from_bool(shader.parent().is_marked_for_deletion()));
+        }
         // NB: GL answers a query only after the replayer executes all the commands published before it, which include
         //     the compile. Thus the answer is false without a query until the replayer has executed the compile.
         if pname == GL_COMPLETION_STATUS_KHR && self.proxy.replayer_is_behind(shader.flush_with_last_compile()) {
@@ -843,7 +851,7 @@ impl<V: Version> RenderingContext<V> {
         let result = result[0];
         match pname {
             GL_SHADER_TYPE => Ok(Value::from_i32(result)),
-            GL_DELETE_STATUS | GL_COMPILE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
+            GL_COMPILE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
             _ => Ok(null_with_invalid_enum_error(self)),
         }
     }

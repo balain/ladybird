@@ -126,6 +126,14 @@ impl LayoutTreeUpdateMarks {
         self.needs(node) && (reasons == 0 || reasons & layout_tree_update_reuse_reason::RESTYLE != 0)
     }
 
+    /// A geometry read needs a valid chain with no node marked to have its box built again.
+    pub(crate) fn chain_allows_box_reuse(&self, chain: &[u32]) -> bool {
+        !chain.is_empty()
+            && chain
+                .iter()
+                .all(|&raw| StyleNodeID::from_raw(raw).is_some_and(|node| !self.may_build_box_again(node)))
+    }
+
     /// Whether a style change of the element changed what its box does to the counters or the quote depth after it.
     pub(crate) fn generated_content_changed(&self, node: StyleNodeID) -> bool {
         self.get(node) & GENERATED_CONTENT_CHANGED != 0
@@ -905,6 +913,37 @@ pub extern "C" fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId
 mod tests {
     use super::layout_tree_update_reuse_reason::{CHILD_LIST_INSERTION, PSEUDO_ELEMENT_CHANGE, RESTYLE};
     use super::*;
+
+    #[test]
+    fn box_reuse_requires_a_valid_chain_without_rebuild_marks() {
+        let mut marks = LayoutTreeUpdateMarks::default();
+        assert!(!marks.chain_allows_box_reuse(&[]));
+        assert!(!marks.chain_allows_box_reuse(&[3, 0, 1]));
+        assert!(marks.chain_allows_box_reuse(&[3, 2, 1]));
+
+        marks.merge(StyleNodeID::element(2), true, RESTYLE);
+        assert!(!marks.chain_allows_box_reuse(&[3, 2, 1]));
+        assert!(!marks.chain_allows_box_reuse(&[2, 1]));
+        assert!(marks.chain_allows_box_reuse(&[4, 1]));
+    }
+
+    #[test]
+    fn folding_in_streamed_marks_invalidates_an_ancestor_check() {
+        let chain = [3, 2, 1];
+        let mut host = LayoutTreeUpdateMarks::default();
+        let mut streamed = LayoutTreeUpdateMarks::default();
+        host.merge(StyleNodeID::element(4), true, RESTYLE);
+        streamed.merge(StyleNodeID::element(2), true, RESTYLE);
+
+        assert!(host.chain_allows_box_reuse(&chain));
+        assert_ne!(host.generation(), streamed.generation());
+        assert!(!streamed.chain_allows_box_reuse(&chain));
+
+        let generation = host.generation();
+        host.fold(streamed);
+        assert_ne!(host.generation(), generation);
+        assert!(!host.chain_allows_box_reuse(&chain));
+    }
 
     #[test]
     fn a_reason_that_forbids_reuse_cannot_be_narrowed_again() {

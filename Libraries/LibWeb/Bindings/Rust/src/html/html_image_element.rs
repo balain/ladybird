@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The legacy factory function and the decode() method of HTMLImageElement, which the Rust bindings of the interface
-//! run, https://html.spec.whatwg.org/multipage/embedded-content.html#htmlimageelement
+//! The legacy factory function, the decode() method and the attributes of HTMLImageElement, which the Rust bindings of
+//! the interface run, https://html.spec.whatwg.org/multipage/embedded-content.html#htmlimageelement
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -13,12 +13,20 @@ use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Vm};
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, ReflectedAttribute};
 use libweb_rust::dom::cssom_view::LayoutMetric;
-use libweb_rust::dom::hooks::{IMAGE_CONTINUATION_DELAYS_LOAD_EVENT, ImageContinuation, ImageContinuationState};
+use libweb_rust::dom::hooks::{
+    IMAGE_CONTINUATION_DELAYS_LOAD_EVENT, IMAGE_REQUEST_STATE_BROKEN, IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE,
+    ImageContinuation, ImageContinuationState,
+};
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::html::image::{ImageCore, continue_image};
+use libweb_rust::html::bitmap_image::bitmap_image_of;
+use libweb_rust::html::image::{
+    ImageDecodeFacts, continue_image, image_decode_facts, image_document_observer, set_lazy_load_resumption_steps,
+    wait_for_lazy_load,
+};
 
+use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::{
     DomNode, HTMLElementLocalName, create_an_html_element, current_global_object_associated_document,
@@ -36,32 +44,14 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::long_layout_metric;
 use crate::dom::node::node_of;
 use crate::html::custom_element_algorithms::document_relevant_realm;
-use crate::html::shared_resource_request::{RequestRef, add_callbacks, request_from_cell};
-
-/// The state of an image request: https://html.spec.whatwg.org/multipage/images.html#img-req-state
-const IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE: u8 = 2;
-const IMAGE_REQUEST_STATE_BROKEN: u8 = 3;
-
-/// What decode() reads of an img element and its current request.
-#[repr(C)]
-struct ImageDecodeFacts {
-    /// The HTML::SharedResourceRequest of the current request, which the img element keeps alive, or null.
-    shared_resource_request: Option<NonNull<c_void>>,
-    node_document_is_fully_active: bool,
-    has_lazy_load_resumption_steps: bool,
-    /// An IMAGE_REQUEST_STATE_*.
-    state: u8,
-    /// Tells the current request apart from the requests the img element has after it.
-    serial: u32,
-}
+use crate::html::shared_resource_request::{PixelUse, RequestRef, add_callbacks, request_from_cell};
+use crate::streams::cpp::CppSteps;
 
 unsafe extern "C" {
-    /// What decode() reads of the img element and its current request.
-    fn web_html_image_element_decode_facts(image: *mut c_void, out_facts: *mut ImageDecodeFacts);
-
-    /// Once the node document of the img element becomes fully active, runs the steps with the cell, each time it does.
+    /// Once the document that the DOM::DocumentObserver of an img element follows becomes fully active, runs the steps
+    /// with the cell, each time it does.
     fn web_html_image_element_when_fully_active(
-        image: *mut c_void,
+        document_observer: NonNull<c_void>,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
@@ -93,23 +83,13 @@ unsafe extern "C" {
         for_environment: bool,
     );
 
-    /// Creates the request that fetches the image of `selected_source` as web_html_image_element_fetch() does, and sets
-    /// the lazy load resumption steps of the img element to steps that stop intersection-observing it in `document`,
-    /// run `resume` with the cell, fetch the image with the request if that returned true, and then settle the decode()
-    /// calls that waited for them. Then starts intersection-observing the img element in its node document.
-    fn web_html_image_element_defer_fetch(
+    /// Returns a new GC::Function<void()> that fetches the image if nothing else did by then.
+    fn web_html_image_element_create_deferred_fetch(
         image: *mut c_void,
-        document: *mut c_void,
         shared_resource_request: NonNull<c_void>,
         selected_source: usize,
         flags: u8,
-        cell: *mut c_void,
-        resume: unsafe extern "C" fn(*mut c_void) -> bool,
-    );
-
-    /// Has the img element keep `waiter` until its lazy load resumption steps run or are superseded, at which point it
-    /// calls web_rust_html_image_element_settle_decode() with it.
-    fn web_html_image_element_wait_for_lazy_load(image: *mut c_void, waiter: *mut c_void);
+    ) -> NonNull<c_void>;
 }
 
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-image
@@ -162,19 +142,6 @@ impl DecodeError {
     }
 }
 
-fn decode_facts(image: DomNode) -> ImageDecodeFacts {
-    let mut facts = ImageDecodeFacts {
-        shared_resource_request: None,
-        node_document_is_fully_active: false,
-        has_lazy_load_resumption_steps: false,
-        state: 0,
-        serial: 0,
-    };
-    // SAFETY: The node is a live img element, which writes the facts.
-    unsafe { web_html_image_element_decode_facts(image.as_ptr(), &raw mut facts) };
-    facts
-}
-
 /// A decode() call that waits for the current request of its img element.
 #[derive(Clone, Trace)]
 struct DecodeWaiter {
@@ -210,6 +177,42 @@ impl DecodeWaiter {
             return Some(DecodeError::CurrentRequestChanged);
         }
         None
+    }
+
+    /// Resolves the promise once the image of the current request, which has loaded, is decoded, or rejects it if the image
+    /// cannot be decoded.
+    fn settle_once_decoded(&self, vm: &Vm, facts: &ImageDecodeFacts) {
+        // SAFETY: The img element keeps the image data of its current request alive.
+        let Some(image) = facts
+            .image_data
+            .and_then(|image_data| unsafe { bitmap_image_of(image_data) })
+        else {
+            return self.queue_resolve_task(vm);
+        };
+        let settle_once_decoded = |is_decoded: bool| {
+            pending_steps(vm, (self.clone(), is_decoded), |vm, (waiter, is_decoded)| {
+                if let Some(error) =
+                    waiter.error_once_fetched(&image_decode_facts(on_main_thread(vm), waiter.image().cell()))
+                {
+                    waiter.queue_reject_task(vm, error);
+                } else if is_decoded {
+                    waiter.queue_resolve_task(vm);
+                } else {
+                    waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
+                }
+            })
+        };
+        let decoded = settle_once_decoded(true);
+        let failed = settle_once_decoded(false);
+        // SAFETY: The img element and the cells are live, and the decode keeps the cells alive until it runs the steps.
+        if unsafe { image.decode_for_element(self.image().as_ptr(), decoded, failed, run_pending_steps) } {
+            return;
+        }
+        if image.is_available() {
+            self.queue_resolve_task(vm);
+        } else {
+            self.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
+        }
     }
 
     /// Queues a global task on the DOM manipulation task source given global to resolve the promise.
@@ -257,15 +260,14 @@ pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: Stored
         // 1. Let global be this's relevant global object.
         // NB: The relevant settings object of the node document only names the global object that tasks are queued
         //     for, and the promise settles in its own realm.
-        // SAFETY: The node is wrapped before anything calls into C++.
-        let document = node_of(unsafe { dom_bindings::node_document(on_main_thread(vm), image.cell()) });
+        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell()));
         let global_realm = document_relevant_realm(document.as_ptr());
 
         // 2. If any of the following are true:
         //    - this's node document is not fully active;
         //    - or this's current request's state is broken,
         //    then reject promise with an "EncodingError" DOMException.
-        let facts = decode_facts(image);
+        let facts = image_decode_facts(on_main_thread(vm), image.cell());
         if !facts.node_document_is_fully_active {
             return reject_now(vm, promise, DecodeError::NodeDocumentNotFullyActive);
         }
@@ -285,7 +287,7 @@ pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: Stored
         // 3. Otherwise, in parallel wait for one of the following cases to occur, and perform the corresponding
         //    actions:
         if facts.state == IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE {
-            return waiter.queue_resolve_task(vm);
+            return waiter.settle_once_decoded(vm, &facts);
         }
         if facts.shared_resource_request.is_none() {
             return waiter.queue_reject_task(vm, DecodeError::CurrentRequestChanged);
@@ -296,8 +298,8 @@ pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: Stored
         //     image's request is still unavailable.
         if facts.has_lazy_load_resumption_steps {
             let waiter = DECODE_WAITER_CLASS.allocate(vm, |_| waiter);
-            // SAFETY: The node is a live img element, and the waiter is a live cell, which the img element keeps.
-            unsafe { web_html_image_element_wait_for_lazy_load(image.as_ptr(), waiter.as_ptr().cast()) };
+            // SAFETY: The waiter is a live cell, which web_rust_html_image_element_settle_decode() settles.
+            unsafe { wait_for_lazy_load(on_main_thread(vm), image.cell(), waiter.as_non_null().cast()) };
             return;
         }
 
@@ -313,7 +315,7 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
     // NB: A deferred lazy image runs this when it resumes, or when a newer update of its image data retires the
     //     deferred continuation, after which the current request may already have changed.
     let image = waiter.image();
-    let facts = decode_facts(image);
+    let facts = image_decode_facts(on_main_thread(vm), image.cell());
     let Some(shared_resource_request) = facts
         .shared_resource_request
         .filter(|_| facts.serial == waiter.expected_request)
@@ -328,29 +330,36 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
     //         CompletelyAvailable, leaving the image dimensions at zero when callers inspect them.
     let on_finish = OnceSteps::new(vm, waiter.clone(), |vm, waiter| {
         let image = waiter.image();
-        // SAFETY: The node is wrapped before anything calls into C++.
-        let document = node_of(unsafe { dom_bindings::node_document(on_main_thread(vm), image.cell()) }).as_ptr();
+        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell())).as_ptr();
         let cell = pending_steps(vm, waiter, |vm, waiter| {
-            let facts = decode_facts(waiter.image());
+            let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
             if let Some(error) = waiter.error_once_fetched(&facts) {
                 return waiter.queue_reject_task(vm, error);
             }
             if facts.state == IMAGE_REQUEST_STATE_BROKEN {
                 return waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
             }
-            waiter.queue_resolve_task(vm);
+            waiter.settle_once_decoded(vm, &facts);
         });
         // SAFETY: The document and the cell are live.
         unsafe { web_html_image_element_queue_task(document, cell, run_pending_steps) };
     });
     let on_fail = OnceSteps::new(vm, waiter, |vm, waiter| {
-        let facts = decode_facts(waiter.image());
+        let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
         let error = waiter
             .error_once_fetched(&facts)
             .unwrap_or(DecodeError::CurrentRequestBroken);
         waiter.queue_reject_task(vm, error);
     });
-    add_callbacks(vm, shared_resource_request, Some(on_finish), Some(on_fail), None, false);
+    add_callbacks(
+        vm,
+        shared_resource_request,
+        Some(on_finish),
+        Some(on_fail),
+        None,
+        PixelUse::Read,
+        false,
+    );
 }
 
 /// Settles a decode() call that waited for the lazy load resumption steps of its img element: if those resumed the
@@ -358,7 +367,7 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
 ///
 /// # Safety
 ///
-/// `waiter` must be a live cell that web_html_image_element_wait_for_lazy_load() was given.
+/// `waiter` must be a live cell that wait_for_lazy_load() was given.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_html_image_element_settle_decode(waiter: NonNull<c_void>, resumed: bool) {
     let vm = Vm::of_this_thread();
@@ -376,9 +385,6 @@ pub unsafe extern "C" fn web_rust_html_image_element_settle_decode(waiter: NonNu
 #[derive(Clone, Trace)]
 struct ImageContinuationCaptures {
     image: DomNode,
-    /// The core that the img element embeds.
-    #[gc(untraced = "the img element, which is traced, embeds the core")]
-    core: NonNull<ImageCore>,
     #[gc(untraced = "a continuation holds no cells")]
     continuation: ImageContinuation,
     #[gc(untraced = "a serial holds no cells")]
@@ -411,18 +417,10 @@ fn state_string(raw: usize) -> Utf16String {
 impl ImageContinuationCaptures {
     /// # Safety
     ///
-    /// The img element must be live, `core` must be the core it embeds, and the cells and the strings of the state must
-    /// be live.
-    unsafe fn new(
-        image: &NodeCell,
-        core: &ImageCore,
-        continuation: ImageContinuation,
-        state: &ImageContinuationState,
-    ) -> Self {
+    /// The cells and the strings of the state must be live.
+    unsafe fn new(image: &NodeCell, continuation: ImageContinuation, state: &ImageContinuationState) -> Self {
         Self {
-            // SAFETY: Guaranteed by the caller.
-            image: unsafe { DomNode::from_cell(image) },
-            core: NonNull::from(core),
+            image: DomNode::from(image),
             continuation,
             image_request: state.image_request,
             // SAFETY: Guaranteed by the caller.
@@ -472,13 +470,12 @@ impl ImageContinuationCaptures {
 
     /// Continues the algorithm, and answers what continue_image(cx) answers.
     fn run(&self) -> bool {
-        // SAFETY: The captures keep the img element alive, which embeds the core, and the cells and the strings of the
-        //         state, and the bindings run on the main thread.
+        // SAFETY: The captures keep the cells and the strings of the state alive, and the bindings run on the main
+        //         thread.
         unsafe {
             continue_image(
                 OnMainThreadByContract::new(),
                 self.image.cell(),
-                self.core.as_ref(),
                 self.continuation,
                 &self.state(),
             )
@@ -499,6 +496,37 @@ impl EmbedderValue for ImageContinuationCaptures {
     const CLASS: &'static EmbedderClass<Self> = &IMAGE_CONTINUATION_CLASS;
 }
 
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+#[derive(Trace)]
+struct LazyLoadResumptionSteps {
+    captures: ImageContinuationCaptures,
+    fetch_the_image: CppSteps,
+}
+
+static LAZY_LOAD_RESUMPTION_STEPS_CLASS: EmbedderClass<LazyLoadResumptionSteps> =
+    EmbedderClass::new("LazyLoadResumptionSteps");
+
+impl EmbedderValue for LazyLoadResumptionSteps {
+    const CLASS: &'static EmbedderClass<Self> = &LAZY_LOAD_RESUMPTION_STEPS_CLASS;
+}
+
+/// Returns whether `steps` resumed fetching the image.
+///
+/// # Safety
+///
+/// `steps` must be the live cell of the lazy load resumption steps of an img element, and the call must be made on the
+/// main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_html_image_invoke_lazy_load_resumption_steps(steps: NonNull<c_void>) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { Gc::<EmbedderCell<LazyLoadResumptionSteps>>::from_non_null(steps.cast()) };
+    let resumes = steps.captures.run();
+    if resumes {
+        steps.fetch_the_image.call();
+    }
+    resumes
+}
+
 /// Queues a microtask with the node document of the img element that continues with the captures.
 fn queue_image_microtask(vm: &Vm, captures: ImageContinuationCaptures) {
     let image = captures.image;
@@ -517,8 +545,7 @@ fn queue_image_microtask(vm: &Vm, captures: ImageContinuationCaptures) {
 //     by then.
 fn queue_image_task(vm: &Vm, captures: ImageContinuationCaptures) {
     let cx = on_main_thread(vm);
-    // SAFETY: The node is wrapped before anything calls into C++.
-    let document = node_of(unsafe { dom_bindings::node_document(cx, captures.image.cell()) });
+    let document = node_of(dom_bindings::node_document(cx, captures.image.cell()));
     let cell = pending_steps(vm, captures, |_, captures| {
         captures.run();
     });
@@ -532,18 +559,16 @@ fn queue_image_task(vm: &Vm, captures: ImageContinuationCaptures) {
 ///
 /// # Safety
 ///
-/// The img element must be live, `core` must be the core it embeds, the cells and the strings of the state must be
-/// live, and the call must be made on the main thread.
+/// The img element, the cells and the strings of the state must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
     img: &NodeCell,
-    core: &ImageCore,
     continuation: ImageContinuation,
     state: &ImageContinuationState,
 ) -> u64 {
     let vm = Vm::of_this_thread();
     // SAFETY: Guaranteed by the caller.
-    let captures = unsafe { ImageContinuationCaptures::new(img, core, continuation, state) };
+    let captures = unsafe { ImageContinuationCaptures::new(img, continuation, state) };
     let image = captures.image;
     match continuation {
         ImageContinuation::UpdateTheImageDataWhenFullyActive => {
@@ -562,8 +587,9 @@ pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
             }
             // NB: The node document can become fully active more than once, and each time queues a microtask.
             let cell = IMAGE_CONTINUATION_CLASS.allocate(vm, |_| captures);
-            // SAFETY: The img element and the cell are live.
-            unsafe { web_html_image_element_when_fully_active(image.as_ptr(), cell.as_ptr().cast(), queue) };
+            let document_observer = image_document_observer(on_main_thread(vm), image.cell());
+            // SAFETY: The document observer and the cell are live.
+            unsafe { web_html_image_element_when_fully_active(document_observer, cell.as_ptr().cast(), queue) };
             0
         }
         ImageContinuation::RestOfUpdateTheImageData => {
@@ -580,7 +606,9 @@ pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
             });
             0
         }
-        ImageContinuation::FetchSucceeded | ImageContinuation::EnvironmentFetchSucceeded => {
+        ImageContinuation::FetchSucceeded
+        | ImageContinuation::EnvironmentFetchSucceeded
+        | ImageContinuation::ReactToChangesInTheEnvironment => {
             queue_image_task(vm, captures);
             0
         }
@@ -600,36 +628,24 @@ pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
             id
         }
         ImageContinuation::DeferFetchingTheImage => {
-            unsafe extern "C" fn resume(cell: *mut c_void) -> bool {
-                // SAFETY: The img element passes the cell it was given, which its lazy load resumption steps keep
-                //         alive.
-                let captures = unsafe {
-                    Gc::<EmbedderCell<ImageContinuationCaptures>>::from_non_null(NonNull::new_unchecked(cell.cast()))
-                };
-                captures.run()
-            }
-            let shared_resource_request = captures.shared_resource_request().as_non_null().cast();
-            let document = captures
-                .document
-                .map_or(core::ptr::null_mut(), |document| document.as_ptr());
-            let selected_source = captures.selected_source.clone();
-            let flags = captures.flags;
-            let cell = IMAGE_CONTINUATION_CLASS.allocate(vm, |_| ImageContinuationCaptures {
-                selected_source: Utf16String::default(),
-                ..captures.at(ImageContinuation::LazyLoadResumption)
-            });
-            // SAFETY: The img element, the document, the shared resource request, the string and the cell are live.
-            unsafe {
-                web_html_image_element_defer_fetch(
+            // SAFETY: The img element, the shared resource request and the string are live.
+            let fetch_the_image = unsafe {
+                CppSteps::from_raw(web_html_image_element_create_deferred_fetch(
                     image.as_ptr(),
-                    document,
-                    shared_resource_request,
-                    selected_source.raw_identity(),
-                    flags,
-                    cell.as_ptr().cast(),
-                    resume,
-                );
-            }
+                    captures.shared_resource_request().as_non_null().cast(),
+                    captures.selected_source.raw_identity(),
+                    captures.flags,
+                ))
+            };
+            let steps = LAZY_LOAD_RESUMPTION_STEPS_CLASS.allocate(vm, |_| LazyLoadResumptionSteps {
+                captures: ImageContinuationCaptures {
+                    selected_source: Utf16String::default(),
+                    ..captures.at(ImageContinuation::LazyLoadResumption)
+                },
+                fetch_the_image,
+            });
+            // SAFETY: The steps are a live cell, which web_rust_html_image_invoke_lazy_load_resumption_steps() runs.
+            unsafe { set_lazy_load_resumption_steps(on_main_thread(vm), image.cell(), steps.as_non_null().cast()) };
             0
         }
         ImageContinuation::FetchTheImageForEnvironment => {
@@ -650,6 +666,7 @@ pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
                 Some(on_finish),
                 Some(on_fail),
                 None,
+                PixelUse::ReadUnlessConnected(image),
                 true,
             );
             // SAFETY: The img element, the shared resource request and the string are live.
@@ -684,13 +701,64 @@ fn await_the_fetch(vm: &Vm, captures: &ImageContinuationCaptures) -> u64 {
         Some(captures.at(ImageContinuation::FetchFinished).once(vm)),
         Some(captures.at(ImageContinuation::FetchFailed).once(vm)),
         Some(captures.at(ImageContinuation::FetchStopped).once(vm)),
+        PixelUse::ReadUnlessConnected(captures.image),
         captures.flags & IMAGE_CONTINUATION_DELAYS_LOAD_EVENT != 0,
     )
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub(crate) fn width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_width(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub(crate) fn set_width(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    const WIDTH: ReflectedAttribute = ReflectedAttribute::new("width");
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+    // NB: width is [ReflectSetter], whose setter steps are those of a reflected unsigned long.
+    let value = if value > 2147483647 { 0 } else { value };
+    dom_bindings::set_reflected_attribute(cx, this.cell(), WIDTH, Utf16String::from_utf8(&value.to_string()));
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub(crate) fn height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_height(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub(crate) fn set_height(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    const HEIGHT: ReflectedAttribute = ReflectedAttribute::new("height");
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+    // NB: height is [ReflectSetter], whose setter steps are those of a reflected unsigned long.
+    let value = if value > 2147483647 { 0 } else { value };
+    dom_bindings::set_reflected_attribute(cx, this.cell(), HEIGHT, Utf16String::from_utf8(&value.to_string()));
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub(crate) fn natural_width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_natural_width(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub(crate) fn natural_height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_natural_height(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
 pub(crate) fn complete(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(dom_bindings::image_complete(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub(crate) fn current_src(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
+    Ok(UsvString::from_utf16_string(&dom_bindings::image_current_src(
+        cx,
+        this.cell(),
+    )))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x

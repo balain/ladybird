@@ -11,11 +11,16 @@
 //! beyond the largest size class is a large cell (see gc_allocator_set_large()), with blocks of its own.
 //!
 //! The object that owns the storage visits the values it uses and the ValueStorage cell, which visits nothing itself.
-//! A cell is owned by one object at a time, and is collected once its object drops it. Storage allocation never
-//! collects garbage, so an object may grow its storage in the middle of a change (a new shape set
-//! before its storage grows), and callers may hold on to anything across the growth.
+//! Large indexed storage goes back to the heap as soon as its owner replaces it. Other storage is collected once
+//! its owner drops it. Storage allocation never collects garbage, so an object may grow its storage in the middle
+//! of a change (a new shape set before its storage grows).
 
-use crate::gc::class::{GcCell, define_cell};
+use core::cell::Cell;
+
+use libgc_api::layout::CARD_SHIFT;
+
+use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
+use crate::gc::class::{BLOCK_SIZE, GcCell, define_cell};
 use crate::gc::heap::{Heap, SizeClassAllocator};
 use crate::gc::visitor::{Trace, Visitor};
 use crate::layout::cell::{CellHeader, Gc};
@@ -47,11 +52,20 @@ const _: () = {
     assert!(VALUES_OFFSET == 16);
 };
 
+/// A block holds only three 512-value cells or one 1024-value cell once the headers are included.
+/// Add classes just below those capacities that fit four and two cells respectively. Allow for the
+/// alignment of the block header on all targets, see HeapBlock::cells_offset().
+const fn capacity_for_cells_per_block(cells: usize) -> u32 {
+    const BLOCK_HEADER: usize = 128;
+    let cell_size = (BLOCK_SIZE - BLOCK_HEADER) / cells;
+    ((cell_size - VALUES_OFFSET) / size_of::<Value>()) as u32
+}
+
 /// Larger storage is a large cell.
 pub const MAX_CELL_CAPACITY: u32 = 1024;
 
 /// The capacities of the size classes of ValueStorage cells, ending in MAX_CELL_CAPACITY.
-pub const SIZE_CLASS_CAPACITIES: [u32; 20] = [
+pub const SIZE_CLASS_CAPACITIES: [u32; 22] = [
     1,
     2,
     3,
@@ -69,8 +83,10 @@ pub const SIZE_CLASS_CAPACITIES: [u32; 20] = [
     192,
     256,
     384,
+    capacity_for_cells_per_block(4),
     512,
     768,
+    capacity_for_cells_per_block(2),
     MAX_CELL_CAPACITY,
 ];
 
@@ -179,6 +195,98 @@ fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
         .cast::<u8>()
         .wrapping_add(VALUES_OFFSET)
         .cast::<Value>()
+}
+
+/// Tries to resize large indexed storage without copying it. Shrinking can return whole blocks,
+/// and growing only needs the extra blocks instead of space for both the old and new storage.
+///
+/// # Safety
+///
+/// `values` must be large indexed storage, exclusively held by the caller.
+pub unsafe fn try_resize_indexed(heap: &Heap, values: *mut Value, new_capacity: u32) -> bool {
+    assert!(new_capacity > MAX_CELL_CAPACITY);
+    // SAFETY: The caller owns the storage.
+    let old_capacity = unsafe { capacity(values) };
+    assert!(old_capacity > MAX_CELL_CAPACITY);
+    let size = libgc_api::capi::gc_large_cell_capacity(VALUES_OFFSET + new_capacity as usize * size_of::<Value>());
+    // SAFETY: The cell is a large ValueStorage of this heap. No other user can see it before initialization.
+    let storage = unsafe { cell(values) };
+    // SAFETY: As above. Nothing below accesses a released block.
+    if !unsafe { heap.try_resize_large_storage(storage, size) } {
+        return false;
+    }
+    // NB: For cells too large to record their exact size, a dirty card can still cover the rest of
+    //     the last block. Clear those slots when shrinking too.
+    let end = (size - VALUES_OFFSET) / size_of::<Value>();
+    for index in old_capacity.min(new_capacity) as usize..end {
+        // SAFETY: The resized cell contains exactly this many values.
+        unsafe { values.add(index).write(Value::EMPTY) };
+    }
+    // SAFETY: The caller has exclusive access to the storage.
+    unsafe { (*storage.as_ptr()).capacity = new_capacity };
+    true
+}
+
+/// Returns the blocks of outgrown indexed storage without waiting for another allocation to trigger a
+/// collection. Smaller cells share a block and are collected normally.
+///
+/// # Safety
+///
+/// `values` must be null or indexed storage that nothing uses any more.
+#[inline]
+pub unsafe fn release_indexed(heap: &Heap, values: *mut Value) {
+    // SAFETY: The caller has relinquished the storage. The capacity determines if it has blocks of its own.
+    if !values.is_null() && unsafe { capacity(values) } > MAX_CELL_CAPACITY {
+        // SAFETY: The cell is a large ValueStorage of this heap, and no pointers into it remain.
+        assert!(unsafe { heap.try_resize_large_storage(cell(values), 0) });
+    }
+}
+
+/// Installs a new storage cell in a field of an object or environment. Even an object still being initialized
+/// may have survived a collection at the end of its allocation.
+#[inline(always)]
+pub fn install(field: &Cell<*mut Value>, values: *mut Value) {
+    // SAFETY: The field belongs to a cell of this thread.
+    unsafe { libgc_api::member::remember(field) };
+    field.set(values);
+}
+
+/// Writes one value into a cell, including inline properties and bindings. The card of the slot is enough
+/// whether it belongs to the owner or to a separate ValueStorage cell.
+///
+/// # Safety
+///
+/// `slot` must be a writable value slot in a live cell of this thread.
+#[inline(always)]
+pub unsafe fn store(slot: *mut Value, value: Value) {
+    // SAFETY: The caller has a writable slot in a cell.
+    unsafe {
+        slot.write(value);
+        if value.is_cell() {
+            libgc_api::member::remember(slot);
+        }
+    }
+}
+
+/// Dirties the cards of a range of slots after a bulk copy or a move between cards.
+///
+/// # Safety
+///
+/// The `count` values starting at `slots` must be in a live cell of this thread.
+#[inline]
+pub unsafe fn remember_range(slots: *const Value, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let offset = slots.addr() & HEAP_REGION_OFFSET_MASK as usize;
+    let first = offset >> CARD_SHIFT;
+    let last = (offset + count * size_of::<Value>() - 1) >> CARD_SHIFT;
+    // SAFETY: Only this thread touches the cards of the cell, and all the slots are within it.
+    unsafe {
+        libgc_api::capi::gc_card_table
+            .add(first)
+            .write_bytes(1, last - first + 1);
+    };
 }
 
 /// The number of values the storage has room for.

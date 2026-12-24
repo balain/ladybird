@@ -460,6 +460,19 @@ void Popover::setVisible(bool visible)
     QWidget::setVisible(visible);
 }
 
+void Popover::finish_fading_in()
+{
+#if defined(AK_OS_MACOS)
+    if (m_opening_snapshot) {
+        m_opening_snapshot->close();
+        setWindowOpacity(1);
+    }
+#else
+    if (!m_is_fading_out)
+        stop_fading();
+#endif
+}
+
 void Popover::close_immediately()
 {
 #if defined(AK_OS_MACOS)
@@ -559,7 +572,12 @@ void Popover::fade_in(Optional<QPointF> origin)
         m_fading_progress = value.toReal();
         update();
     });
-    QObject::connect(m_fading_animation, &QVariantAnimation::finished, this, [this] { stop_fading(); });
+    QObject::connect(m_fading_animation, &QVariantAnimation::finished, this, [this] {
+        stop_fading();
+        // A widget that took the focus while the card was hidden gets the keys, but does not show that it has the focus.
+        if (auto* widget = focusWidget(); widget && QApplication::activePopupWidget() == this)
+            widget->setFocus(Qt::PopupFocusReason);
+    });
     m_fading_animation->start(QAbstractAnimation::DeleteWhenStopped);
 }
 
@@ -568,8 +586,8 @@ void Popover::fade_out(AfterFadingOut after_fading_out)
     if (m_is_fading_out)
         return;
     stop_fading();
-    show_fading_picture();
     m_is_fading_out = true;
+    show_fading_picture();
     m_fading_progress = 1;
     m_fading_animation = new QVariantAnimation(this);
     m_fading_animation->setDuration(Motion::EXIT);
@@ -661,6 +679,12 @@ void Popover::hideEvent(QHideEvent* event)
     setWindowOpacity(1);
     if (auto picture = exchange(m_closing_picture, {}); picture.has_value() && !event->spontaneous())
         new ClosingPopoverSnapshot(picture.release_value(), geometry());
+
+    // Qt still has the popover's window as the focused one while it hides.
+    QTimer::singleShot(0, parentWidget(), [parent = QPointer { parentWidget() }] {
+        if (parent)
+            give_qt_focus_to_key_appkit_window(*parent);
+    });
 #else
     stop_fading();
 #endif
@@ -690,10 +714,10 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
     } else {
         auto* header = new QHBoxLayout;
         header->setSpacing(12);
-        auto* icon_label = new QLabel(&card());
-        icon_label->setFixedSize(32, 32);
-        icon_label->setPixmap(icon.pixmap(QSize(32, 32), devicePixelRatioF()));
-        header->addWidget(icon_label, 0, Qt::AlignTop);
+        m_icon_label = new QLabel(&card());
+        m_icon_label->setFixedSize(32, 32);
+        set_icon(icon);
+        header->addWidget(m_icon_label, 0, Qt::AlignTop);
         header->addWidget(title_label, 1);
         layout->addLayout(header);
     }
@@ -749,6 +773,12 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
             dismiss_button->setFocusPolicy(Qt::NoFocus);
     }
     add_button(AK::move(accept), "LadybirdMessagePopoverAcceptButton")->setDefault(true);
+}
+
+void MessagePopover::set_icon(QIcon const& icon)
+{
+    if (m_icon_label)
+        m_icon_label->setPixmap(icon.pixmap(m_icon_label->size(), devicePixelRatioF()));
 }
 
 void MessagePopover::update_chrome_style(QPalette const& palette)

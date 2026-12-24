@@ -24,12 +24,15 @@
 //! died, hand their slots over once they did, before cells move (see rust_gc_evacuation_record_slot()).
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use liballocator::{Element, NativeBox, NativeObject, Vector};
 
+use crate::bitmap::CellBits;
 use crate::block::{
-    BLOCK_SIZE, BlockDescriptor, CELL_BITMAP_WORDS, CellIndex, MAX_CELLS_PER_BLOCK, descriptor_for, descriptor_of_heap,
-    set_evacuation_of_block,
+    BLOCK_SIZE, BlockAddress, BlockDescriptor, CELL_BITMAP_WORDS, CellIndex, MAX_CELLS_PER_BLOCK, descriptor_for,
+    descriptor_of_heap, set_evacuation_of_block,
 };
 use crate::identity_hash::{CompressedAddress, IDENTITY_HASH_STATE_OFFSET, identity_hashes_of};
 use crate::marker::COMPRESSED_POINTER_SHIFT;
@@ -41,6 +44,7 @@ use crate::rust_panic::abort_on_panic;
 ///
 /// NB: A compacting collection needs a burst of memory that it frees all at once. Malloc would keep those pages for
 ///     later and hand them out among long-lived allocations, which then keep them in the process.
+#[derive(Element, liballocator::ObjectField)]
 struct MappedArray<T> {
     pointer: NonNull<T>,
     capacity: usize,
@@ -76,31 +80,32 @@ impl<T> Drop for MappedArray<T> {
     }
 }
 
-/// How many slots a chunk of recorded slots has room for: 1 MiB of address space.
+/// A chunk holds 512 KiB of offsets or 1 MiB of full addresses.
 const RECORDED_SLOTS_PER_CHUNK: usize = 128 * 1024;
 
-/// The slots one marker records, in chunks of mapped memory (see MappedArray).
-pub struct RecordedSlots {
+/// Slots in chunks of mapped memory (see MappedArray).
+#[derive(Element, liballocator::ObjectField)]
+struct SlotChunks<T> {
     /// The chunks, the one being filled last.
-    chunks: Vec<MappedArray<RecordedSlot>>,
+    chunks: Vector<MappedArray<MaybeUninit<T>>>,
     /// Where the next slot goes in the last chunk, and the end of that chunk; both null before the first chunk.
-    next: *mut RecordedSlot,
-    end: *mut RecordedSlot,
+    next: *mut T,
+    end: *mut T,
 }
 
-impl Default for RecordedSlots {
+impl<T> Default for SlotChunks<T> {
     fn default() -> Self {
         Self {
-            chunks: Vec::new(),
+            chunks: Vector::new(),
             next: core::ptr::null_mut(),
             end: core::ptr::null_mut(),
         }
     }
 }
 
-impl RecordedSlots {
+impl<T: Copy> SlotChunks<T> {
     #[inline(always)]
-    pub fn push(&mut self, slot: RecordedSlot) {
+    fn push(&mut self, slot: T) {
         if self.next == self.end {
             self.add_chunk();
         }
@@ -113,31 +118,84 @@ impl RecordedSlots {
 
     #[cold]
     fn add_chunk(&mut self) {
-        // SAFETY: A RecordedSlot is an integer.
-        let chunk = unsafe { MappedArray::<RecordedSlot>::new_zeroed(RECORDED_SLOTS_PER_CHUNK) };
-        self.next = chunk.pointer.as_ptr();
+        // Each entry fits one of the two slot representations and is aligned by the mapping.
+        const { assert!(matches!(size_of::<T>(), 4 | 8)) };
+        // SAFETY: Zero bytes are valid for MaybeUninit<T>.
+        let chunk = unsafe { MappedArray::<MaybeUninit<T>>::new_zeroed(RECORDED_SLOTS_PER_CHUNK) };
+        self.next = chunk.pointer.as_ptr().cast();
         // SAFETY: The chunk has room for its capacity.
         self.end = unsafe { self.next.add(chunk.capacity) };
         self.chunks.push(chunk);
     }
 
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
+    fn len(&self) -> usize {
+        self.slices().map(<[T]>::len).sum()
+    }
+
     /// The recorded slots, chunk by chunk.
-    fn slices(&self) -> impl Iterator<Item = &[RecordedSlot]> {
+    fn slices(&self) -> impl Iterator<Item = &[T]> {
         let last = self.chunks.len().wrapping_sub(1);
         self.chunks.iter().enumerate().map(move |(index, chunk)| {
             let length = if index == last {
                 // SAFETY: next is in the last chunk.
-                unsafe { self.next.offset_from(chunk.pointer.as_ptr()) as usize }
+                unsafe { self.next.offset_from(chunk.pointer.as_ptr().cast()) as usize }
             } else {
                 chunk.capacity
             };
             // SAFETY: The first length slots of the chunk were written.
-            unsafe { ak::slice_from_raw_parts(chunk.pointer.as_ptr(), length) }
+            unsafe { ak::slice_from_raw_parts(chunk.pointer.as_ptr().cast(), length) }
         })
+    }
+}
+
+/// Most slots a marker records are near one another in the heap region. Store their low 32 bits,
+/// including the slot kind, and share the high bits. Keep the full address of slots elsewhere in
+/// the heap or in memory a cell owns outside it. All slots are fixed up before any cell moves.
+#[derive(Default, Element, liballocator::ObjectField)]
+pub struct RecordedSlots {
+    high_bits: usize,
+    offsets: SlotChunks<u32>,
+    others: SlotChunks<RecordedSlot>,
+}
+
+impl RecordedSlots {
+    #[inline(always)]
+    pub fn push(&mut self, slot: RecordedSlot) {
+        let high_bits = slot.0 & !(u32::MAX as usize);
+        if high_bits != self.high_bits {
+            if !self.offsets.is_empty() {
+                self.others.push(slot);
+                return;
+            }
+            self.high_bits = high_bits;
+        }
+        self.offsets.push(slot.0 as u32);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty() && self.others.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() + self.others.len()
+    }
+
+    #[inline(always)]
+    fn for_each(&self, mut visit: impl FnMut(RecordedSlot)) {
+        for offsets in self.offsets.slices() {
+            for &offset in offsets {
+                visit(RecordedSlot(self.high_bits | offset as usize));
+            }
+        }
+        for slots in self.others.slices() {
+            for &slot in slots {
+                visit(slot);
+            }
+        }
     }
 }
 
@@ -152,12 +210,18 @@ pub enum PinReason {
     Root = 2,
 }
 
+/// The cells that move out of 64 consecutive slots have consecutive forwarding addresses in the table.
+/// The number of moving cells before a slot is its index relative to the first entry for this word.
+struct ForwardingWord {
+    moving: AtomicU64,
+    first: AtomicUsize,
+}
+
 /// What a collection that evacuates a block knows about the block's cells. All zeros is nothing pinned or moved yet.
 pub struct Evacuation {
     pinned_by_edge: [AtomicU64; CELL_BITMAP_WORDS],
     pinned_by_root: [AtomicU64; CELL_BITMAP_WORDS],
-    /// The compressed address each cell that moved moved to, by cell index, and 0 for the cells that did not.
-    forwarding: [AtomicU32; MAX_CELLS_PER_BLOCK],
+    forwarding: [ForwardingWord; CELL_BITMAP_WORDS],
 }
 
 impl Evacuation {
@@ -199,9 +263,48 @@ impl Evacuation {
         PinReason::Unpinned
     }
 
-    fn forwarding(&self, index: CellIndex) -> Option<CompressedAddress> {
-        let compressed = self.forwarding[index.0].load(Ordering::Relaxed);
-        (compressed != 0).then_some(CompressedAddress(compressed))
+    /// Marking has finished and no cell moves into an evacuated block. The marked, unpinned
+    /// cells therefore describe exactly the same moves until we release their old slots.
+    pub(crate) fn moving_cells(&self, descriptor: &BlockDescriptor) -> (CellBits, PinnedCells) {
+        let mut pinned = PinnedCells::default();
+        let moving = core::array::from_fn(|word| {
+            let marked = descriptor.mark_word(word).load(Ordering::Relaxed);
+            if marked == 0 {
+                return 0;
+            }
+            // As in pin_reason(), a root takes precedence if both kinds of pin reached a cell.
+            let roots = marked & self.pinned_by_root[word].load(Ordering::Relaxed);
+            let edges = marked & !roots & self.pinned_by_edge[word].load(Ordering::Relaxed);
+            pinned.by_root += roots.count_ones() as usize;
+            pinned.by_edge += edges.count_ones() as usize;
+            marked & !(roots | edges)
+        });
+        (moving, pinned)
+    }
+
+    fn moving_indices(&self, descriptor: &BlockDescriptor) -> impl Iterator<Item = CellIndex> {
+        let (words, _) = self.moving_cells(descriptor);
+        words.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let index = CellIndex(word * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+                Some(index)
+            })
+        })
+    }
+
+    fn forwarding_index(&self, index: CellIndex) -> Option<usize> {
+        let word = &self.forwarding[index.0 / 64];
+        let bit = 1u64 << (index.0 % 64);
+        let moving = word.moving.load(Ordering::Relaxed);
+        if moving & bit == 0 {
+            return None;
+        }
+        let preceding = (moving & (bit - 1)).count_ones() as usize;
+        Some(word.first.load(Ordering::Relaxed) + preceding)
     }
 }
 
@@ -224,8 +327,7 @@ const SLOT_KIND_MASK: usize = 3;
 
 /// The address of a slot that marking recorded, with its kind in the low bits. Every slot is at least 4-aligned.
 ///
-/// NB: The address is kept as an integer, so that a slot costs one word in the chunks that markers fill on several
-///     threads. Recording a slot exposes its provenance, which pointer() picks up again.
+/// NB: Recording a slot exposes its provenance, which pointer() picks up again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordedSlot(usize);
 
@@ -258,7 +360,7 @@ impl RecordedSlot {
 
 /// Where the collector finds what it needs to move cells and fix up slots.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, liballocator::ObjectField)]
 pub struct EvacuationLayout {
     pub heap_region_base: usize,
     /// How far into a block its first cell is.
@@ -269,16 +371,25 @@ pub struct EvacuationLayout {
 }
 
 /// The blocks a collection evacuates, and the slots its marking recorded.
+#[derive(liballocator::ObjectField)]
 pub struct EvacuationSet {
     layout: EvacuationLayout,
     heap: *mut c_void,
     /// The evacuated blocks, and their evacuations at the same indices.
-    blocks: Vec<usize>,
+    blocks: Vector<BlockAddress>,
     evacuations: MappedArray<Evacuation>,
-    slots: Vec<RecordedSlots>,
+    cells_to_move: usize,
+    forwarded_cells: usize,
+    /// One compressed destination per cell that moves, in the order rust_gc_evacuation_cells_to_move() found them.
+    forwarding: Option<MappedArray<AtomicU32>>,
+    slots: Vector<RecordedSlots>,
     /// The slots handed over after marking, see rust_gc_evacuation_record_slot().
     slots_recorded_after_marking: RecordedSlots,
 }
+
+// SAFETY: The set holds collector metadata and handles. Its variable-length
+// block and slot lists, and the mapped arrays they refer to, live separately.
+unsafe impl NativeObject for EvacuationSet {}
 
 impl EvacuationSet {
     pub(crate) fn add_recorded_slots(&mut self, slots: RecordedSlots) {
@@ -292,12 +403,11 @@ impl EvacuationSet {
         (address.wrapping_sub(self.layout.heap_region_base) as u64) <= self.layout.value_offset_mask
     }
 
-    /// Every recorded slot, chunk by chunk.
-    fn all_slots(&self) -> impl Iterator<Item = &[RecordedSlot]> {
+    /// Each marker's recorded slots, followed by those handed over after marking.
+    fn all_slots(&self) -> impl Iterator<Item = &RecordedSlots> {
         self.slots
             .iter()
             .chain(core::iter::once(&self.slots_recorded_after_marking))
-            .flat_map(RecordedSlots::slices)
     }
 
     /// The evacuation of the live block that `address` is in, with its descriptor.
@@ -325,9 +435,9 @@ impl EvacuationSet {
     #[inline(always)]
     fn forwarding_address(&self, cell: usize) -> Option<usize> {
         let (descriptor, evacuation) = self.evacuation_of(cell)?;
-        evacuation
-            .forwarding(descriptor.cell_index(cell))
-            .map(|to| self.decompress(to))
+        let index = evacuation.forwarding_index(descriptor.cell_index(cell))?;
+        let compressed = self.forwarding.as_ref()?.get(index).load(Ordering::Relaxed);
+        (compressed != 0).then(|| self.decompress(CompressedAddress(compressed)))
     }
 
     /// Rewrites a slot that marking recorded to point where its target moves, and returns whether it did. Cells are only
@@ -338,6 +448,7 @@ impl EvacuationSet {
     ///
     /// The slot must be in a live cell that has not moved yet, or in memory that such a cell owns, and hold what its
     /// kind says.
+    #[inline(always)]
     unsafe fn fix_up(&self, slot: RecordedSlot) -> bool {
         let base = self.layout.heap_region_base;
         let address = slot.address();
@@ -409,13 +520,16 @@ pub extern "C" fn rust_gc_evacuation_create(
     heap: *mut c_void,
     block_count: usize,
 ) -> *mut EvacuationSet {
-    Box::into_raw(Box::new(EvacuationSet {
+    NativeBox::into_raw(NativeBox::new(EvacuationSet {
         layout,
         heap,
-        blocks: Vec::with_capacity(block_count),
+        blocks: Vector::with_capacity(block_count),
         // SAFETY: All zeros is an evacuation that pinned and moved nothing.
         evacuations: unsafe { MappedArray::new_zeroed(block_count) },
-        slots: Vec::new(),
+        cells_to_move: 0,
+        forwarded_cells: 0,
+        forwarding: None,
+        slots: Vector::new(),
         slots_recorded_after_marking: RecordedSlots::default(),
     }))
 }
@@ -444,7 +558,7 @@ pub unsafe extern "C" fn rust_gc_evacuation_add_block(set: *mut EvacuationSet, b
             core::ptr::from_ref(evacuation).cast_mut(),
         );
     }
-    set.blocks.push(address);
+    set.blocks.push(BlockAddress(address));
 }
 
 /// Why a live cell of an evacuated block was pinned.
@@ -470,121 +584,116 @@ pub struct PinnedCells {
     pub by_root: usize,
 }
 
-/// Finds the cells of an evacuated block that move once marking is done: the marked ones that nothing pinned. Writes
-/// their addresses to `cells`, returns how many there are, and adds the marked cells that are pinned to `pinned`. Only
-/// the mark bits are read, so the dead cells and the free slots of the block are never touched.
+/// Counts the cells of the block that move and sets `pinned` to the counts of marked cells that stay.
 ///
 /// # Safety
 ///
-/// `set` must be live, `block` one of its blocks whose cells start `block_cells_offset` bytes into it and whose marks
-/// are the ones marking left, and `cells` must have room for MAX_CELLS_PER_BLOCK addresses.
+/// `set` must be held exclusively, `block` one of its blocks after marking and `pinned` a writable count.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_evacuation_cells_to_move(
-    set: *const EvacuationSet,
+    set: *mut EvacuationSet,
     block: *const c_void,
-    cells: *mut *mut c_void,
     pinned: *mut PinnedCells,
 ) -> usize {
     abort_on_panic(|| {
-        // SAFETY: The caller passes a live set, room for the cells, and a live count.
-        let (set, cells, pinned) = unsafe {
-            (
-                &*set,
-                ak::slice_from_raw_parts_mut(cells, MAX_CELLS_PER_BLOCK),
-                &mut *pinned,
-            )
-        };
+        // SAFETY: The caller passes a live set and a live count.
+        let (set, pinned) = unsafe { (&mut *set, &mut *pinned) };
+        assert!(set.forwarding.is_none());
         let (descriptor, evacuation) = set.evacuation_of(block.addr()).expect("the block is evacuated");
-        let cell_size = descriptor.cell_size as usize;
-        let cells_offset = set.layout.block_cells_offset as usize;
-        // NB: A cell's mark bit is its offset in the block divided by the cell size, see BlockDescriptor::cell_index().
-        let first_bit = cells_offset / cell_size;
+        let (moving, staying) = evacuation.moving_cells(descriptor);
+        *pinned = staying;
         let mut count = 0;
-        for word_index in 0..CELL_BITMAP_WORDS {
-            let mut bits = descriptor.mark_word(word_index).load(Ordering::Relaxed);
-            while bits != 0 {
-                let bit = word_index * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let cell = block.addr() + cells_offset + (bit - first_bit) * cell_size;
-                debug_assert!(descriptor.cell_index(cell).0 == bit);
-                match evacuation.pin_reason(CellIndex(bit)) {
-                    PinReason::Unpinned => {
-                        cells[count] = block.with_addr(cell).cast_mut();
-                        count += 1;
-                    }
-                    PinReason::Edge => pinned.by_edge += 1,
-                    PinReason::Root => pinned.by_root += 1,
-                }
+        for (index, bits) in moving.into_iter().enumerate() {
+            if bits != 0 {
+                let word = &evacuation.forwarding[index];
+                word.first.store(set.cells_to_move + count, Ordering::Relaxed);
+                word.moving.store(bits, Ordering::Relaxed);
+                count += bits.count_ones() as usize;
             }
         }
+        set.cells_to_move += count;
         count
     })
 }
 
-/// A cell to move, from its slot to a free slot of another block of its allocator.
-#[repr(C)]
-pub struct CellMove {
-    pub from: *mut c_void,
-    pub to: *mut c_void,
-}
-
-/// Notes where each cell moves to, before anything moves. The slots of both are `cell_size` bytes.
+/// Notes where the marked, unpinned cells of a block move, in cell order.
 ///
 /// # Safety
 ///
-/// `set` must be live, and the moves name live, unpinned cells of its blocks and free slots of the same allocators
-/// outside its blocks, each once.
+/// `set` must be held exclusively, `block` one of its blocks after marking and `destinations` must name `count`
+/// free slots of its allocator outside the evacuated blocks, one per moving cell.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_evacuation_forward_cells(
     set: *mut EvacuationSet,
-    moves: *const CellMove,
+    block: *const c_void,
+    destinations: *const *mut c_void,
     count: usize,
-    cell_size: usize,
 ) {
     abort_on_panic(|| {
-        // SAFETY: The caller passes a live set, and count moves.
-        let (set, moves) = unsafe { (&*set, ak::slice_from_raw_parts(moves, count)) };
-        for cell_move in moves {
-            let (from, to) = (cell_move.from.addr(), cell_move.to.addr());
-            let (descriptor, evacuation) = set.evacuation_of(from).expect("the cell is in an evacuated block");
-            debug_assert!(descriptor.cell_size as usize == cell_size);
-            debug_assert!(set.evacuation_of(to).is_none(), "no cell moves into an evacuated block");
-            let index = descriptor.cell_index(from);
-            debug_assert!(evacuation.forwarding(index).is_none());
-            evacuation.forwarding[index.0].store((to >> COMPRESSED_POINTER_SHIFT) as u32, Ordering::Relaxed);
+        assert!(count <= MAX_CELLS_PER_BLOCK);
+        // SAFETY: The caller passes a live set and count destinations.
+        let (set, destinations) = unsafe { (&mut *set, ak::slice_from_raw_parts(destinations, count)) };
+        if set.forwarding.is_none() {
+            // SAFETY: Zero is a valid AtomicU32, and means the cell has not been forwarded yet.
+            set.forwarding = Some(unsafe { MappedArray::new_zeroed(set.cells_to_move) });
         }
+        let forwarding = set.forwarding.as_ref().unwrap();
+        let (descriptor, evacuation) = set.evacuation_of(block.addr()).expect("the block is evacuated");
+        for (offset, cell_index) in evacuation.moving_indices(descriptor).enumerate() {
+            let to = destinations[offset].addr();
+            let index = set.forwarded_cells + offset;
+            debug_assert_eq!(evacuation.forwarding_index(cell_index), Some(index));
+            debug_assert!(set.evacuation_of(to).is_none());
+            forwarding
+                .get(index)
+                .store((to >> COMPRESSED_POINTER_SHIFT) as u32, Ordering::Relaxed);
+        }
+        set.forwarded_cells += count;
     });
 }
 
-/// Copies each cell to the slot it moves to, once its slots and the slots that point at it are rewritten. Both slots
-/// are `cell_size` bytes.
+/// Copies the forwarded cells once their slots and the slots that point at them are rewritten.
 ///
 /// # Safety
 ///
-/// As for rust_gc_evacuation_forward_cells(), with the same moves.
+/// `set` must be live and `block` a block forwarded by rust_gc_evacuation_forward_cells(). Its
+/// sources and destinations must still be live and free respectively.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_gc_evacuation_move_cells(
-    set: *mut EvacuationSet,
-    moves: *const CellMove,
-    count: usize,
-    cell_size: usize,
-) {
+pub unsafe extern "C" fn rust_gc_evacuation_move_cells(set: *mut EvacuationSet, block: *const c_void) {
     abort_on_panic(|| {
-        // SAFETY: The caller passes a live set, and count moves.
-        let (set, moves) = unsafe { (&mut *set, ak::slice_from_raw_parts(moves, count)) };
+        // SAFETY: The caller passes a live set.
+        let set = unsafe { &*set };
+        let (descriptor, evacuation) = set.evacuation_of(block.addr()).expect("the block is evacuated");
+        let cell_size = descriptor.cell_size as usize;
+        let cells_offset = set.layout.block_cells_offset as usize;
+        // NB: A cell's mark bit is its offset in the block divided by the cell size.
+        let first_bit = cells_offset / cell_size;
         let mut identity_hashes = None;
-        for cell_move in moves {
-            let (from, to) = (cell_move.from.addr(), cell_move.to.addr());
-            // SAFETY: The caller passes a live cell and a free slot of the same size, which do not overlap.
+        for index in evacuation.moving_indices(descriptor) {
+            let from = block.addr() + cells_offset + (index.0 - first_bit) * cell_size;
+            debug_assert_eq!(descriptor.cell_index(from), index);
+            let table_index = evacuation
+                .forwarding_index(index)
+                .expect("each moving cell has a table entry");
+            let compressed = set
+                .forwarding
+                .as_ref()
+                .unwrap()
+                .get(table_index)
+                .load(Ordering::Relaxed);
+            assert_ne!(compressed, 0);
+            let to = CompressedAddress(compressed);
+            let destination = EvacuationSet::heap_region_pointer(set.decompress(to));
+            // SAFETY: The forwarding pass paired this live cell with a disjoint free slot of the same size.
             unsafe {
-                core::ptr::copy_nonoverlapping(cell_move.from.cast::<u8>(), cell_move.to.cast::<u8>(), cell_size);
-                let state = cell_move.to.cast::<u8>().add(IDENTITY_HASH_STATE_OFFSET);
+                core::ptr::copy_nonoverlapping(EvacuationSet::heap_region_pointer(from), destination, cell_size);
+                let state = destination.add(IDENTITY_HASH_STATE_OFFSET);
                 if state.read() != 0 {
                     let table = identity_hashes.get_or_insert_with(|| identity_hashes_of(set.heap));
                     state.write(table.did_move(
                         state.read(),
                         CompressedAddress((from >> COMPRESSED_POINTER_SHIFT) as u32),
-                        CompressedAddress((to >> COMPRESSED_POINTER_SHIFT) as u32),
+                        to,
                     ));
                 }
             }
@@ -603,15 +712,20 @@ pub unsafe extern "C" fn rust_gc_evacuation_fix_up_slots(set: *mut EvacuationSet
     abort_on_panic(|| {
         // SAFETY: The caller passes a live set.
         let set = unsafe { &*set };
+        debug_assert_eq!(set.forwarded_cells, set.cells_to_move);
         let mut rewritten = 0;
         for slots in set.all_slots() {
-            for &slot in slots {
-                // SAFETY: The slot was recorded in a live cell or in memory that one owns, which the caller makes sure is
-                //         still live and where it was.
-                if unsafe { set.fix_up(slot) } {
-                    rewritten += 1;
-                }
-            }
+            // OPTIMIZATION: Inline the rewrite into both loops to avoid a call for each slot.
+            slots.for_each(
+                #[inline(always)]
+                |slot| {
+                    // SAFETY: The caller keeps each cell and the memory it owns alive and in place
+                    //         until all the recorded slots have been rewritten.
+                    if unsafe { set.fix_up(slot) } {
+                        rewritten += 1;
+                    }
+                },
+            );
         }
         rewritten
     })
@@ -625,7 +739,7 @@ pub unsafe extern "C" fn rust_gc_evacuation_fix_up_slots(set: *mut EvacuationSet
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_evacuation_recorded_slot_count(set: *const EvacuationSet) -> usize {
     // SAFETY: The caller passes a live set.
-    unsafe { &*set }.all_slots().map(<[RecordedSlot]>::len).sum()
+    unsafe { &*set }.all_slots().map(RecordedSlots::len).sum()
 }
 
 /// What a slot handed to rust_gc_evacuation_record_slot() holds.
@@ -703,10 +817,10 @@ pub unsafe extern "C" fn rust_gc_evacuation_forwarding_address(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_evacuation_destroy(set: *mut EvacuationSet) {
     // SAFETY: The caller passes a live set, which it gives up.
-    let set = unsafe { Box::from_raw(set) };
-    for (index, block) in set.blocks.iter().enumerate() {
+    let set = unsafe { NativeBox::from_raw(set) };
+    for (index, &BlockAddress(block)) in set.blocks.iter().enumerate() {
         // SAFETY: The block is still the heap's, as the caller makes sure, so only this thread changes its descriptor.
-        let descriptor = unsafe { descriptor_for(set.layout.heap_region_base, *block) };
+        let descriptor = unsafe { descriptor_for(set.layout.heap_region_base, block) };
         assert!(
             descriptor.heap() == set.heap
                 && descriptor
@@ -715,7 +829,7 @@ pub unsafe extern "C" fn rust_gc_evacuation_destroy(set: *mut EvacuationSet) {
             "an evacuated block stays its heap's until its evacuation ends"
         );
         // SAFETY: The block is the heap's, and no marker runs.
-        unsafe { set_evacuation_of_block(set.layout.heap_region_base, *block, core::ptr::null_mut()) };
+        unsafe { set_evacuation_of_block(set.layout.heap_region_base, block, core::ptr::null_mut()) };
     }
 }
 
@@ -735,4 +849,65 @@ pub unsafe extern "C" fn rust_gc_evacuation_will_move(set: *const EvacuationSet,
     descriptor.movable
         && descriptor.is_marked(cell.addr())
         && evacuation.pin_reason(descriptor.cell_index(cell.addr())) == PinReason::Unpinned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liballocator::Storage;
+
+    #[test]
+    fn block_addresses_and_slot_lists_keep_their_storage_classes() {
+        assert_eq!(BlockAddress::STORAGE, Storage::Pointers);
+        assert_eq!(SlotChunks::<u32>::STORAGE, Storage::Pointers);
+        assert_eq!(SlotChunks::<RecordedSlot>::STORAGE, Storage::Pointers);
+        assert_eq!(RecordedSlots::STORAGE, Storage::Records);
+    }
+
+    #[test]
+    fn moving_recorded_slots_preserves_both_chunk_cursors() {
+        let mut recorded = RecordedSlots::default();
+        let nearby = RecordedSlot(0x1_0000_0000);
+        let distant = RecordedSlot(0x2_0000_0000);
+        recorded.push(nearby);
+        recorded.push(distant);
+
+        let mut workers = Vector::from([recorded]);
+        workers.reserve(16);
+        workers[0].push(nearby);
+        workers[0].push(distant);
+
+        let mut slots = Vec::new();
+        workers[0].for_each(|slot| slots.push(slot));
+        assert_eq!(slots, [nearby, nearby, distant, distant]);
+    }
+
+    #[test]
+    fn recorded_slots_keep_their_addresses_and_kinds_across_chunks() {
+        let mut slots = RecordedSlots::default();
+        assert!(slots.is_empty());
+        assert_eq!(slots.len(), 0);
+
+        // These slots straddle a 4 GiB boundary. Cover all four kinds in both chunks of each list.
+        let boundary = 0x2_0000_0000;
+        let count = RECORDED_SLOTS_PER_CHUNK + 4;
+        for index in 0..count {
+            slots.push(RecordedSlot(boundary - 1 - index));
+            slots.push(RecordedSlot(boundary + index));
+        }
+        assert!(!slots.is_empty());
+        assert_eq!(slots.len(), 2 * count);
+
+        let mut visited = 0;
+        slots.for_each(|slot| {
+            let expected = if visited < count {
+                boundary - 1 - visited
+            } else {
+                boundary + (visited - count)
+            };
+            assert_eq!(slot, RecordedSlot(expected));
+            visited += 1;
+        });
+        assert_eq!(visited, 2 * count);
+    }
 }

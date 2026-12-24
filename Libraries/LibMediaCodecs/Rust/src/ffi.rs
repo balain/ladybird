@@ -6,10 +6,14 @@
 
 use crate::rust_panic::abort_on_panic;
 use ak::error::{Error, ErrorOr};
-use ak::shared_memory_value::DurationRepresentation;
+use ak::shared_memory_value::{DurationRepresentation, SharedMemoryCodec};
+use ak::time::Duration;
 use core::ffi::c_void;
-use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryHandle};
+use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryHandle, SharedMemoryMapping};
+use libmedia_rust::codec_id::CodecID;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
+use libmedia_rust::gfx::IntSize;
+use libmedia_rust::subsampling::Subsampling;
 use libmedia_rust::video_decoder::StorageFreedCallback;
 use libmedia_rust::video_frame::VideoFramePixels;
 use libmedia_rust::video_frame_pool::VideoFrameStorage;
@@ -62,6 +66,11 @@ struct CppVideoFramePool {
     opaque: [u8; 0],
 }
 
+#[repr(C)]
+struct CppVideoEncoder {
+    opaque: [u8; 0],
+}
+
 unsafe extern "C" {
     #[cfg(any(test, feature = "test-support"))]
     fn ladybird_media_load_bundled_ffmpeg() -> FfiError;
@@ -74,7 +83,7 @@ unsafe extern "C" {
 
     fn ladybird_media_video_frame_storage_release(storage: *const CppVideoFrameStorage);
 
-    fn ladybird_media_video_frame_pool_create(byte_budget: usize) -> *mut CppVideoFramePool;
+    fn ladybird_media_video_frame_pool_create(byte_budget: usize, max_slot_count: u32) -> *mut CppVideoFramePool;
     fn ladybird_media_video_frame_pool_release(pool: *const CppVideoFramePool);
     fn ladybird_media_video_frame_pool_set_slot_freed_callback(
         pool: *mut CppVideoFramePool,
@@ -88,6 +97,40 @@ unsafe extern "C" {
     fn ladybird_media_video_frame_pool_shed_storage(pool: *mut CppVideoFramePool);
     fn ladybird_media_video_frame_pool_held_slot_count(pool: *const CppVideoFramePool) -> u32;
 
+    fn ladybird_media_write_bgra_as_i420(
+        width: i32,
+        height: i32,
+        pixels: *const u8,
+        byte_count: usize,
+        pitch: usize,
+        slot: *mut u8,
+        slot_size: usize,
+    ) -> bool;
+    fn ladybird_media_video_encoder_create(
+        codec_id: CodecID,
+        width: u32,
+        height: u32,
+        bitrate: i32,
+        encoder: *mut *mut CppVideoEncoder,
+    ) -> *mut CppDecoderError;
+    fn ladybird_media_video_encoder_load_picture(
+        encoder: *mut CppVideoEncoder,
+        width: i32,
+        height: i32,
+        bit_depth: u8,
+        subsampled_x: bool,
+        subsampled_y: bool,
+        planes: *const u8,
+        size: usize,
+    ) -> *mut CppDecoderError;
+    fn ladybird_media_video_encoder_encode(
+        encoder: *mut CppVideoEncoder,
+        timestamp: DurationRepresentation,
+        as_keyframe: bool,
+        context: *mut c_void,
+        receive_frame: unsafe extern "C" fn(*mut c_void, bool, ak::Span<'_, u8>),
+    ) -> *mut CppDecoderError;
+    fn ladybird_media_video_encoder_destroy(encoder: *mut CppVideoEncoder);
 }
 
 unsafe extern "C" fn receive_bytes(context: *mut c_void, data: *const u8, size: usize) {
@@ -211,8 +254,7 @@ fn storage_freed_callback_to_ffi(callback: Option<StorageFreedCallback>) -> FfiS
     }
 }
 
-// A slot of a VideoFramePool. Another process may still have the slot's memory mapped from an earlier frame, so the
-// bytes are only reached through a pointer and by copying.
+// Another process may still have the slot mapped from an earlier frame. Access its bytes only through pointers.
 pub struct AcquiredSlot {
     storage: Arc<VideoFrameStorage>,
     bytes: *mut u8,
@@ -236,10 +278,33 @@ impl AcquiredSlot {
         self.size
     }
 
+    pub fn write_bgra_as_i420(&mut self, size: IntSize, pixels: &SharedMemoryMapping, pitch: usize) -> bool {
+        // SAFETY: Both mappings live through the call. C++ checks the rows and planes against their lengths.
+        unsafe {
+            ladybird_media_write_bgra_as_i420(
+                size.width(),
+                size.height(),
+                pixels.as_ptr(),
+                pixels.len(),
+                pitch,
+                self.bytes,
+                self.size,
+            )
+        }
+    }
+
     pub fn copy_from(&mut self, offset: usize, source: &[u8]) {
         assert!(offset.checked_add(source.len()).is_some_and(|end| end <= self.size));
         // SAFETY: The range is within the slot's mapping, which the storage keeps alive, and the source is not in it.
         unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), self.bytes.add(offset), source.len()) };
+    }
+
+    // Copies all of the mapping to the start of the slot.
+    pub fn copy_from_mapping(&mut self, source: &SharedMemoryMapping) {
+        assert!(source.len() <= self.size);
+        // SAFETY: The source is mapped for reading for its whole length, and the slot's mapping, which the storage keeps
+        // alive, holds as many bytes. These are two mappings, so the ranges do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), self.bytes, source.len()) };
     }
 }
 
@@ -263,8 +328,12 @@ impl VideoFramePool {
     }
 
     pub fn create_with_byte_budget(byte_budget: usize) -> ErrorOr<VideoFramePool> {
+        Self::create_with_limits(byte_budget, Self::MAX_SLOT_COUNT)
+    }
+
+    pub fn create_with_limits(byte_budget: usize, max_slot_count: u32) -> ErrorOr<VideoFramePool> {
         // SAFETY: The function returns one reference to a new pool, which this takes, or null.
-        let pool = unsafe { ladybird_media_video_frame_pool_create(byte_budget) };
+        let pool = unsafe { ladybird_media_video_frame_pool_create(byte_budget, max_slot_count) };
         match NonNull::new(pool) {
             Some(pool) => Ok(VideoFramePool { pool }),
             None => Err(Error::from_errno(libc::ENOMEM)),
@@ -318,6 +387,99 @@ impl Drop for VideoFramePool {
     fn drop(&mut self) {
         // SAFETY: This gives back the one reference that it holds.
         unsafe { ladybird_media_video_frame_pool_release(self.pool.as_ptr()) };
+    }
+}
+
+pub struct EncodedVideoFrame {
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+pub struct FFmpegVideoEncoder {
+    encoder: NonNull<CppVideoEncoder>,
+    size: IntSize,
+}
+
+impl FFmpegVideoEncoder {
+    pub fn create(codec_id: CodecID, size: IntSize, bitrate: i32) -> DecoderErrorOr<Self> {
+        let mut encoder = std::ptr::null_mut();
+        // SAFETY: On success C++ writes a new encoder which this wrapper owns.
+        unsafe {
+            decoder_result_from_ffi(ladybird_media_video_encoder_create(
+                codec_id,
+                size.width() as u32,
+                size.height() as u32,
+                bitrate,
+                &raw mut encoder,
+            ))?;
+        }
+        Ok(Self {
+            encoder: NonNull::new(encoder).unwrap(),
+            size,
+        })
+    }
+
+    pub fn size(&self) -> IntSize {
+        self.size
+    }
+
+    pub fn load_picture(
+        &mut self,
+        size: IntSize,
+        bit_depth: u8,
+        subsampling: Subsampling,
+        planes: &SharedMemoryMapping,
+    ) -> DecoderErrorOr<()> {
+        // SAFETY: C++ checks the layout against the length and only copies from the mapping during this call.
+        unsafe {
+            decoder_result_from_ffi(ladybird_media_video_encoder_load_picture(
+                self.encoder.as_ptr(),
+                size.width(),
+                size.height(),
+                bit_depth,
+                subsampling.x(),
+                subsampling.y(),
+                planes.as_ptr(),
+                planes.len(),
+            ))
+        }
+    }
+
+    pub fn encode_loaded_picture(
+        &mut self,
+        timestamp: Duration,
+        as_keyframe: bool,
+    ) -> DecoderErrorOr<Option<EncodedVideoFrame>> {
+        unsafe extern "C" fn receive_frame(context: *mut c_void, is_keyframe: bool, data: ak::Span<'_, u8>) {
+            abort_on_panic(|| {
+                // SAFETY: The caller lends its output to this callback for the call.
+                let frame = unsafe { &mut *context.cast::<Option<EncodedVideoFrame>>() };
+                *frame = Some(EncodedVideoFrame {
+                    is_keyframe,
+                    data: data.as_slice().to_vec(),
+                });
+            });
+        }
+
+        let mut frame: Option<EncodedVideoFrame> = None;
+        // SAFETY: The encoder is exclusively borrowed and calls receive_frame before returning, if at all.
+        unsafe {
+            decoder_result_from_ffi(ladybird_media_video_encoder_encode(
+                self.encoder.as_ptr(),
+                timestamp.to_shared_memory_representation(),
+                as_keyframe,
+                (&raw mut frame).cast(),
+                receive_frame,
+            ))?;
+        }
+        Ok(frame)
+    }
+}
+
+impl Drop for FFmpegVideoEncoder {
+    fn drop(&mut self) {
+        // SAFETY: This wrapper is the sole owner of the encoder.
+        unsafe { ladybird_media_video_encoder_destroy(self.encoder.as_ptr()) };
     }
 }
 

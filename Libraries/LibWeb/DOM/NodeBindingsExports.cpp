@@ -5,64 +5,37 @@
  */
 
 #include <AK/Utf16String.h>
-#include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/DocumentOrShadowRoot.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
-#include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLSlotElement.h>
 
 // NB: The engine functions that the Rust bindings of the members that several node interfaces share, those of the
-//     ParentNode and DocumentOrShadowRoot mixins among them, call. The Rust bindings check the this value and pass the
-//     start of its cell, the DOM::Node.
+//     DocumentOrShadowRoot mixin among them, call. The Rust bindings check the this value and pass the start of its
+//     cell, the DOM::Node.
 
 namespace Web::DOM {
-
-// The elements of a node that web_dom_node_element() reads.
-enum class NodeElement : u8 {
-    Active,
-    AssignedSlot,
-};
 
 // The objects of a node that web_dom_node_object() reads.
 enum class NodeObject : u8 {
     CustomElementRegistry,
-    Labels,
 };
 
 extern "C" {
 
 // Called by the Rust bindings of the node interfaces.
-Element* web_dom_node_element(Node*, NodeElement);
+Element* web_dom_active_element(Node* document_or_shadow_root);
 void* web_dom_node_object(Node*, NodeObject);
-bool web_dom_parent_node_move_before(RustFFI::HookException*, Node*, Node* node, Node* child);
-bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, void** result);
 
-Element* web_dom_node_element(Node* node, NodeElement which)
+Element* web_dom_active_element(Node* document_or_shadow_root)
 {
-    if (which == NodeElement::AssignedSlot)
-        return SlottableMixin::assigned_slot(*node).ptr();
-    if (auto* document = as_if<Document>(*node)) {
-        switch (which) {
-        case NodeElement::Active:
-            return const_cast<Element*>(document->active_element());
-        case NodeElement::AssignedSlot:
-            break;
-        }
-        VERIFY_NOT_REACHED();
-    }
-    auto& shadow_root = as<ShadowRoot>(*node);
-    switch (which) {
-    case NodeElement::Active:
-        return shadow_root.active_element().ptr();
-    case NodeElement::AssignedSlot:
-        break;
-    }
-    VERIFY_NOT_REACHED();
+    if (auto* document = as_if<Document>(*document_or_shadow_root))
+        return const_cast<Element*>(document->active_element());
+    return calculate_active_element(as<ShadowRoot>(*document_or_shadow_root)).ptr();
 }
 
 void* web_dom_node_object(Node* node, NodeObject which)
@@ -70,35 +43,8 @@ void* web_dom_node_object(Node* node, NodeObject which)
     switch (which) {
     case NodeObject::CustomElementRegistry:
         return HTML::look_up_a_custom_element_registry(*node).ptr();
-    case NodeObject::Labels:
-        return as<HTML::HTMLElement>(*node).labels().ptr();
     }
     VERIFY_NOT_REACHED();
-}
-
-bool web_dom_parent_node_move_before(RustFFI::HookException* exception, Node* parent, Node* node, Node* child)
-{
-    auto result = as<ParentNode>(*parent).move_before(*node, child);
-    return completed_normally(*exception, result);
-}
-
-bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, void** result)
-{
-    *result = nullptr;
-    auto& parent_node = as<ParentNode>(*node);
-    auto selectors = Utf16String::from_raw(raw_selectors);
-    if (all) {
-        auto node_list = parent_node.query_selector_all(selectors);
-        if (!completed_normally(*exception, node_list))
-            return false;
-        *result = node_list.release_value().ptr();
-    } else {
-        auto element = parent_node.query_selector(selectors);
-        if (!completed_normally(*exception, element))
-            return false;
-        *result = element.release_value().ptr();
-    }
-    return true;
 }
 }
 

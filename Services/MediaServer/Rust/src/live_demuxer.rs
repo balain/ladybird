@@ -5,7 +5,7 @@
  */
 
 use crate::decoders::raw_yuv::RawYUVFormat;
-use crate::sinks::live_audio_sink::LiveAudioSink;
+use crate::live_playback_delay::LivePlaybackDelay;
 use ak::time::{Duration, MonotonicTime};
 use libaudio_rust::sample_specification::SampleSpecification;
 use libcore_rust::event_loop_handle::EventLoopHandle;
@@ -14,9 +14,6 @@ use libmedia_rust::codec_id::{CodecID, track_type_from_codec_id};
 use libmedia_rust::codec_parameters::{ParsedCodec, parsed_codec_of_annex_b_frame};
 use libmedia_rust::codecs::stream_format_tracker::StreamFormatTracker;
 use libmedia_rust::coded_frame::CodedFrame;
-use libmedia_rust::color::coding_independent_code_points::{
-    CodingIndependentCodePoints, ColorPrimaries, MatrixCoefficients, TransferCharacteristics, VideoFullRangeFlag,
-};
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
 use libmedia_rust::demuxer;
 use libmedia_rust::demuxer::{
@@ -28,10 +25,10 @@ use libmedia_rust::gfx::IntSize;
 use libmedia_rust::media_stream::{ReadBlocked, ReadBlockedChangeHandler};
 use libmedia_rust::media_time::{MediaTimeReader, TimeState};
 use libmedia_rust::seek_mode::SeekMode;
-use libmedia_rust::subsampling::Subsampling;
 use libmedia_rust::time_ranges::{TimeRanges, TrackBufferedRanges};
 use libmedia_rust::track::{AudioData, Kind, Track, VideoData};
 use libmedia_rust::track_type::TrackType;
+use libmedia_rust::video_frame_pool::VideoFrameStorage;
 use std::cmp::{max, min};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,10 +51,11 @@ struct ClockAnchor {
 
 struct PendingAudio {
     captured_at: MonotonicTime,
-    samples: Vec<f32>,
+    samples: Arc<[f32]>,
     frames_taken: usize,
 }
 
+#[derive(Clone)]
 struct PendingVideoFrame {
     codec_id: CodecID,
     flags: FrameFlags,
@@ -66,6 +64,85 @@ struct PendingVideoFrame {
     data: Box<[u8]>,
     // What the frame is decoded with, if its codec needs a configuration.
     codec_configuration: Option<Arc<[u8]>>,
+    // A raw picture, which is in a frame's storage instead of the data.
+    picture_storage: Option<Arc<VideoFrameStorage>>,
+}
+
+#[derive(Default)]
+struct VideoFrameQueue {
+    frames: VecDeque<PendingVideoFrame>,
+    read_count: usize,
+    read_byte_count: usize,
+}
+
+impl VideoFrameQueue {
+    fn iter(&self) -> impl Iterator<Item = &PendingVideoFrame> {
+        self.frames.iter()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn read_count(&self) -> usize {
+        self.read_count
+    }
+
+    fn read_byte_count(&self) -> usize {
+        self.read_byte_count
+    }
+
+    fn unread_count(&self) -> usize {
+        self.frames.len().wrapping_sub(self.read_count)
+    }
+
+    fn push_back(&mut self, frame: PendingVideoFrame) {
+        self.frames.push_back(frame);
+    }
+
+    fn next_unread(&mut self) -> Option<PendingVideoFrame> {
+        // A raw picture holds a slot of its source's pool, and needs no decoder to start over from.
+        if self.frames.get(self.read_count)?.picture_storage.is_some() {
+            return self.frames.remove(self.read_count);
+        }
+        let frame = self.frames.get(self.read_count)?.clone();
+        self.read_count = self.read_count.wrapping_add(1);
+        self.read_byte_count = self.read_byte_count.wrapping_add(frame.data.len());
+        Some(frame)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn forget_read(&mut self) {
+        self.drop_before(self.read_count);
+    }
+
+    fn mark_all_unread(&mut self) {
+        self.read_count = 0;
+        self.read_byte_count = 0;
+    }
+
+    fn drop_before(&mut self, index: usize) {
+        for frame in self.frames.drain(..index).take(self.read_count) {
+            self.read_byte_count = self.read_byte_count.wrapping_sub(frame.data.len());
+        }
+        self.read_count = self.read_count.saturating_sub(index);
+    }
+
+    // A read picture stays held by the reader, so only an unread one is let go of.
+    fn remove_first_unread_picture(&mut self) -> bool {
+        let Some(index) = self
+            .frames
+            .range(self.read_count..)
+            .position(|frame| frame.picture_storage.is_some())
+        else {
+            return false;
+        };
+        self.frames.remove(self.read_count.wrapping_add(index));
+        true
+    }
 }
 
 struct State {
@@ -73,6 +150,7 @@ struct State {
     ended: bool,
     needs_codec_configuration: bool,
     time_reader: Option<MediaTimeReader>,
+    playback_delay: Arc<LivePlaybackDelay>,
     read_blocked_change_handler: Option<ReadBlockedChangeHandler>,
     read_is_blocked: bool,
 
@@ -82,13 +160,18 @@ struct State {
     // Where the audio read last ended, so that the next audio follows on from it.
     next_audio_frame_index: Option<i64>,
 
-    video_frames: VecDeque<PendingVideoFrame>,
+    // Kept from the keyframe of the frames read, for a reader that starts over.
+    video_frames: VideoFrameQueue,
+    live_pictures: Vec<Weak<VideoFrameStorage>>,
     waiting_for_keyframe: bool,
     // Like a file's headers, a video track's first keyframe tells what the track holds, and the track isn't reported
     // until one has arrived or the track has ended.
     video_track_is_known: bool,
     keyframe_request_is_pending: bool,
     last_keyframe_request_time: Option<MonotonicTime>,
+    reader_requested_keyframe: bool,
+    // Whether so much video has gone unread that it was let go of, and nothing has read any since.
+    video_is_going_unread: bool,
     enabled: bool,
     // The size of the pictures that the latest keyframe started, and of the black frame shown while disabled.
     video_size: Option<IntSize>,
@@ -99,6 +182,7 @@ struct State {
     given_media_captured_until: Option<MonotonicTime>,
     video_format_tracker: Option<Box<StreamFormatTracker>>,
     video_codec_configuration: Option<Arc<[u8]>>,
+    raw_picture_configuration: Option<(RawYUVFormat, Arc<[u8]>)>,
     // The decoder is configured anew when a frame needs a different codec or configuration from the one read before.
     last_read_codec_id: Option<CodecID>,
     last_read_codec_configuration: Option<Arc<[u8]>>,
@@ -135,23 +219,19 @@ pub struct LiveDemuxer {
     scan_state_change_handler: Mutex<Option<Arc<ScanStateChangeHandler>>>,
 }
 
-const _: () = assert!(LiveDemuxer::PLAYBACK_DELAY.to_nanoseconds() > LiveAudioSink::OUTPUT_LATENCY.to_nanoseconds());
-
 impl LiveDemuxer {
-    // How long after it was captured media plays. The audio output asks for it some of this time ahead, and the rest is
-    // for the media to get through the pipeline, and for media that arrives late, such as through a network.
-    pub const PLAYBACK_DELAY: Duration = Duration::from_milliseconds(150);
     // Audio is placed right after the audio before it when its time is this close to following on from it.
     pub const AUDIO_CONTIGUITY_TOLERANCE: Duration = Duration::from_milliseconds(10);
-    // Video that isn't being read piles up to this many frames, after which a new keyframe is needed.
+    // Video that isn't being read piles up to this many frames, after which a new keyframe is needed. It is asked for
+    // once something reads the video, since a keyframe costs its sender, such as a remote peer, a lot of bandwidth.
     pub const MAXIMUM_QUEUED_VIDEO_FRAMES: usize = 120;
-    // Media is held only this far past the live position, which is twice as far as media captured now is, so that a
-    // source whose capture times run ahead can't make the demuxer hold media that would only play much later.
-    pub const MAXIMUM_TIME_PAST_THE_LIVE_POSITION: Duration = Duration::from_nanoseconds(
-        Self::PLAYBACK_DELAY
-            .to_nanoseconds()
-            .saturating_add(Self::PLAYBACK_DELAY.to_nanoseconds()),
-    );
+    // A playback holds a picture from when it arrives until it is shown, LivePlaybackDelay::MINIMUM later unless its
+    // audio is late, which is 9 pictures at 60 a second, and a few more after they are shown. A playback that holds
+    // this many takes no more, so that one that is paused leaves room for the others.
+    const MAXIMUM_LIVE_PICTURES: usize = 16;
+    // Video that was read is kept up to these limits, past which a reader that starts over needs a new keyframe.
+    pub const MAXIMUM_KEPT_READ_VIDEO_FRAMES: usize = Self::MAXIMUM_QUEUED_VIDEO_FRAMES;
+    pub const MAXIMUM_KEPT_READ_VIDEO_BYTES: usize = 8 * 1024 * 1024;
     // While a keyframe is awaited, it is asked for again at most this often.
     pub const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_milliseconds(500);
 
@@ -171,6 +251,7 @@ impl LiveDemuxer {
             Utf16String::default(),
         );
         track.set_audio_data(AudioData { sample_specification });
+        track.set_parsed_codec(ParsedCodec::new(CodecID::F32LE));
         Self::new(event_loop, track)
     }
 
@@ -217,16 +298,20 @@ impl LiveDemuxer {
                 ended: false,
                 needs_codec_configuration: true,
                 time_reader: None,
+                playback_delay: Arc::default(),
                 read_blocked_change_handler: None,
                 read_is_blocked: false,
                 clock_anchor: None,
                 pending_audio: VecDeque::new(),
                 next_audio_frame_index: None,
-                video_frames: VecDeque::new(),
+                video_frames: VideoFrameQueue::default(),
+                live_pictures: Vec::new(),
                 waiting_for_keyframe: true,
                 video_track_is_known: false,
                 keyframe_request_is_pending: false,
                 last_keyframe_request_time: None,
+                reader_requested_keyframe: false,
+                video_is_going_unread: false,
                 enabled: true,
                 video_size: None,
                 black_frame_size: None,
@@ -235,6 +320,7 @@ impl LiveDemuxer {
                 given_media_captured_until: None,
                 video_format_tracker: None,
                 video_codec_configuration: None,
+                raw_picture_configuration: None,
                 last_read_codec_id: None,
                 last_read_codec_configuration: None,
                 last_video_timestamp: None,
@@ -251,7 +337,7 @@ impl LiveDemuxer {
         self.mutex.lock().unwrap()
     }
 
-    fn audio_data(&self) -> &AudioData {
+    pub(crate) fn audio_data(&self) -> &AudioData {
         self.audio_data.as_ref().unwrap()
     }
 
@@ -267,10 +353,11 @@ impl LiveDemuxer {
         *self.on_keyframe_needed.lock().unwrap() = handler.map(Arc::new);
     }
 
-    // The clock of the playback reading this track.
-    pub fn set_time_reader(&self, time_reader: MediaTimeReader) {
+    // The clock of the playback reading this track, and the delay that all of its tracks play with.
+    pub fn set_playback_timing(&self, time_reader: MediaTimeReader, playback_delay: Arc<LivePlaybackDelay>) {
         let mut state = self.lock();
         state.time_reader = Some(time_reader);
+        state.playback_delay = playback_delay;
         state.clock_anchor = None;
         self.data_changed.notify_all();
     }
@@ -294,7 +381,8 @@ impl LiveDemuxer {
             });
         }
         let clock_anchor = state.clock_anchor.unwrap();
-        let timestamp = clock_anchor.time + (captured_at - clock_anchor.monotonic_time) + Self::PLAYBACK_DELAY;
+        let timestamp =
+            clock_anchor.time + (captured_at - clock_anchor.monotonic_time) + state.playback_delay.current();
         max(timestamp, Duration::zero())
     }
 
@@ -306,15 +394,20 @@ impl LiveDemuxer {
         Duration::from_time_units(frame_index, 1, self.audio_data().sample_specification.sample_rate())
     }
 
-    fn is_too_far_past_the_live_position(captured_at: MonotonicTime) -> bool {
-        let live_position = MonotonicTime::now() - Self::PLAYBACK_DELAY;
-        captured_at > live_position + Self::MAXIMUM_TIME_PAST_THE_LIVE_POSITION
+    fn live_position(state: &State) -> MonotonicTime {
+        MonotonicTime::now() - state.playback_delay.current()
+    }
+
+    // Media is held only twice as far past the live position as media captured now is, so that a source whose capture
+    // times run ahead can't make the demuxer hold media that would only play much later.
+    fn is_too_far_past_the_live_position(state: &State, captured_at: MonotonicTime) -> bool {
+        captured_at > MonotonicTime::now() + state.playback_delay.current()
     }
 
     fn drop_media_before_the_live_position_while_locked(&self, state: &mut State) {
         // What was captured before the live position can no longer be shown, except to decode the frames after it. So
         // everything before the last keyframe captured by then is let go of. For audio, every block is a keyframe.
-        let live_position = MonotonicTime::now() - Self::PLAYBACK_DELAY;
+        let live_position = Self::live_position(state);
         if self.track_type == TrackType::Audio {
             while state.pending_audio.len() >= 2 && state.pending_audio[1].captured_at <= live_position {
                 state.pending_audio.pop_front();
@@ -334,7 +427,7 @@ impl LiveDemuxer {
         if let Some(last_keyframe_index) = last_keyframe_index
             && last_keyframe_index > 0
         {
-            state.video_frames.drain(0..last_keyframe_index);
+            state.video_frames.drop_before(last_keyframe_index);
         }
     }
 
@@ -349,22 +442,39 @@ impl LiveDemuxer {
     }
 
     // Takes whole frames of native-endian 32-bit float samples, the first of which was captured at the given time.
+    #[cfg(test)]
     pub fn push_audio(&self, interleaved_samples: &[u8], captured_at: MonotonicTime) {
-        assert!(self.track_type == TrackType::Audio);
-        let channel_count = usize::from(self.audio_data().sample_specification.channel_count());
-        let frame_count = interleaved_samples
+        let channels = usize::from(self.audio_data().sample_specification.channel_count());
+        if !interleaved_samples
             .len()
-            .checked_div(size_of::<f32>().wrapping_mul(channel_count))
-            .unwrap();
+            .is_multiple_of(channels.wrapping_mul(size_of::<f32>()))
+        {
+            return;
+        }
+        let samples = interleaved_samples
+            .as_chunks::<{ size_of::<f32>() }>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_ne_bytes(*bytes))
+            .collect();
+        self.push_audio_samples(samples, captured_at);
+    }
+
+    pub(crate) fn push_audio_samples(&self, samples: Arc<[f32]>, captured_at: MonotonicTime) {
+        let channel_count = usize::from(self.audio_data().sample_specification.channel_count());
+        let frame_count = samples.len().checked_div(channel_count).unwrap();
         if frame_count == 0 {
             return;
         }
 
         let mut state = self.lock();
-        if state.ended || Self::is_too_far_past_the_live_position(captured_at) {
+        if state.ended || Self::is_too_far_past_the_live_position(&state, captured_at) {
             return;
         }
 
+        state
+            .playback_delay
+            .note_arrival_of_audio(captured_at, MonotonicTime::now());
         state.given_media_captured_until = Some(
             captured_at
                 + Duration::from_time_units(
@@ -375,13 +485,13 @@ impl LiveDemuxer {
         );
         let pending = PendingAudio {
             captured_at,
-            samples: interleaved_samples.as_chunks::<{ size_of::<f32>() }>().0
-                [..frame_count.wrapping_mul(channel_count)]
-                .iter()
-                .map(|bytes| f32::from_ne_bytes(*bytes))
-                .collect(),
+            samples,
             frames_taken: 0,
         };
+        // Capture times alone do not bound the queue if the renderer repeats a timestamp.
+        if state.pending_audio.len() >= 512 {
+            state.pending_audio.pop_front();
+        }
         state.pending_audio.push_back(pending);
         self.drop_media_before_the_live_position_while_locked(&mut state);
         Self::set_read_is_blocked_while_locked(&mut state, false);
@@ -389,6 +499,9 @@ impl LiveDemuxer {
     }
 
     fn request_keyframe_again_while_locked(&self, state: &mut State) {
+        if state.video_is_going_unread {
+            return;
+        }
         // Each frame that arrives while a keyframe is awaited asks again, in case the request went nowhere, so these
         // are spaced out.
         if let Some(last_keyframe_request_time) = state.last_keyframe_request_time
@@ -412,7 +525,8 @@ impl LiveDemuxer {
             {
                 let mut state = this.lock();
                 state.keyframe_request_is_pending = false;
-                if !state.waiting_for_keyframe {
+                let reader_requested_keyframe = std::mem::take(&mut state.reader_requested_keyframe);
+                if !state.waiting_for_keyframe && !reader_requested_keyframe {
                     return;
                 }
             }
@@ -430,7 +544,7 @@ impl LiveDemuxer {
         if state.ended {
             return;
         }
-        if Self::is_too_far_past_the_live_position(captured_at) {
+        if Self::is_too_far_past_the_live_position(&state, captured_at) {
             // The frames after this one can't be decoded without it.
             state.waiting_for_keyframe = true;
             self.request_keyframe_again_while_locked(&mut state);
@@ -439,6 +553,10 @@ impl LiveDemuxer {
 
         Self::follow_video_format_while_locked(&mut state, codec_id, &data);
         let codec_configuration = state.video_codec_configuration.clone();
+        if !state.video_track_is_known {
+            let codec = *state.video_format_tracker.as_ref().unwrap().parsed_codec();
+            state.track.set_parsed_codec(codec);
+        }
 
         let is_keyframe = has_flag(flags, FrameFlags::Keyframe);
         let mut keyframe_size: Option<IntSize> = None;
@@ -490,6 +608,72 @@ impl LiveDemuxer {
                 duration: Duration::zero(),
                 data,
                 codec_configuration,
+                picture_storage: None,
+            },
+        );
+    }
+
+    pub fn push_raw_video_picture(
+        &self,
+        format: RawYUVFormat,
+        captured_at: MonotonicTime,
+        storage: Arc<VideoFrameStorage>,
+    ) {
+        assert!(self.track_type == TrackType::Video);
+        let mut state = self.lock();
+        if state.ended || Self::is_too_far_past_the_live_position(&state, captured_at) {
+            return;
+        }
+        if !state.video_track_is_known {
+            state.track.set_parsed_codec(ParsedCodec::new(CodecID::RawYUV));
+        }
+        if !state.enabled {
+            Self::note_video_size_while_locked(&mut state, format.size);
+            if Some(format.size) != state.black_frame_size {
+                self.queue_black_frame_while_locked(&mut state, captured_at);
+            }
+            return;
+        }
+
+        // The pictures that were read stay held until they pass the live position.
+        self.drop_media_before_the_live_position_while_locked(&mut state);
+        state.live_pictures.retain(|picture| picture.strong_count() > 0);
+        if state.live_pictures.len() >= Self::MAXIMUM_LIVE_PICTURES {
+            if !state.video_frames.remove_first_unread_picture() {
+                return;
+            }
+            state.live_pictures.retain(|picture| picture.strong_count() > 0);
+        }
+
+        // A separate handle lets this playback count its own holds even while another playback holds the same slot.
+        let Ok(pixels) = storage.pixels().duplicate() else {
+            return;
+        };
+        let picture_storage = Arc::new(VideoFrameStorage::new(pixels, 0, Some(Box::new(move || drop(storage)))));
+        state.live_pictures.push(Arc::downgrade(&picture_storage));
+        state.waiting_for_keyframe = false;
+        state.last_keyframe_request_time = None;
+        Self::note_video_size_while_locked(&mut state, format.size);
+        // The decoder is configured anew for each new configuration, so the one of the same format is kept.
+        let configuration = match &state.raw_picture_configuration {
+            Some((configured_format, configuration)) if *configured_format == format => configuration.clone(),
+            _ => {
+                let configuration: Arc<[u8]> = Arc::from(format.to_configuration());
+                state.raw_picture_configuration = Some((format, configuration.clone()));
+                configuration
+            }
+        };
+
+        self.queue_video_frame_while_locked(
+            &mut state,
+            PendingVideoFrame {
+                codec_id: CodecID::RawYUV,
+                flags: FrameFlags::Keyframe,
+                captured_at,
+                duration: Duration::zero(),
+                data: Box::default(),
+                codec_configuration: Some(configuration),
+                picture_storage: Some(picture_storage),
             },
         );
     }
@@ -525,12 +709,12 @@ impl LiveDemuxer {
 
     // Returns whether the frame was kept.
     fn append_video_frame_while_locked(&self, state: &mut State, frame: PendingVideoFrame) -> bool {
-        if state.video_frames.len() >= Self::MAXIMUM_QUEUED_VIDEO_FRAMES {
+        if state.video_frames.unread_count() >= Self::MAXIMUM_QUEUED_VIDEO_FRAMES {
             // Nothing is reading, so only the frames from here on are worth keeping.
             state.video_frames.clear();
             if !has_flag(frame.flags, FrameFlags::Keyframe) {
                 state.waiting_for_keyframe = true;
-                self.request_keyframe_while_locked(state);
+                state.video_is_going_unread = true;
                 return false;
             }
         }
@@ -546,19 +730,8 @@ impl LiveDemuxer {
         let Some(video_size) = state.video_size else {
             return;
         };
-        let format = RawYUVFormat {
-            size: video_size,
-            bit_depth: 8,
-            subsampling: Subsampling::yuv420(),
-            cicp: CodingIndependentCodePoints::new(
-                ColorPrimaries::BT709,
-                TransferCharacteristics::BT709,
-                MatrixCoefficients::BT709,
-                VideoFullRangeFlag::Studio,
-            ),
-        };
         state.black_frame_size = state.video_size;
-        let configuration: Arc<[u8]> = Arc::from(format.to_configuration());
+        let configuration: Arc<[u8]> = Arc::from(RawYUVFormat::of_black_picture(video_size).to_configuration());
         // A raw frame without data is black, which the decoder fills in. It lasts until another frame replaces it, so
         // that a seek or a display that has fallen behind can't pass it by while nothing comes after it. It isn't media
         // that the track gave, so the track's end doesn't wait for it.
@@ -571,27 +744,21 @@ impl LiveDemuxer {
                 duration: Duration::max(),
                 data: Box::default(),
                 codec_configuration: Some(configuration),
+                picture_storage: None,
             },
         );
     }
 
-    // A disabled video track shows a black frame instead of the frames it is given, at the size their keyframes have,
-    // or the picture size given here, for a source that gives no frames while disabled.
-    pub fn set_enabled(&self, enabled: bool, picture_size: Option<IntSize>) {
+    // A disabled video track shows a black frame instead of the pictures it is given, at their size, from the first one
+    // that says it.
+    pub fn set_enabled(&self, enabled: bool) {
         let mut state = self.lock();
         // Disabled audio arrives as silence already.
         if self.track_type != TrackType::Video || state.ended {
             state.enabled = enabled;
             return;
         }
-        if let Some(picture_size) = picture_size {
-            Self::note_video_size_while_locked(&mut state, picture_size);
-            self.data_changed.notify_all();
-        }
         if state.enabled == enabled {
-            if !enabled && state.video_size != state.black_frame_size {
-                self.queue_black_frame_while_locked(&mut state, MonotonicTime::now() - Self::PLAYBACK_DELAY);
-            }
             return;
         }
         state.enabled = enabled;
@@ -604,7 +771,8 @@ impl LiveDemuxer {
         }
         // What the track gave before it was disabled isn't shown anymore, and the black frame is shown from now on.
         state.video_frames.clear();
-        self.queue_black_frame_while_locked(&mut state, MonotonicTime::now() - Self::PLAYBACK_DELAY);
+        let live_position = Self::live_position(&state);
+        self.queue_black_frame_while_locked(&mut state, live_position);
     }
 
     fn follow_video_format_while_locked(state: &mut State, codec_id: CodecID, data: &[u8]) {
@@ -760,16 +928,29 @@ impl LiveDemuxer {
         result
     }
 
+    fn let_go_of_read_video_past_its_limits_while_locked(state: &mut State) {
+        if state.video_frames.read_count() <= Self::MAXIMUM_KEPT_READ_VIDEO_FRAMES
+            && state.video_frames.read_byte_count() <= Self::MAXIMUM_KEPT_READ_VIDEO_BYTES
+        {
+            return;
+        }
+        state.video_frames.forget_read();
+    }
+
     fn get_next_video_frame(&self) -> DecoderErrorOr<CodedFrame> {
         let mut state = self.lock();
         let result = loop {
+            if std::mem::take(&mut state.video_is_going_unread) && state.waiting_for_keyframe {
+                self.request_keyframe_while_locked(&mut state);
+            }
             if self.aborted.load(Ordering::SeqCst) {
                 break Err(DecoderError::with_description(
                     DecoderErrorCategory::Aborted,
                     "Read aborted",
                 ));
             }
-            if let Some(pending) = state.video_frames.pop_front() {
+            if let Some(pending) = state.video_frames.next_unread() {
+                Self::let_go_of_read_video_past_its_limits_while_locked(&mut state);
                 let mut timestamp = Self::timestamp_of_while_locked(&mut state, pending.captured_at);
                 // Frames are decoded in the order that they arrive, so their timestamps have to say the same.
                 if let Some(last_video_timestamp) = state.last_video_timestamp
@@ -788,6 +969,9 @@ impl LiveDemuxer {
                     pending.data,
                     None,
                 );
+                if let Some(picture_storage) = pending.picture_storage {
+                    frame.set_picture_storage(picture_storage);
+                }
                 if state.needs_codec_configuration
                     || Some(pending.codec_id) != state.last_read_codec_id
                     || !is_same_codec_configuration(
@@ -844,13 +1028,15 @@ impl LiveDemuxer {
             .video_frames
             .iter()
             .position(|frame| has_flag(frame.flags, FrameFlags::Keyframe));
-        if let Some(keyframe_index) = keyframe_index {
-            state.video_frames.drain(0..keyframe_index);
-        } else if !state.enabled {
+        if !state.enabled {
             // A disabled track has given its black frame already, so it is given again.
             state.video_frames.clear();
             state.black_frame_size = None;
-            self.queue_black_frame_while_locked(&mut state, MonotonicTime::now() - Self::PLAYBACK_DELAY);
+            let live_position = Self::live_position(&state);
+            self.queue_black_frame_while_locked(&mut state, live_position);
+        } else if let Some(keyframe_index) = keyframe_index {
+            state.video_frames.drop_before(keyframe_index);
+            state.video_frames.mark_all_unread();
         } else if state.reader_depends_on_earlier_frames || !state.video_frames.is_empty() {
             state.video_frames.clear();
             state.waiting_for_keyframe = true;
@@ -922,6 +1108,15 @@ impl Demuxer for LiveDemuxer {
 }
 
 impl DemuxerTrackControl for LiveDemuxer {
+    fn request_keyframe_for_track(&self) {
+        let mut state = self.lock();
+        if self.track_type != TrackType::Video || state.ended {
+            return;
+        }
+        state.reader_requested_keyframe = true;
+        self.request_keyframe_while_locked(&mut state);
+    }
+
     fn set_blocking_reads_aborted_for_track(&self) {
         let _state = self.lock();
         self.aborted.store(true, Ordering::SeqCst);

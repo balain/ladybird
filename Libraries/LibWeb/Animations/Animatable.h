@@ -13,8 +13,8 @@
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Animations/RustFFI.h>
-#include <LibWeb/Bindings/Animatable.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Export.h>
 
 namespace Web::Animations {
@@ -79,9 +79,6 @@ public:
     // Forgets what the element published to the style engine of the effects that target it, as its identity there
     // changes.
     void forget_published_effect_descriptions();
-    // The bytes of the element's lists of its animations and transitions, with the records of the animations associated
-    // with it and of their effects, and of the keyframe sets those run that `first_counted` answers are counted first.
-    size_t animation_record_memory_size(bool (*first_counted)(void*, RustFFI::KeyframeSet const*), void* context) const;
 
     void associate_with_animation(AnimationRef const&);
     // Disassociates the animation from the element, which `effect`, the animation's associated effect, targeted.

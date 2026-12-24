@@ -102,29 +102,48 @@ u32 FFmpegVideoEncoder::height() const
     return static_cast<u32>(m_codec_context->height);
 }
 
-static void copy_plane(u8* destination, int destination_bytes_per_row, ReadonlyBytes source, u32 width, u32 height)
+static void copy_plane(u8* destination, int destination_bytes_per_row, u8 const* source, u32 width, u32 height)
 {
     for (u32 row = 0; row < height; ++row)
-        __builtin_memcpy(destination + static_cast<size_t>(row) * destination_bytes_per_row, source.data() + static_cast<size_t>(row) * width, width);
+        __builtin_memcpy(destination + static_cast<size_t>(row) * destination_bytes_per_row, source + static_cast<size_t>(row) * width, width);
 }
 
-DecoderErrorOr<Optional<FFmpegVideoEncoder::Frame>> FFmpegVideoEncoder::encode(I420Picture const& picture, AK::Duration timestamp, bool as_keyframe)
+DecoderErrorOr<void> FFmpegVideoEncoder::load_picture(VideoFrameMetadata const& metadata, ReadonlyBytes planes)
 {
-    if (picture.width() != width() || picture.height() != height())
+    auto size = metadata.size;
+    if (size.width() != m_codec_context->width || size.height() != m_codec_context->height)
         return DecoderError::with_description(DecoderErrorCategory::Invalid, "Picture is not the size the encoder was made for"sv);
+    if (metadata.bit_depth != 8 || metadata.subsampling != Subsampling::yuv420() || metadata.alpha_type.has_value())
+        return DecoderError::format(DecoderErrorCategory::NotImplemented, "Can't encode {}-bit {} frames{}", metadata.bit_depth, metadata.subsampling, metadata.alpha_type.has_value() ? " with alpha"sv : ""sv);
+    auto layout = DECODER_TRY(DecoderErrorCategory::Invalid, frame_plane_layout(size, metadata.bit_depth, metadata.subsampling));
+    if (planes.size() < layout.total_byte_count)
+        return DecoderError::with_description(DecoderErrorCategory::Invalid, "Picture is larger than its buffer"sv);
 
+    m_has_loaded_picture = false;
     m_functions.av_frame_unref(m_frame);
     m_frame->width = m_codec_context->width;
     m_frame->height = m_codec_context->height;
     m_frame->format = AV_PIX_FMT_YUV420P;
-    m_frame->pts = m_functions.av_rescale_q(timestamp.to_microseconds(), AVRational { 1, 1'000'000 }, TIME_BASE);
-    m_frame->pict_type = as_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     if (m_functions.av_frame_get_buffer(m_frame, 0) < 0)
         return DecoderError::with_description(DecoderErrorCategory::Memory, "Failed to allocate encoder frame buffer"sv);
 
-    copy_plane(m_frame->data[0], m_frame->linesize[0], picture.y(), picture.width(), picture.height());
-    copy_plane(m_frame->data[1], m_frame->linesize[1], picture.u(), picture.chroma_width(), picture.chroma_height());
-    copy_plane(m_frame->data[2], m_frame->linesize[2], picture.v(), picture.chroma_width(), picture.chroma_height());
+    // Another process may change the planes as we copy them. Only the metadata determines what we read.
+    auto chroma_size = Subsampling::yuv420().subsampled_size(size);
+    copy_plane(m_frame->data[0], m_frame->linesize[0], planes.data(), width(), height());
+    copy_plane(m_frame->data[1], m_frame->linesize[1], planes.data() + layout.u_offset, static_cast<u32>(chroma_size.width()), static_cast<u32>(chroma_size.height()));
+    copy_plane(m_frame->data[2], m_frame->linesize[2], planes.data() + layout.v_offset, static_cast<u32>(chroma_size.width()), static_cast<u32>(chroma_size.height()));
+    m_has_loaded_picture = true;
+    return {};
+}
+
+DecoderErrorOr<Optional<FFmpegVideoEncoder::Frame>> FFmpegVideoEncoder::encode_loaded_picture(AK::Duration timestamp, bool as_keyframe)
+{
+    if (!m_has_loaded_picture)
+        return DecoderError::with_description(DecoderErrorCategory::Invalid, "No picture is loaded to encode"sv);
+    m_has_loaded_picture = false;
+
+    m_frame->pts = m_functions.av_rescale_q(timestamp.to_microseconds(), AVRational { 1, 1'000'000 }, TIME_BASE);
+    m_frame->pict_type = as_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 
     if (auto result = m_functions.avcodec_send_frame(m_codec_context, m_frame); result < 0)
         return DecoderError::format(DecoderErrorCategory::Unknown, "FFmpeg encoder reported error code {:x}", result);

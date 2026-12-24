@@ -22,19 +22,20 @@
 
 use core::cell::RefCell;
 use core::ffi::c_void;
-use core::hash::{BuildHasher, Hash, Hasher};
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use smallvec::SmallVec;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
+use std::rc::Rc;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, Trace, Visitor, Vm};
-use libweb_rust::image_resource_key::ImageResourceSource;
+use libweb_rust::image_resource_key::{ImageResourceKey, ImageResourceSource, ResolvedImage};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::OnceSteps;
 use crate::dom::document::CppDocument;
 use crate::html::decoded_image_data::{DecodedImageData, register_client, unregister_client};
-use crate::html::shared_resource_request::{RequestRef, add_callbacks, request_from_cell};
+use crate::html::shared_resource_request::{PixelUse, RequestRef, add_callbacks, request_from_cell};
 
 unsafe extern "C" {
     /// Prunes the image resource caches of the document.
@@ -68,72 +69,18 @@ pub const CLIENT_REPORT_TO_PAINT_TIMING: u8 = 1 << 1;
 /// How many resources without clients wait for a new client before the first of them go.
 const UNUSED_RESOURCE_LIMIT: usize = 32;
 
-/// What names a resource of a document while it lives: its slot and the generation of the slot then, so that the name
-/// of a resource that went never names the one that takes its slot next. Zero names none.
+/// The generation prevents stale callbacks from referring to a new resource in the same slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ResourceId(u64);
+struct ResourceId {
+    index: u32,
+    generation: NonZeroU32,
+}
 
 impl ResourceId {
-    const NONE: Self = Self(0);
-
     fn new(index: u32, generation: u32) -> Self {
-        Self((u64::from(generation) << 32) | u64::from(index))
-    }
-
-    fn index(self) -> u32 {
-        self.0 as u32
-    }
-
-    fn generation(self) -> u32 {
-        (self.0 >> 32) as u32
-    }
-}
-
-/// What tells the resources of a document apart: the URL the url() value resolves to, and the values of its request
-/// modifiers, which set the mode, credentials mode, integrity metadata and referrer policy of the request. Only url()
-/// values with the same key share a resource, so that each of them gets the checks for its own kind of request.
-struct ResourceKey {
-    /// The serialization of the URL, in UTF-8.
-    url: Box<[u8]>,
-    /// The CSS::CrossOriginModifierValue plus one, or 0 for none.
-    cross_origin: u8,
-    integrity: Option<Box<[u16]>>,
-    /// The CSS::ReferrerPolicyModifierValue plus one, or 0 for none.
-    referrer_policy: u8,
-}
-
-/// A key as C++ lends it for a call.
-#[derive(Clone, Copy)]
-struct BorrowedKey<'a> {
-    url: &'a [u8],
-    cross_origin: u8,
-    integrity: Option<&'a [u16]>,
-    referrer_policy: u8,
-}
-
-impl BorrowedKey<'_> {
-    fn hash_with(self, hasher_builder: &RandomState) -> u64 {
-        let mut hasher = hasher_builder.build_hasher();
-        self.url.hash(&mut hasher);
-        self.cross_origin.hash(&mut hasher);
-        self.integrity.hash(&mut hasher);
-        self.referrer_policy.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    fn matches(self, key: &ResourceKey) -> bool {
-        *self.url == *key.url
-            && self.cross_origin == key.cross_origin
-            && self.integrity == key.integrity.as_deref()
-            && self.referrer_policy == key.referrer_policy
-    }
-
-    fn to_owned(self) -> ResourceKey {
-        ResourceKey {
-            url: self.url.into(),
-            cross_origin: self.cross_origin,
-            integrity: self.integrity.map(Into::into),
-            referrer_policy: self.referrer_policy,
+        Self {
+            index,
+            generation: NonZeroU32::new(generation).expect("a live slot has a generation"),
         }
     }
 }
@@ -189,7 +136,7 @@ struct ClientEntry {
 struct ClientSet {
     owner: NonNull<c_void>,
     handler: ClientSetHandler,
-    entries: Vec<ClientEntry>,
+    entries: SmallVec<[ClientEntry; 1]>,
 }
 
 struct ClientSetSlot {
@@ -198,10 +145,7 @@ struct ClientSetSlot {
 }
 
 struct Resource {
-    key: ResourceKey,
-    hash: u64,
-    /// The next resource whose key has the same hash.
-    next_with_same_hash: Option<u32>,
+    key: Rc<ImageResourceKey>,
     request: RequestRef,
     /// The clients registered with the resource, or none where one left.
     clients: Vec<Option<ClientRef>>,
@@ -230,9 +174,8 @@ pub(crate) struct CssImageResources {
     document: CppCell,
     slots: GcRefCell<Vec<Slot>>,
     free_slots: RefCell<Vec<u32>>,
-    /// The slot of the first resource whose key has the hash.
-    by_hash: RefCell<HashMap<u64, u32>>,
-    hasher_builder: RandomState,
+    /// All live resources, including those waiting to be removed as unused.
+    by_key: RefCell<HashMap<Rc<ImageResourceKey>, ResourceId>>,
     last_image: RefCell<Option<(ImageResourceSource, ResourceId)>>,
     /// The resources whose last client left since the rendering was last updated, see note_unused().
     unused: RefCell<Vec<ResourceId>>,
@@ -261,38 +204,23 @@ type ResourcesRef = Gc<EmbedderCell<CssImageResources>>;
 struct LoadCaptures {
     resources: ResourcesRef,
     #[gc(untraced)]
-    id: u64,
+    id: ResourceId,
 }
 
 impl CssImageResources {
     fn live_index(&self, id: ResourceId) -> Option<usize> {
         let slots = self.slots.borrow();
-        let slot = slots.get(id.index() as usize)?;
-        (slot.generation == id.generation() && slot.resource.is_some()).then_some(id.index() as usize)
+        let slot = slots.get(id.index as usize)?;
+        (slot.generation == id.generation.get() && slot.resource.is_some()).then_some(id.index as usize)
     }
 
-    fn find(&self, key: BorrowedKey<'_>) -> Option<ResourceId> {
-        let hash = key.hash_with(&self.hasher_builder);
-        let slots = self.slots.borrow();
-        let mut index = *self.by_hash.borrow().get(&hash)?;
-        loop {
-            let slot = &slots[index as usize];
-            let resource = slot.resource.as_ref().expect("a hash names a live resource");
-            if resource.hash == hash && key.matches(&resource.key) {
-                return Some(ResourceId::new(index, slot.generation));
-            }
-            index = resource.next_with_same_hash?;
-        }
+    fn find(&self, key: &ImageResourceKey) -> Option<ResourceId> {
+        self.by_key.borrow().get(key).copied()
     }
 
-    /// The resource `id` names, for a new client: none where it went, or where it has no clients and its fetch was
-    /// stopped, as that fetch never loads the image.
-    fn for_new_user(&self, vm: &Vm, id: ResourceId) -> ResourceId {
-        let Some(index) = self.live_index(id) else {
-            return ResourceId::NONE;
-        };
-        // NB: A resource that waits for a new client, see note_unused(), is not taken once its fetch was stopped. The
-        //     new client fetches the image anew, as it did when the resource went with its last client.
+    /// Discard stopped requests with no clients so the next client starts a fresh fetch.
+    fn for_new_user(&self, vm: &Vm, id: ResourceId) -> Option<ResourceId> {
+        let index = self.live_index(id)?;
         let is_stopped_without_clients = {
             let slots = self.slots.borrow();
             let resource = slots[index].resource.as_ref().expect("the slot is live");
@@ -300,17 +228,13 @@ impl CssImageResources {
         };
         if is_stopped_without_clients {
             self.remove(vm, id);
-            return ResourceId::NONE;
+            return None;
         }
-        id
+        Some(id)
     }
 
-    fn add(&self, vm: &Vm, key: BorrowedKey<'_>, request: RequestRef) -> ResourceId {
-        debug_assert!(
-            self.find(key).is_none(),
-            "the caller adds only a resource that is not there yet"
-        );
-        let hash = key.hash_with(&self.hasher_builder);
+    fn add(&self, vm: &Vm, key: ImageResourceKey, request: RequestRef) -> ResourceId {
+        let key = Rc::new(key);
         let mut slots = self.slots.borrow_mut(vm);
         let index = self.free_slots.borrow_mut().pop().unwrap_or_else(|| {
             slots.push(Slot {
@@ -319,21 +243,20 @@ impl CssImageResources {
             });
             u32::try_from(slots.len() - 1).expect("a document has fewer than 2^32 CSS image resources")
         });
-        let mut by_hash = self.by_hash.borrow_mut();
         let slot = &mut slots[index as usize];
-        // NB: A generation is never zero, so neither is the name of a resource.
         slot.generation = slot.generation.wrapping_add(1).max(1);
+        let id = ResourceId::new(index, slot.generation);
+        let previous = self.by_key.borrow_mut().insert(key.clone(), id);
+        debug_assert!(previous.is_none(), "the caller adds only a new resource");
         slot.resource = Some(Resource {
-            key: key.to_owned(),
-            hash,
-            next_with_same_hash: by_hash.insert(hash, index),
+            key,
             request,
             clients: Vec::new(),
             free_client_indices: Vec::new(),
             client_count: 0,
             image_data_registration: None,
         });
-        ResourceId::new(index, slot.generation)
+        id
     }
 
     fn remove(&self, vm: &Vm, id: ResourceId) {
@@ -346,32 +269,10 @@ impl CssImageResources {
             self.last_image.take();
         }
         let mut slots = self.slots.borrow_mut(vm);
-        let index = id.index();
+        let index = id.index;
         let resource = slots[index as usize].resource.take().expect("the resource is live");
-        let mut by_hash = self.by_hash.borrow_mut();
-        // Unlink the resource from the resources whose keys have the same hash.
-        let head = by_hash.get(&resource.hash).copied().expect("a live resource is linked");
-        if head == index {
-            match resource.next_with_same_hash {
-                Some(next) => by_hash.insert(resource.hash, next),
-                None => by_hash.remove(&resource.hash),
-            };
-        } else {
-            let mut previous = head;
-            loop {
-                let previous_resource = slots[previous as usize]
-                    .resource
-                    .as_mut()
-                    .expect("a linked resource is live");
-                if previous_resource.next_with_same_hash == Some(index) {
-                    previous_resource.next_with_same_hash = resource.next_with_same_hash;
-                    break;
-                }
-                previous = previous_resource
-                    .next_with_same_hash
-                    .expect("a live resource is linked");
-            }
-        }
+        let removed = self.by_key.borrow_mut().remove(&resource.key);
+        debug_assert!(removed == Some(id));
         self.free_slots.borrow_mut().push(index);
     }
 
@@ -435,7 +336,11 @@ impl CssImageResources {
             let (client, image_data) = {
                 let slots = self.slots.borrow();
                 let slot = &slots[index];
-                let Some(resource) = slot.resource.as_ref().filter(|_| slot.generation == id.generation()) else {
+                let Some(resource) = slot
+                    .resource
+                    .as_ref()
+                    .filter(|_| slot.generation == id.generation.get())
+                else {
                     return;
                 };
                 let Some(&client) = resource.clients.get(client_index) else {
@@ -470,25 +375,28 @@ impl CssImageResources {
         if flags == 0 {
             return;
         }
-        // NB: The URL is copied only for paint timing, which is told of an image once.
-        let url = if flags & CLIENT_REPORT_TO_PAINT_TIMING != 0 {
+        // A handler can drop a client set. Hold the key until it returns, without borrowing the slots.
+        let key = (flags & CLIENT_REPORT_TO_PAINT_TIMING != 0).then(|| {
             let slots = self.slots.borrow();
-            let resource = slots[id.index() as usize]
+            let resource = slots[id.index as usize]
                 .resource
                 .as_ref()
                 .expect("the resource is live");
-            resource.key.url.to_vec()
-        } else {
-            Vec::new()
-        };
+            resource.key.clone()
+        });
+        let url = key.as_ref().map_or(&[][..], |key| key.url.as_bytes());
         let image_data = image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
         // SAFETY: The owner of a live set is live, and the image data, if any, is kept alive by the request.
         unsafe { handler(owner, client.entry, image_data, url.as_ptr(), url.len(), flags) };
     }
 
-    /// Registers the entry `entry` of the client set in the slot `set` with the live resource `id`, and answers what
-    /// the entry is among its clients.
-    fn register_client(this: ResourcesRef, vm: &Vm, id: ResourceId, client: ClientRef) -> u32 {
+    /// Register the entry with the live resource and return its client index and the current image data.
+    fn register_client(
+        this: ResourcesRef,
+        vm: &Vm,
+        id: ResourceId,
+        client: ClientRef,
+    ) -> (u32, Option<NonNull<c_void>>) {
         let index = this.live_index(id).expect("a client registers with a live resource");
         let mut slots = this.slots.borrow_mut(vm);
         let resource = slots[index].resource.as_mut().expect("the slot is live");
@@ -503,15 +411,14 @@ impl CssImageResources {
             }
         };
         resource.client_count += 1;
-        drop(slots);
-        Self::register_with_image_data_if_needed(this, vm, id);
-        client_index
+        Self::register_with_image_data_if_needed(this, vm, id, resource);
+        (client_index, resource.request.image_data())
     }
 
     fn unregister_client(&self, vm: &Vm, id: ResourceId, client_index: u32) {
         let unused = {
             let mut slots = self.slots.borrow_mut(vm);
-            let resource = slots[id.index() as usize]
+            let resource = slots[id.index as usize]
                 .resource
                 .as_mut()
                 .expect("a resource with clients is live");
@@ -540,12 +447,7 @@ impl CssImageResources {
 
     /// Registers the resource with the decoded image data of its image, if it has clients and its image loaded, so
     /// that it hears of changes to the image.
-    fn register_with_image_data_if_needed(this: ResourcesRef, vm: &Vm, id: ResourceId) {
-        let Some(index) = this.live_index(id) else {
-            return;
-        };
-        let mut slots = this.slots.borrow_mut(vm);
-        let resource = slots[index].resource.as_mut().expect("the slot is live");
+    fn register_with_image_data_if_needed(this: ResourcesRef, vm: &Vm, id: ResourceId, resource: &mut Resource) {
         if resource.client_count == 0 || resource.image_data_registration.is_some() {
             return;
         }
@@ -566,66 +468,50 @@ impl CssImageResources {
         resource.image_data_registration = Some(registration);
     }
 
-    /// The resource of the url() image `image`, which a new client may take: the one there is, or a new one whose image
-    /// is fetched now. None where the value names no resource.
-    fn resource_for_image(this: ResourcesRef, vm: &Vm, image: NonNull<c_void>) -> ResourceId {
+    /// Reuse a live resource or start fetching the image if its URL resolves.
+    fn resource_for_image(this: ResourcesRef, vm: &Vm, image: NonNull<c_void>) -> Option<ResourceId> {
         // A rule shared by many boxes can name the same image over and over. Avoid parsing both
         // URLs and hashing the serialized key again, especially for large data URLs.
         let cached = this.last_image.borrow().as_ref().and_then(|(source, id)| {
             // SAFETY: The caller lends a live style value.
             unsafe { source.matches(image) }.then_some(*id)
         });
-        if let Some(id) = cached
-            && this.for_new_user(vm, id) != ResourceId::NONE
-        {
-            return id;
+        if let Some(id) = cached.and_then(|id| this.for_new_user(vm, id)) {
+            return Some(id);
         }
         // SAFETY: The resources hold their document, which is live.
         let document = unsafe { CppDocument::from_raw(this.document.as_ptr()) };
         // SAFETY: The caller lends a live style value.
-        let key = unsafe {
+        let ResolvedImage { key, source } = unsafe {
             libweb_rust::image_resource_key::image_resource_key(image, || document.url(), || document.base_url())
-        };
-        let Some(key) = key else {
-            return ResourceId::NONE;
-        };
-        let borrowed = BorrowedKey {
-            url: key.url.as_bytes(),
-            cross_origin: key.cross_origin,
-            integrity: key.integrity.as_deref(),
-            referrer_policy: key.referrer_policy,
-        };
-        if let Some(id) = this.find(borrowed).map(|id| this.for_new_user(vm, id))
-            && id != ResourceId::NONE
-        {
-            *this.last_image.borrow_mut() = key.source.map(|source| (source, id));
-            return id;
+        }?;
+        if let Some(id) = this.find(&key).and_then(|id| this.for_new_user(vm, id)) {
+            *this.last_image.borrow_mut() = source.map(|source| (source, id));
+            return Some(id);
         }
         // SAFETY: The document and the style value are live, and the URL is that many bytes.
         let request =
             unsafe { web_css_fetch_style_image(this.document.as_ptr(), image, key.url.as_ptr(), key.url.len()) };
         // SAFETY: The fetch answers a live request.
         let request = unsafe { request_from_cell(request) };
-        let id = this.add(vm, borrowed, request);
-        *this.last_image.borrow_mut() = key.source.map(|source| (source, id));
-        let on_finish = OnceSteps::new(
-            vm,
-            LoadCaptures {
-                resources: this,
-                id: id.0,
-            },
-            |vm, captures| {
-                CssImageResources::did_load(captures.resources, vm, ResourceId(captures.id));
-            },
-        );
-        add_callbacks(vm, request, Some(on_finish), None, None, true);
-        id
+        let id = this.add(vm, key, request);
+        *this.last_image.borrow_mut() = source.map(|source| (source, id));
+        let on_finish = OnceSteps::new(vm, LoadCaptures { resources: this, id }, |vm, captures| {
+            CssImageResources::did_load(captures.resources, vm, captures.id);
+        });
+        add_callbacks(vm, request, Some(on_finish), None, None, PixelUse::Drawn, true);
+        // Only a new request can have run callbacks since the check for a live resource.
+        this.for_new_user(vm, id)
     }
 
     /// Tells the clients of the resource that its image loaded, and registers the resource with its image data.
     fn did_load(this: ResourcesRef, vm: &Vm, id: ResourceId) {
         this.notify_clients(id);
-        Self::register_with_image_data_if_needed(this, vm, id);
+        if let Some(index) = this.live_index(id) {
+            let mut slots = this.slots.borrow_mut(vm);
+            let resource = slots[index].resource.as_mut().expect("the slot is live");
+            Self::register_with_image_data_if_needed(this, vm, id, resource);
+        }
     }
 }
 
@@ -643,8 +529,7 @@ pub extern "C" fn web_rust_css_image_resources_create(document: &LentCppCell<cpp
         document: CppCell::from_lent(document),
         slots: GcRefCell::new(Vec::new()),
         free_slots: RefCell::new(Vec::new()),
-        by_hash: RefCell::new(HashMap::new()),
-        hasher_builder: RandomState::new(),
+        by_key: RefCell::new(HashMap::new()),
         last_image: RefCell::new(None),
         unused: RefCell::new(Vec::new()),
         client_sets: RefCell::new(Vec::new()),
@@ -689,15 +574,13 @@ pub unsafe extern "C" fn web_rust_css_image_resources_create_client_set(
         u32::try_from(sets.len() - 1).expect("a document has fewer than 2^32 client sets")
     });
     let previous = resources.live_client_set(previous);
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = SmallVec::with_capacity(count);
     for (entry_index, &image) in images.iter().enumerate() {
-        let id = NonNull::new(image.cast_mut()).map_or(ResourceId::NONE, |image| {
-            let id = CssImageResources::resource_for_image(resources, vm, image);
-            resources.for_new_user(vm, id)
-        });
+        let id = NonNull::new(image.cast_mut())
+            .and_then(|image| CssImageResources::resource_for_image(resources, vm, image));
         let reports_to_paint_timing = entry_index < paint_timing_count;
         let reported_to_paint_timing = reports_to_paint_timing
-            && id != ResourceId::NONE
+            && id.is_some()
             && previous.is_some_and(|previous| {
                 let sets = resources.client_sets.borrow();
                 let previous = sets[previous].set.as_ref().expect("the set is live");
@@ -707,26 +590,20 @@ pub unsafe extern "C" fn web_rust_css_image_resources_create_client_set(
                     .iter()
                     .take_while(|entry| entry.reports_to_paint_timing)
                     .any(|entry| {
-                        entry.reported_to_paint_timing
-                            && entry.registration.is_some_and(|(previous_id, _)| previous_id == id)
+                        entry.reported_to_paint_timing && entry.registration.map(|(previous_id, _)| previous_id) == id
                     })
             });
-        let registration = (id != ResourceId::NONE).then(|| {
+        let (registration, data) = if let Some(id) = id {
             let client = ClientRef {
                 set: set_index,
                 entry: u32::try_from(entry_index).expect("a client set has fewer than 2^32 entries"),
             };
-            (id, CssImageResources::register_client(resources, vm, id, client))
-        });
-        image_data[entry_index] = registration
-            .and_then(|(id, _)| {
-                let slots = resources.slots.borrow();
-                slots[id.index() as usize]
-                    .resource
-                    .as_ref()
-                    .and_then(|resource| resource.request.image_data())
-            })
-            .map_or(core::ptr::null_mut(), NonNull::as_ptr);
+            let (index, data) = CssImageResources::register_client(resources, vm, id, client);
+            (Some((id, index)), data)
+        } else {
+            (None, None)
+        };
+        image_data[entry_index] = data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
         entries.push(ClientEntry {
             registration,
             reports_to_paint_timing,
@@ -797,24 +674,18 @@ pub extern "C" fn web_rust_css_image_resources_shown_image_data(
     resources: &EmbedderCell<CssImageResources>,
 ) -> *mut ShownImageData {
     let (_, resources) = lent(resources);
-    // NB: The chains of resources with the same key hash link every live resource, including those that wait to be
-    //     removed as unused, and none of the slots that resources left.
     let slots = resources.slots.borrow();
     let mut shown = std::collections::HashSet::new();
-    for &head in resources.by_hash.borrow().values() {
-        let mut index = Some(head);
-        while let Some(current) = index {
-            let resource = slots[current as usize]
-                .resource
-                .as_ref()
-                .expect("a linked resource is live");
-            // NB: Image data that a resource is registered with has a client, so its request is not pruned anyway.
-            if resource.image_data_registration.is_none()
-                && let Some(image_data) = resource.request.image_data()
-            {
-                shown.insert(image_data);
-            }
-            index = resource.next_with_same_hash;
+    for id in resources.by_key.borrow().values() {
+        let resource = slots[id.index as usize]
+            .resource
+            .as_ref()
+            .expect("a key names a live resource");
+        // NB: Image data that a resource is registered with has a client, so its request is not pruned anyway.
+        if resource.image_data_registration.is_none()
+            && let Some(image_data) = resource.request.image_data()
+        {
+            shown.insert(image_data);
         }
     }
     if shown.is_empty() {

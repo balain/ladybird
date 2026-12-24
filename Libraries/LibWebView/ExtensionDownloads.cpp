@@ -107,34 +107,22 @@ static bool file_exists(StringView path)
 #endif
 }
 
-static void respond_with(WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 request_id, ErrorOr<String> result)
-{
-    if (!page.is_open())
-        return;
-    if (result.is_error())
-        page.async_deliver_extension_api_response(document_id, {}, request_id, MUST(String::formatted("{}", result.error())), {});
-    else
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, result.release_value());
-}
-
-// Starts the download of the URL to the path, and answers the call with its ID before the file downloader tells of its
-// progress.
-static void start(WebContentPage& page, Extension const& extension, Web::HTML::CrossProcessId document_id, u64 request_id, URL::URL const& url, LexicalPath const& path, FileDownloader::MayReplaceDestination may_replace_destination, IsPrivate is_private)
+// The call gets its ID before the file downloader reports progress.
+static void start(WebContentPage& page, Extension const& extension, ExtensionAPIReply const& reply, URL::URL const& url, LexicalPath const& path, FileDownloader::MayReplaceDestination may_replace_destination, BrowsingSession& session)
 {
     // NB: Rust allowed a private download only for an extension that runs in private windows, and the session that it
     //     goes to must still be there.
     Optional<u64> private_session_id;
-    if (is_private == IsPrivate::Yes) {
-        auto session = Application::private_session_if_open();
-        if (!extension.may_run_in(IsPrivate::Yes) || !session) {
-            respond_with(page, document_id, request_id, Error::from_string_view("private browsing access not allowed"sv));
+    if (session.is_private() == IsPrivate::Yes) {
+        if (!extension.may_run_in(IsPrivate::Yes) || !session.may_start_download()) {
+            reply("private browsing access not allowed"_string, {});
             return;
         }
-        private_session_id = session->id();
+        private_session_id = session.id();
     }
     auto& file_downloader = Application::the().file_downloader();
     auto respond_error = [&](StringView error) {
-        respond_with(page, document_id, request_id, Error::from_string_view(error));
+        reply(MUST(String::from_utf8(error)), {});
     };
 
     // NB: The bytes of a blob URL are those that the Hub keeps for it, and only a blob URL of the extension is read.
@@ -162,8 +150,8 @@ static void start(WebContentPage& page, Extension const& extension, Web::HTML::C
     }
 
     auto id = bytes.has_value()
-        ? file_downloader.start_download(is_private, url, path, bytes->size(), may_replace_destination)
-        : file_downloader.download_file(is_private, url, path, may_replace_destination);
+        ? file_downloader.start_download(session, url, path, bytes->size(), may_replace_destination)
+        : file_downloader.download_file(session, url, path, may_replace_destination);
     auto download = file_downloader.download(id);
     if (!download.has_value()) {
         respond_error("The download could not be started"sv);
@@ -177,7 +165,7 @@ static void start(WebContentPage& page, Extension const& extension, Web::HTML::C
         Observer::fire(extension, "downloads.onCreated"_string, MUST(String::formatted("[{}]", *item)));
     for (auto evicted_id : evicted_ids)
         observer.extensions_of_downloads.remove(evicted_id);
-    respond_with(page, document_id, request_id, String::number(id));
+    reply({}, String::number(id));
     observer.report(*download);
 
     if (bytes.has_value() && download->status == FileDownloader::DownloadStatus::InProgress) {
@@ -186,15 +174,19 @@ static void start(WebContentPage& page, Extension const& extension, Web::HTML::C
     }
 }
 
-void handle_request(WebContentPage& page, Extension const& extension, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json)
+void handle_request(WebContentPage& page, Extension const& extension, ExtensionAPIReply reply, StringView function_name, StringView arguments_json)
 {
-    auto answer = extension.handle_downloads_request(function_name, arguments_json, file_exists);
     auto respond_error = [&](String error) {
-        page.async_deliver_extension_api_response(document_id, {}, request_id, move(error), {});
+        reply(move(error), {});
     };
+    if (!page.client().session().may_start_download()) {
+        respond_error("The browsing session has ended"_string);
+        return;
+    }
+    auto answer = extension.handle_downloads_request(function_name, arguments_json, file_exists);
     switch (answer.kind) {
     case ExtensionDownloadsAnswer::Kind::Result:
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value));
+        reply({}, move(answer.value));
         return;
     case ExtensionDownloadsAnswer::Kind::Error:
         respond_error(move(answer.value));
@@ -203,7 +195,7 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
         auto id = answer.value.to_number<u64>();
         if (id.has_value())
             Application::the().file_downloader().cancel_download(*id);
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, {});
+        reply({}, {});
         return;
     }
     case ExtensionDownloadsAnswer::Kind::Erase: {
@@ -219,7 +211,7 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
                 file_downloader.remove_inactive_download(*id);
             Observer::the().erased(*id);
         });
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value));
+        reply({}, move(answer.value));
         return;
     }
     case ExtensionDownloadsAnswer::Kind::Start:
@@ -241,30 +233,51 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
         ? filename->to_byte_string()
         : Web::sanitize_suggested_download_filename(url->has_an_opaque_path() ? ByteString {} : url->basename()).to_byte_string();
 
+    RefPtr<BrowsingSession> session = is_private == IsPrivate::Yes ? Application::private_session_if_open() : RefPtr { Application::default_session() };
+    if (!session) {
+        if (answer.save_as)
+            (void)extension.download_save_as_ended();
+        respond_error("private browsing access not allowed"_string);
+        return;
+    }
+
     // NB: With saveAs, the user picks where the file goes, as for a page's "Save As". The page, its process or the
     //     extension may be gone once the user chose.
     if (answer.save_as) {
-        Application::the().path_for_downloaded_file(file_name)->when_resolved([page = NonnullRefPtr { page }, extension = NonnullRefPtr { extension }, document_id, request_id, url = *url, is_private](LexicalPath const& path) {
-                                                                  // NB: A page of the extension can outlive its unload, as a frame in a tab.
-                                                                  if (!extension->is_loaded()) {
-                                                                      respond_with(*page, document_id, request_id, Error::from_string_view("The extension is not loaded"sv));
-                                                                      return;
-                                                                  }
-                                                                  if (!extension->download_save_as_ended()) {
-                                                                      respond_with(*page, document_id, request_id, Error::from_string_view("Too many downloads are in progress"sv));
-                                                                      return;
-                                                                  }
-                                                                  if (!page->is_open())
-                                                                      return;
-                                                                  // NB: A file at a path the user chose was there when the user chose to replace it.
-                                                                  auto may_replace_destination = FileSystem::exists(path.string()) ? FileDownloader::MayReplaceDestination::Yes : FileDownloader::MayReplaceDestination::No;
-                                                                  start(*page, *extension, document_id, request_id, url, path, may_replace_destination, is_private);
-                                                              })
-            .when_rejected([page = NonnullRefPtr { page }, extension = NonnullRefPtr { extension }, document_id, request_id](Error const&) {
-                if (extension->is_loaded())
-                    (void)extension->download_save_as_ended();
-                respond_with(*page, document_id, request_id, Error::from_string_view("Download canceled by the user"sv));
-            });
+        struct SaveAs : RefCounted<SaveAs> {
+            explicit SaveAs(ExtensionAPIReply reply)
+                : reply(move(reply))
+            {
+            }
+            ExtensionAPIReply reply;
+        };
+        auto save = adopt_ref(*new SaveAs(move(reply)));
+        auto promise = Application::the().path_for_downloaded_file(file_name);
+        promise->when_resolved([save, page = NonnullRefPtr { page }, extension = NonnullRefPtr { extension }, url = *url, weak_session = session->make_weak_ptr()](LexicalPath const& path) {
+            if (!extension->is_loaded()) {
+                save->reply("The extension is not loaded"_string, {});
+                return;
+            }
+            if (!extension->download_save_as_ended()) {
+                save->reply("Too many downloads are in progress"_string, {});
+                return;
+            }
+            if (!page->is_open())
+                return;
+            auto session = weak_session.strong_ref();
+            if (!session) {
+                save->reply("The browsing session has ended"_string, {});
+                return;
+            }
+            // A file at a path the user chose was there when the user chose to replace it.
+            auto may_replace_destination = FileSystem::exists(path.string()) ? FileDownloader::MayReplaceDestination::Yes : FileDownloader::MayReplaceDestination::No;
+            start(*page, *extension, save->reply, url, path, may_replace_destination, *session);
+        });
+        promise->when_rejected([save, extension = NonnullRefPtr { extension }](Error const&) {
+            if (extension->is_loaded())
+                (void)extension->download_save_as_ended();
+            save->reply("Download canceled by the user"_string, {});
+        });
         return;
     }
 
@@ -273,7 +286,7 @@ void handle_request(WebContentPage& page, Extension const& extension, Web::HTML:
         respond_error("The downloads directory is not available"_string);
         return;
     }
-    start(page, extension, document_id, request_id, *url, path.release_value(), FileDownloader::MayReplaceDestination::No, is_private);
+    start(page, extension, reply, *url, path.release_value(), FileDownloader::MayReplaceDestination::No, *session);
 }
 
 void private_session_did_end(u64 private_session_id)

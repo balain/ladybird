@@ -3,15 +3,17 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Size.h>
 #include <LibMediaCodecs/CodecID.h>
+#include <LibMediaCodecs/DecoderError.h>
+#include <LibMediaCodecs/VideoFrameMetadata.h>
 
 endpoint MediaServer
 {
-    request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter) =|
-    request_decoder_capabilities(u64 request_id, String codecs_parameter) =|
+    request_file_media_support(String type, String subtype, Optional<String> codecs_parameter) => async (Media::MediaSupportInfo info)
+    request_decoder_capabilities(String codecs_parameter) => async (Optional<Media::DecoderCapabilities> capabilities)
 
-    decode_audio_data(u64 request_id, Core::AnonymousBuffer data, u32 output_sample_rate) =|
-    // The coded frames that start the first video track of a whole media file, for a renderer's tests.
-    demux_video_frames(u64 request_id, Core::AnonymousBuffer media) =|
+    decode_audio_data(Core::AnonymousBuffer data, u32 output_sample_rate) => async (Optional<Media::DecoderError> error, u32 sample_rate, u32 channel_count, u64 frame_count, Core::AnonymousBuffer planar_samples)
+    // The coded frames that start the first video track of a whole media file, in order. Empty on failure.
+    demux_video_frames(Core::AnonymousBuffer media) => deferred (Media::CodecID codec_id, Vector<u64> frame_sizes, Vector<AK::Duration> frame_durations, Vector<bool> frame_keyframe_flags, Core::AnonymousBuffer frame_data)
 
     create_media_stream(u64 stream_id) =|
     destroy_media_stream(u64 stream_id) =|
@@ -26,7 +28,7 @@ endpoint MediaServer
     start_playback(u64 session_id, u64 seek_request_id) =|
     play(u64 session_id) =|
     pause(u64 session_id) =|
-    seek(u64 session_id, u64 seek_request_id, AK::Duration timestamp, Media::SeekMode mode) =|
+    seek(u64 session_id, u64 seek_request_id, AK::Duration timestamp, Media::SeekMode mode) => async (Media::SeekDecision decision)
     set_volume(u64 session_id, double volume) =|
     set_playback_rate(u64 session_id, float rate) =|
     // While reporting, the session sends playback_session_debug_info_reported at an interval.
@@ -39,28 +41,49 @@ endpoint MediaServer
     disable_video_sink(u64 session_id, u64 seek_request_id, Media::VideoSinkHandle handle) =|
     set_video_sink_ticking(u64 session_id, Media::VideoSinkHandle handle, bool ticking) =|
 
-    // A live source is one track of media that the renderer provides as it is produced. Its audio is interleaved
-    // 32-bit float PCM.
-    add_live_audio_source(u64 session_id, u64 source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
+    // A live source is one track of a playback.
     add_live_video_source(u64 session_id, u64 source_id, Utf16String label) =|
-    // Media plays at a fixed delay after it was captured. Audio's capture time is that of its first frame.
-    add_to_live_audio_source(u64 session_id, u64 source_id, MonotonicTime captured_at, ByteBuffer interleaved_samples) =|
+    // Media plays at a fixed delay after it was captured.
     add_to_live_video_source(u64 session_id, u64 source_id, Media::CodecID codec_id, bool is_keyframe, MonotonicTime captured_at, ByteBuffer data) =|
+    // Play raw video from the latest picture on.
+    play_live_picture_source(u64 session_id, u64 source_id, u64 picture_source_id) =|
     // The source's track plays out what it has been given, and then has reached its end.
     end_live_source(u64 session_id, u64 source_id) =|
-    // A disabled video source shows black instead of what it is given.
-    set_live_source_enabled(u64 session_id, u64 source_id, bool enabled, Optional<Gfx::IntSize> picture_size) =|
+    // A disabled video source shows black instead of what it is given, at the size of what it is given.
+    set_live_source_enabled(u64 session_id, u64 source_id, bool enabled) =|
     // Takes the source's track out of playback, and forgets the source.
     remove_live_source(u64 session_id, u64 seek_request_id, u64 source_id) =|
+
+    // The samples come from whichever thread of the renderer produces them, so they have a channel of their own.
+    create_live_audio_source(u64 audio_source_id, IPC::ChannelEnd<LiveAudioFeedReaderEndpoint> samples) =|
+    destroy_live_audio_source(u64 audio_source_id) =|
+    // The playback learns whether the source was available through live_source_added or live_source_failed.
+    play_live_audio_source(u64 session_id, u64 source_id, u64 audio_source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
+
+    // A picture source keeps the latest picture of a camera or canvas.
+    create_live_picture_source(u64 picture_source_id) =|
+    set_live_picture_source_feed(u64 picture_source_id, IPC::ChannelEnd<PictureFeedClientEndpoint> pictures) =|
+    destroy_live_picture_source(u64 picture_source_id) =|
+    add_black_picture_to_live_picture_source(u64 picture_source_id, Gfx::IntSize size) =|
+
+    // The packets go to whichever thread of the renderer sends them, so they have a channel of their own.
+    create_audio_encoder(u64 encoder_id, Media::CodecID codec_id, u64 audio_source_id, IPC::ChannelEnd<EncodedAudioWriterEndpoint> packets) =|
+    destroy_audio_encoder(u64 encoder_id) =|
+
+    // Each encoder takes the latest picture when it is ready for another.
+    create_video_encoder(u64 encoder_id, Media::CodecID codec_id, u64 picture_source_id) =|
+    destroy_video_encoder(u64 encoder_id) =|
+    // Encode the latest picture even if it has already been encoded.
+    request_video_encoder_keyframe(u64 encoder_id) =|
 
     create_source_buffer(u64 session_id, u64 source_buffer_id) =|
     destroy_source_buffer(u64 session_id, u64 source_buffer_id) =|
     remove_source_buffer_media_source(u64 session_id, u64 seek_request_id, u64 source_buffer_id) =|
     set_source_buffer_content_type(u64 session_id, u64 source_buffer_id, String subtype) =|
     add_to_source_buffer_input(u64 session_id, u64 source_buffer_id, ByteBuffer data) =|
-    run_source_buffer_append(u64 session_id, u64 source_buffer_id, u64 append_generation) =|
+    run_source_buffer_append(u64 session_id, u64 source_buffer_id) => async (bool succeeded, Media::MediaSourceExtensions::PublishedState state)
     reset_source_buffer_parser(u64 session_id, u64 source_buffer_id) =|
-    remove_source_buffer_coded_frames(u64 session_id, u64 source_buffer_id, AK::Duration start, AK::Duration end) =|
+    remove_source_buffer_coded_frames(u64 session_id, u64 source_buffer_id, AK::Duration start, AK::Duration end) => async (Media::MediaSourceExtensions::PublishedState state)
     run_source_buffer_coded_frame_eviction(u64 session_id, u64 source_buffer_id, u64 new_data_size) =|
     run_source_buffer_coded_frame_eviction_synchronously(u64 session_id, u64 source_buffer_id, u64 new_data_size) => (Optional<Media::MediaSourceExtensions::PublishedState> state)
     set_source_buffer_mode(u64 session_id, u64 source_buffer_id, Media::MediaSourceExtensions::AppendMode mode) =|

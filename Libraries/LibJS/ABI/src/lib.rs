@@ -10,6 +10,9 @@
 #![no_std]
 
 pub mod direct_getter;
+pub mod helper_call;
+pub mod host_member;
+pub mod locations;
 
 /// The NaN-boxed encoding of a JS::Value, from LibGC/NanBoxedValue.h and LibJS/Runtime/Value.h.
 pub mod value {
@@ -48,6 +51,22 @@ pub mod value {
     pub const NULL_VALUE: u64 = NULL_TAG << TAG_SHIFT;
     pub const FALSE_VALUE: u64 = SHIFTED_BOOLEAN_TAG;
     pub const TRUE_VALUE: u64 = SHIFTED_BOOLEAN_TAG | 1;
+}
+
+/// Number values whose meaning the runtime's builtins and the JIT's inline versions of them share.
+pub mod number {
+    /// 2^53 - 1, `Number.MAX_SAFE_INTEGER`: the largest magnitude that `Number.isSafeInteger` accepts.
+    pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+}
+/// What `Atomics` tells about the target, for the JIT's inline versions of its builtins.
+/// What `Atomics` tells about the target, which its builtins and the JIT's inline versions of them share.
+pub mod atomics {
+    /// The sizes in bytes for which `Atomics.isLockFree` returns true, as a mask with bit `n` set for size `n`, for
+    /// compiled code. The builtin decides them from the same targets.
+    pub const LOCK_FREE_SIZES: u32 = ((cfg!(target_has_atomic = "8") as u32) << 1)
+        | ((cfg!(target_has_atomic = "16") as u32) << 2)
+        | (1 << 4)
+        | ((cfg!(target_has_atomic = "64") as u32) << 8);
 }
 
 /// The reserved registers at the start of every frame.
@@ -93,6 +112,27 @@ define_builtins! {
     MathSin,
     MathCos,
     MathTan,
+    MathAcos,
+    MathAcosh,
+    MathAsin,
+    MathAsinh,
+    MathAtan,
+    MathAtanh,
+    MathAtan2,
+    MathCbrt,
+    MathCosh,
+    MathExpm1,
+    MathLog1p,
+    MathLog10,
+    MathLog2,
+    MathSinh,
+    MathTanh,
+    MathTrunc,
+    MathSign,
+    MathClz32,
+    MathFround,
+    MathF16round,
+    MathHypot,
     RegExpPrototypeExec,
     RegExpPrototypeReplace,
     RegExpPrototypeSplit,
@@ -101,10 +141,47 @@ define_builtins! {
     MapIteratorPrototypeNext,
     SetIteratorPrototypeNext,
     StringIteratorPrototypeNext,
+    NumberPrototypeToString,
     StringFromCharCode,
+    StringFromCodePoint,
     StringPrototypeCharCodeAt,
     StringPrototypeCharAt,
     StringPrototypeCodePointAt,
+    StringPrototypeAt,
+    DataViewPrototypeGetBigInt64,
+    DataViewPrototypeGetBigUint64,
+    DataViewPrototypeGetFloat16,
+    DataViewPrototypeGetFloat32,
+    DataViewPrototypeGetFloat64,
+    DataViewPrototypeGetInt8,
+    DataViewPrototypeGetInt16,
+    DataViewPrototypeGetInt32,
+    DataViewPrototypeGetUint8,
+    DataViewPrototypeGetUint16,
+    DataViewPrototypeGetUint32,
+    DataViewPrototypeSetBigInt64,
+    DataViewPrototypeSetBigUint64,
+    DataViewPrototypeSetFloat16,
+    DataViewPrototypeSetFloat32,
+    DataViewPrototypeSetFloat64,
+    DataViewPrototypeSetInt8,
+    DataViewPrototypeSetInt16,
+    DataViewPrototypeSetInt32,
+    DataViewPrototypeSetUint8,
+    DataViewPrototypeSetUint16,
+    DataViewPrototypeSetUint32,
+    ArrayPrototypeAt,
+    AtomicsAdd,
+    AtomicsAnd,
+    AtomicsCompareExchange,
+    AtomicsExchange,
+    AtomicsIsLockFree,
+    AtomicsLoad,
+    AtomicsOr,
+    AtomicsPause,
+    AtomicsStore,
+    AtomicsSub,
+    AtomicsXor,
 }
 
 /// How a property is being set.

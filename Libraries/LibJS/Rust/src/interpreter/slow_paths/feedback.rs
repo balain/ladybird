@@ -11,7 +11,7 @@
 
 use crate::bytecode::executable::Executable;
 use crate::bytecode::feedback::{
-    ExecutableFeedback, are_closures_of_one_function, call_feedback_flags, keyed_feedback_bits,
+    ExecutableFeedback, KeyedSite, are_closures_of_one_function, call_feedback_flags, keyed_feedback_bits,
 };
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
@@ -22,13 +22,18 @@ use crate::jit::code::CompileState;
 use crate::layout::cell::CellHeader;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
-use crate::layout::feedback::{CallFeedbackForwarding, KeyedFeedback};
-use crate::layout::object::IndexedStorageKind;
+use crate::layout::feedback::CallFeedbackForwarding;
+use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
+use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::byte_length::ByteLength;
+use crate::runtime::map_iterator::MapIterator;
+use crate::runtime::set_iterator::SetIterator;
+use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::typed_array::TypedArrayBase;
 
 /// Calls `record` with the feedback of the running executable, if the interpreter collects it.
+#[inline(always)]
 fn record_for_running_executable(vm: &Vm, record: impl FnOnce(&ExecutableFeedback)) {
     if !vm.jit.collects_feedback() {
         return;
@@ -50,6 +55,7 @@ pub fn record_value(vm: &Vm, slot: u16, value: Value) {
 }
 
 /// Stores `value` in the value bucket of the site of property lookup cache `cache` of the running executable.
+#[inline]
 pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
@@ -57,24 +63,24 @@ pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
 }
 
 /// Stores `value` in the value bucket of the call site with call feedback slot `slot` of the running executable.
+#[inline]
 pub fn record_call_value(vm: &Vm, slot: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
-        feedback.call()[usize::from(slot)]
-            .value_bucket
-            .set((value.0 >> 48) as u16);
+        feedback.call_site(slot).value_bucket.set((value.0 >> 48) as u16);
     });
 }
 
 /// Records a callee of the call site with call feedback slot `slot`, and `flags`.
 pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
     record_for_running_executable(vm, |feedback| {
-        let call = &feedback.call()[usize::from(slot)];
-        if callee.is_cell() {
+        let call = feedback.call_site(slot);
+        // NB: Calls of other values throw, and the interpreter relies on the target being an object.
+        if callee.is_object() {
             let target = callee.as_cell();
             if call.target() != Some(target) {
                 match call.target() {
                     None => {
-                        call.target.set(Some(target));
+                        call.set_target(callee.as_object());
                     }
                     Some(first) => {
                         flags |= call_feedback_flags::POLYMORPHIC;
@@ -83,7 +89,7 @@ pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
                         }
                     }
                 }
-                if !callee.is_object() || !callee.as_object().is_ecmascript_function_object() {
+                if !callee.as_object().is_ecmascript_function_object() {
                     flags |= call_feedback_flags::SAW_NATIVE;
                 }
             }
@@ -93,17 +99,51 @@ pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
 }
 
 /// ORs `bits` into keyed feedback slot `slot`.
+#[inline]
 pub fn record_keyed_bits(vm: &Vm, slot: u16, bits: u32) {
     record_for_running_executable(vm, |feedback| {
-        let keyed = &feedback.keyed()[usize::from(slot)];
+        let keyed = feedback.keyed_site(slot);
+        keyed.bits.set(keyed.bits.get() | bits);
+    });
+}
+
+/// Records what GetIterator got for `iterable` for the IteratorStep and IteratorNextUnpack instructions that step it, in
+/// their keyed feedback slot `slot`: the kind of `iterator`, or fast array mode where it is None, and whether it was
+/// the iterable itself.
+#[inline(always)]
+pub fn record_iterator_kind(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
+    // OPTIMIZATION: Array destructuring gets an iterator for each array. Without feedback, it only tests that.
+    if vm.jit.collects_feedback() {
+        record_iterator_kind_of(vm, slot, iterable, iterator);
+    }
+}
+
+#[inline(never)]
+fn record_iterator_kind_of(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
+    record_for_running_executable(vm, |feedback| {
+        let kind = match iterator {
+            None => keyed_feedback_bits::FAST_ARRAY_MODE,
+            Some(iterator) if iterator.downcast::<ArrayIterator>().is_some() => keyed_feedback_bits::ARRAY_ITERATOR,
+            Some(iterator) if iterator.downcast::<MapIterator>().is_some() => keyed_feedback_bits::MAP_ITERATOR,
+            Some(iterator) if iterator.downcast::<SetIterator>().is_some() => keyed_feedback_bits::SET_ITERATOR,
+            Some(iterator) if iterator.downcast::<StringIterator>().is_some() => keyed_feedback_bits::STRING_ITERATOR,
+            Some(_) => keyed_feedback_bits::OTHER_ITERATOR,
+        };
+        let itself = match iterator {
+            Some(iterator) if Value::from_object(iterator) == iterable => keyed_feedback_bits::ITERATED_ITERATOR,
+            _ => 0,
+        };
+        let bits = kind | itself;
+        let keyed = feedback.keyed_site(slot);
         keyed.bits.set(keyed.bits.get() | bits);
     });
 }
 
 /// Records the key and element kinds of a keyed access of `property` on `base`.
+#[inline]
 pub fn record_keyed(vm: &Vm, slot: u16, base: Value, property: Value) {
     record_for_running_executable(vm, |feedback| {
-        record_keyed_access(vm, &feedback.keyed()[usize::from(slot)], base, property);
+        record_keyed_access(vm, feedback.keyed_site(slot), base, property);
     });
 }
 
@@ -111,17 +151,35 @@ pub fn record_keyed(vm: &Vm, slot: u16, base: Value, property: Value) {
 pub fn record_get_by_value(vm: &Vm, instruction: &op::GetByValue, values: &op::GetByValueValues) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(instruction.cache), values.dst.0);
-        let keyed = &feedback.keyed()[usize::from(instruction.keyed_feedback)];
+        let keyed = feedback.keyed_site(instruction.keyed_feedback);
         record_keyed_access(vm, keyed, values.base, values.property);
     });
 }
 
-fn record_keyed_access(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) {
+/// Records the result of a GetByValue whose access record_keyed() recorded, like record_cache_value(). A site whose
+/// keyed feedback saw host objects with an indexed getter and that read `undefined` at an int32 index, which their items
+/// never are, read past their end, which reads the prototype chain like a read past the end of an array.
+#[inline]
+pub fn record_get_by_value_result(vm: &Vm, instruction: &op::GetByValue, property: Value, value: Value) {
+    record_for_running_executable(vm, |feedback| {
+        feedback.record_cache_value(u32::from(instruction.cache), value.0);
+        if !value.is_undefined() || !property.is_int32() || property.as_i32() < 0 {
+            return;
+        }
+        let keyed = feedback.keyed_site(instruction.keyed_feedback);
+        let bits = keyed.bits.get();
+        if bits & keyed_feedback_bits::DIRECT_INDEXED_GETTER != 0 {
+            keyed.bits.set(bits | keyed_feedback_bits::OUT_OF_BOUNDS);
+        }
+    });
+}
+
+fn record_keyed_access(vm: &Vm, keyed: KeyedSite<'_>, base: Value, property: Value) {
     keyed.bits.set(keyed.bits.get() | keyed_bits(vm, keyed, base, property));
 }
 
 /// The keyed feedback bits of an access of `property` on `base`, noting a string or symbol key as the last key.
-fn keyed_bits(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) -> u32 {
+fn keyed_bits(vm: &Vm, keyed: KeyedSite<'_>, base: Value, property: Value) -> u32 {
     if property.is_int32() {
         let Ok(index) = u32::try_from(property.as_i32()) else {
             return keyed_feedback_bits::OTHER_KEY | keyed_feedback_bits::OTHER_ELEMENTS;
@@ -170,7 +228,7 @@ fn keyed_bits(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) -> u
             if keyed.last_key().is_some() {
                 bits |= keyed_feedback_bits::MULTIPLE_KEYS;
             }
-            keyed.last_key.set(Some(key));
+            keyed.set_last_key(key);
         }
     } else {
         bits |= keyed_feedback_bits::OTHER_KEY;
@@ -204,7 +262,7 @@ pub fn record_forwarded_call(
         return;
     }
     let call = instruction_at::<op::Call>(&executable, pc);
-    let call_feedback = &feedback.call()[usize::from(call.call_feedback)];
+    let call_feedback = feedback.call_site(call.call_feedback);
     if call_feedback.target() != Some(callee) {
         return;
     }

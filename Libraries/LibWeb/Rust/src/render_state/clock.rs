@@ -66,7 +66,9 @@ mod render_clock;
 mod selection;
 pub(crate) use hover::PendingPointer;
 pub(crate) use lane::LaneDelivery;
-pub(super) use lane::{LaneSlot, note_host_write, retire_slot, seal_plan, take_lane_report, take_lanes_in};
+pub(super) use lane::{
+    LaneSlot, note_host_write, retire_lanes, retire_slot, seal_plan, take_lane_report, take_lanes_in,
+};
 
 /// What the ticks of a lane sample, sealed at the end of the lane's frame's rendering update.
 pub(crate) struct ClockPlan {
@@ -790,10 +792,11 @@ impl ClockTicks {
         self.pointer_state().waits()
     }
 
-    /// Where the compositor said the pointer went last, and whether that move waits for a tick to hover it, as one.
-    pub(super) fn newest_pointer_and_waits(&self) -> (Option<PendingPointer>, bool) {
-        let pointer = self.pointer_state();
-        (pointer.last(), pointer.waits())
+    /// Takes the pending move, so neither a later tick nor an update replays it. The last position stays, for content
+    /// that moves under the pointer.
+    pub(super) fn take_pointer_for_host(&self) -> (Option<PendingPointer>, bool) {
+        let mut pointer = self.pointer_state();
+        (pointer.last(), pointer.take().is_some())
     }
 
     /// Notes that the host handled the mouse event with the input event id `input_event_id`: no tick hovers an older
@@ -2036,6 +2039,12 @@ pub extern "C" fn document_host_take_in_what_clock_lanes_did(host: &DocumentHost
     host.take_in_what_clock_lanes_did(outer_input_event)
 }
 
+/// Lets go of the frames `host`'s document presented and published, as it is destroyed.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_release_frames_of_destroyed_document(host: &DocumentHost) {
+    host.release_frames_of_destroyed_document();
+}
+
 /// Whether the lanes of `host`'s document may hover or run transitions beside the tasks: the last plan the host sealed for
 /// them was one.
 #[unsafe(no_mangle)]
@@ -2089,23 +2098,6 @@ pub extern "C" fn document_host_take_hover_events_owed(
     }
     *has_target = owed.target.is_some();
     *target = owed.target.flatten().map_or(0, StyleNodeID::raw);
-    true
-}
-
-/// Answers whether a tick of the lanes of `host`'s document took the pointer move of the mouse event with the input event
-/// id `input_event_id`, as the rendering update handling it took the lanes in, and writes the style node id of the
-/// element the lane hovered there to `target`, or 0 for none: that is the element the screen shows the hover on, which
-/// the host's events hover in place of the one its own layout has under the pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_lane_hover_target_for(
-    host: &DocumentHost,
-    input_event_id: u64,
-    target: &mut u32,
-) -> bool {
-    let Some(hovered) = host.lane_hover_target_for(input_event_id) else {
-        return false;
-    };
-    *target = hovered.map_or(0, StyleNodeID::raw);
     true
 }
 
@@ -2163,9 +2155,8 @@ pub(crate) fn presented_color_for_testing(host: &DocumentHost, element: StyleNod
 /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move `host`'s
 /// document knows of, and notes the id of one that is not, which the host handles: an older event moves neither the
 /// hover nor the pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_mouse_event_is_outdated(host: &DocumentHost, input_event_id: u64) -> bool {
-    let outdated = host.mouse_event_is_outdated(input_event_id);
+pub(crate) fn mouse_event_is_outdated(host: &DocumentHost, input_event_id: u64, is_wheel_event: bool) -> bool {
+    let outdated = host.mouse_event_is_outdated(input_event_id, is_wheel_event);
     if outdated && hover::logs_hover() {
         ak::warnln!(
             "{} hover lane: mouse event {input_event_id} is older than the newest pointer move",
@@ -2173,6 +2164,16 @@ pub extern "C" fn document_host_mouse_event_is_outdated(host: &DocumentHost, inp
         );
     }
     outdated
+}
+
+/// See [`mouse_event_is_outdated`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_mouse_event_is_outdated(
+    host: &DocumentHost,
+    input_event_id: u64,
+    is_wheel_event: bool,
+) -> bool {
+    mouse_event_is_outdated(host, input_event_id, is_wheel_event)
 }
 
 /// The properties compositor animations drove on the box of `element` in the last frame a tick of a lane of `host`'s
@@ -2217,4 +2218,24 @@ pub(crate) fn presented_scroll_offset_for_testing(host: &DocumentHost, element: 
 pub(crate) fn presented_border_box_for_testing(host: &DocumentHost, element: StyleNodeID) -> Option<CssPixelRect> {
     super::wait_for_render_side();
     host.clock_ticks().presented_border_box(element)
+}
+
+#[test]
+fn a_leave_the_host_took_before_a_tick_is_not_owed_again() {
+    let host = super::TestHost::new();
+    let host = host.host();
+    host.clock_ticks().pointer_state().moved(
+        PendingPointer {
+            position: None,
+            buttons: 0,
+            scrolled_since_frame: false,
+            input_event_id: 1,
+        },
+        true,
+    );
+
+    host.take_clock_lanes_in(1, 1);
+    assert!(host.take_hover_events_owed().unwrap().pointer.is_none());
+    host.take_clock_lanes_in(2, 1);
+    assert!(host.take_hover_events_owed().is_none());
 }

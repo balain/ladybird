@@ -1,6 +1,5 @@
 set(SOURCES
     ContentSecurityPolicy/Directives/DirectiveOperations.cpp
-    ContentSecurityPolicy/Directives/FetchIntegration.cpp
     ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/FetchIntegration.cpp
     ContentSecurityPolicy/HTMLIntegration.cpp
@@ -36,6 +35,7 @@ set(SOURCES
     Fetch/Infrastructure/PortBlocking.cpp
     Fetch/Infrastructure/PreflightCache.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
+    HTML/PotentialCORSRequest.cpp
     Loader/ContentBlocker.cpp
     Loader/GeneratedPagesLoader.cpp
     Loader/LoaderConfig.cpp
@@ -81,3 +81,5 @@ endif()
 
 get_target_property(_libfetch_rust_lib libfetch_rust IMPORTED_LOCATION)
 set_property(SOURCE ContentSecurityPolicy/Directives/DirectiveOperations.cpp Fetch/Fetching/Fetching.cpp Loader/ContentBlocker.cpp SRI/IntegrityPolicy.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libfetch_rust_lib})
+
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libfetch_rust LINKS_AK)

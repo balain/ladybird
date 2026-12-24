@@ -32,7 +32,7 @@ use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::function_prototype::STACK_ARGUMENT_CAPACITY;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, KnownOwnProperty,
-    MayInterfereWithIndexedPropertyAccess, ObjectMethods, PropertyLookupPhase, StackFrameInfo,
+    MayInterfereWithIndexedPropertyAccess, ObjectMethods, PropertyLookupPhase, SetResult, StackFrameInfo,
 };
 use crate::runtime::property_descriptor::{PropertyDescriptor, from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
@@ -120,17 +120,17 @@ const _: () = assert!(size_of::<ProxyObject>() == 48);
 /// its target is callable and has_constructor() asks the target.
 pub static PROXY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_prototype_of: Some(ProxyObject::internal_get_prototype_of),
-    internal_set_prototype_of: ProxyObject::internal_set_prototype_of,
-    internal_is_extensible: ProxyObject::internal_is_extensible,
-    internal_prevent_extensions: ProxyObject::internal_prevent_extensions,
-    internal_get_own_property: ProxyObject::internal_get_own_property,
-    internal_define_own_property: ProxyObject::internal_define_own_property,
-    internal_has_property: ProxyObject::internal_has_property,
-    internal_get: ProxyObject::internal_get,
+    internal_set_prototype_of: Some(ProxyObject::internal_set_prototype_of),
+    internal_is_extensible: Some(ProxyObject::internal_is_extensible),
+    internal_prevent_extensions: Some(ProxyObject::internal_prevent_extensions),
+    internal_get_own_property: Some(ProxyObject::internal_get_own_property),
+    internal_define_own_property: Some(ProxyObject::internal_define_own_property),
+    internal_has_property: Some(ProxyObject::internal_has_property),
+    internal_get: Some(ProxyObject::internal_get),
     is_cacheable_for_property_absence: false,
-    internal_set: ProxyObject::internal_set,
-    internal_delete: ProxyObject::internal_delete,
-    internal_own_property_keys: ProxyObject::internal_own_property_keys,
+    internal_set: Some(ProxyObject::internal_set),
+    internal_delete: Some(ProxyObject::internal_delete),
+    internal_own_property_keys: Some(ProxyObject::internal_own_property_keys),
     internal_call: Some(ProxyObject::internal_call),
     internal_construct: Some(ProxyObject::internal_construct),
     has_constructor: |object| as_proxy_object(object).has_constructor(),
@@ -881,7 +881,7 @@ impl ProxyObject {
         receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let _recursion_depth_updater = limit_proxy_recursion_depth(vm)?;
         let proxy = as_proxy_object(object);
 
@@ -941,12 +941,12 @@ impl ProxyObject {
 
         // 8. If booleanTrapResult is false, return false.
         if !trap_result {
-            return Ok(false);
+            return Ok(SetResult::RefusedByProxyTrap);
         }
 
         // OPTIMIZATION: Steps 9 and 10 have no effect for a target whose property may have any value.
         if may_have_any_value(target, property_key) {
-            return Ok(true);
+            return Ok(SetResult::Succeeded);
         }
 
         // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -973,7 +973,7 @@ impl ProxyObject {
         }
 
         // 11. Return true.
-        Ok(true)
+        Ok(SetResult::Succeeded)
     }
 
     // 10.5.10 [[Delete]] ( P ), https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-delete-p

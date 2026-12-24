@@ -14,11 +14,11 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    RoundingMode, big_floor, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
+    RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::BigInt;
-use crate::runtime::big_int_algorithms;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{HOURS_PER_DAY, MINUTES_PER_HOUR, MS_PER_DAY, NS_PER_DAY, SECONDS_PER_MINUTE};
@@ -40,12 +40,15 @@ use crate::runtime::temporal::abstract_operations::{
 };
 use crate::runtime::temporal::calendar::ISO8601_CALENDAR;
 use crate::runtime::temporal::instant::{
-    Instant, NANOSECONDS_PER_MILLISECOND, add_duration_to_instant, create_temporal_instant,
-    difference_temporal_instant, round_temporal_instant, temporal_instant_to_string, to_temporal_instant,
+    Instant, add_duration_to_instant, create_temporal_instant, difference_temporal_instant, epoch_milliseconds,
+    round_temporal_instant, temporal_instant_to_string, to_temporal_instant,
 };
 use crate::runtime::temporal::time_zone::to_temporal_time_zone_identifier;
 use crate::runtime::temporal::zoned_date_time::create_temporal_zoned_date_time;
 use crate::utf16::Utf16View;
+
+pub(crate) static EPOCH_MILLISECONDS_GETTER: RawNativeFunctionPointer =
+    raw_native!(InstantPrototype::epoch_milliseconds_getter);
 
 // 8.3 Properties of the Temporal.Instant Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-instant-prototype-object
 #[repr(C)]
@@ -95,7 +98,7 @@ impl InstantPrototype {
             vm,
             realm,
             &names.epochMilliseconds,
-            raw_native!(InstantPrototype::epoch_milliseconds_getter),
+            EPOCH_MILLISECONDS_GETTER,
             None,
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -143,10 +146,8 @@ impl InstantPrototype {
         let nanoseconds = instant.epoch_nanoseconds();
 
         // 4. Let ms be floor(ℝ(ns) / 10**6).
-        let milliseconds = big_floor(nanoseconds.big_integer(), &NANOSECONDS_PER_MILLISECOND);
-
         // 5. Return 𝔽(ms).
-        Ok(Value::from_f64(big_int_algorithms::to_double(&milliseconds)))
+        Ok(epoch_milliseconds(nanoseconds.big_integer()))
     }
 
     // 8.3.4 get Temporal.Instant.prototype.epochNanoseconds, https://tc39.es/proposal-temporal/#sec-get-temporal.instant.prototype.epochnanoseconds

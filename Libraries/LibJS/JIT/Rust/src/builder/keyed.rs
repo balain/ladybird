@@ -234,10 +234,14 @@ impl<'a> GraphBuilder<'a, '_> {
         let named = bits & (STRING_KEY | SYMBOL_KEY) != 0;
         // NB: Holes and indices past the end read undefined where the
         //     prototype chain is the realm's default one, without indexed
-        //     properties. Sites that saw any are built to read them.
+        //     properties, and so do indices past the end of host objects
+        //     whose prototype's prototype is the realm's %Object.prototype%.
+        //     Sites that saw any are built to read them.
         let reads_missing_elements = bits & OUT_OF_BOUNDS != 0;
         if reads_missing_elements && !kinds.is_empty() {
             self.embed(self.runtime.array_prototype);
+        }
+        if reads_missing_elements && (!kinds.is_empty() || host_objects) {
             self.embed(self.runtime.object_prototype);
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
@@ -316,7 +320,10 @@ impl<'a> GraphBuilder<'a, '_> {
                     self.block = host;
                     string_path = Some(other);
                 }
-                let element = self.emit(Op::ProbeDirectIndexedGetter, &[object, index], Some(Repr::Tagged));
+                let probe = Op::ProbeDirectIndexedGetter {
+                    reads_past_end: reads_missing_elements,
+                };
+                let element = self.emit(probe, &[object, index], Some(Repr::Tagged));
                 let element = self.branch_if_empty(&mut slow_paths, element);
                 self.end_hot_path(&mut slow_paths, &[element]);
             }
@@ -325,7 +332,7 @@ impl<'a> GraphBuilder<'a, '_> {
                     self.block = block;
                 }
                 // NB: The feedback counts the characters of strings as other keys.
-                let code_unit = self.string_code_unit(&mut slow_paths, object, index);
+                let code_unit = self.string_code_unit(&mut slow_paths, object, index, false);
                 let character = self.ascii_character_string(&mut slow_paths, code_unit);
                 self.end_hot_path(&mut slow_paths, &[character]);
             }
@@ -333,12 +340,19 @@ impl<'a> GraphBuilder<'a, '_> {
         if let Some((block, key)) = paths.named {
             self.block = block;
             let executable = self.function.index;
+            let calls = Some((dst, base));
+            let getters = self.native_getters_of_cache(cache, calls);
             let value = self.emit(
-                Op::ProbeKeyedCache { executable, cache },
+                Op::ProbeKeyedCache {
+                    executable,
+                    cache,
+                    native_getters: getters.listed,
+                },
                 &[object, key],
                 Some(Repr::Tagged),
             );
             let value = self.branch_if_empty(&mut slow_paths, value);
+            self.call_native_getters(&mut slow_paths, object, value, calls, &getters);
             self.end_hot_path(&mut slow_paths, &[value]);
         }
         let result = self.join_hot_paths(slow_paths);
@@ -521,9 +535,10 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// Builds `object.hasOwnProperty(key)` and `hasOwnProperty.call(object,
     /// key)` calls of `Object.prototype.hasOwnProperty` as a probe of
-    /// whether the object has the property as its own, which exits where
-    /// the probe cannot tell. Returns `None`, having built nothing, if the
-    /// `Call` is not such a call.
+    /// whether the object has the property as its own. Where the probe
+    /// cannot tell, the code exits, and once it did, takes the call's slow
+    /// path there. Returns `None`, having built nothing, if the `Call` is
+    /// not such a call.
     pub(super) fn try_build_has_own_property(
         &mut self,
         instruction: &Instruction,
@@ -540,7 +555,6 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         };
         if !self.may_speculate(ExitKind::BadCallTarget)
-            || !self.may_speculate(ExitKind::SlowPath)
             || arguments
                 .iter()
                 .chain([&this_value])
@@ -570,11 +584,57 @@ impl<'a> GraphBuilder<'a, '_> {
             }
             _ => return Ok(None),
         };
-        // NB: The call's slow path is a call, which cold blocks cannot make,
-        //     so the code exits where the probe cannot tell.
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
         let has = self.probe_has_property(true, object, key)?;
-        let has = self.exit_if_empty(has, ExitKind::SlowPath);
-        self.write(dst, has)?;
+        let has = self.branch_if_empty(&mut slow_paths, has);
+        let result = self.join_slow_paths(slow_paths, Some(has));
+        self.write(dst, result.expect("calls have a value"))?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `Object.hasOwn(object, key)` and `Reflect.has(object, key)`
+    /// calls, if the site saw only that builtin, as a probe of whether the
+    /// object has the property (as its own, for `Object.hasOwn`). Where the
+    /// probe cannot tell, like for values that are no objects, keys that
+    /// are no strings, symbols or array indices and objects whose lookups
+    /// run code, the code exits, and once it did, takes the call's slow
+    /// path there.
+    /// Returns `None`, having built nothing, if the `Call` is no such call.
+    pub(super) fn try_build_has_property_call(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            arguments: &[object, key, ..],
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some((target, intrinsic @ (Intrinsic::ObjectHasOwn | Intrinsic::ReflectHas))) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        // NB: The probe runs no code, and neither builtin depends on its realm for objects and keys it can tell.
+        if !self.may_speculate(ExitKind::BadCallTarget)
+            || self.holds_virtual_arguments(object)
+            || self.holds_virtual_arguments(key)
+        {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
+        let has = self.probe_has_property(intrinsic == Intrinsic::ObjectHasOwn, object, key)?;
+        let has = self.branch_if_empty(&mut slow_paths, has);
+        let result = self.join_slow_paths(slow_paths, Some(has));
+        self.write(dst, result.expect("calls have a value"))?;
         Ok(Some(Flow::Continue))
     }
 

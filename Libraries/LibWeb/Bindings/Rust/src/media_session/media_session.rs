@@ -9,10 +9,12 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
+use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, create_dictionary_object, implementation_of,
     set_dictionary_member,
@@ -20,6 +22,7 @@ use crate::bindings::interface::{
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::html::navigator::Navigator;
 use crate::media_session::media_metadata::MediaMetadata;
 
 unsafe extern "C" {
@@ -114,7 +117,7 @@ struct ActionHandler {
 // https://w3c.github.io/mediasession/#mediasession
 #[derive(Trace)]
 pub(crate) struct MediaSession {
-    window: CppCell,
+    window: CppWindow,
     metadata: GcRefCell<Option<Ref<MediaMetadata>>>,
     #[gc(untraced)]
     playback_state: Cell<MediaSessionPlaybackState>,
@@ -127,6 +130,16 @@ pub(crate) struct MediaSession {
 impl Wrappable for MediaSession {}
 
 impl MediaSession {
+    pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            window,
+            metadata: GcRefCell::new(None),
+            playback_state: Cell::new(MediaSessionPlaybackState::None),
+            action_handlers: GcRefCell::new(Vec::new()),
+            position_state: Cell::new(None),
+        })
+    }
+
     pub(crate) fn state_changed(&self) {
         // SAFETY: The cell keeps the Window alive.
         unsafe { web_media_session_state_changed(self.window.as_ptr()) };
@@ -262,23 +275,11 @@ impl MediaSession {
     }
 }
 
-/// A new MediaSession of the Window.
-///
-/// # Safety
-///
-/// `window` must be a live Window.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_media_session_create(window: *mut c_void) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live Window.
-    let window = unsafe { CppCell::from_raw(window) };
-    cell_into_abi(allocate(vm, |_| MediaSession {
-        window,
-        metadata: GcRefCell::new(None),
-        playback_state: Cell::new(MediaSessionPlaybackState::None),
-        action_handlers: GcRefCell::new(Vec::new()),
-        position_state: Cell::new(None),
-    }))
+pub extern "C" fn web_rust_media_session_of_window(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
+    let vm = window.vm();
+    let navigator = Navigator::of_window(vm, &CppWindow::from_lent(window));
+    cell_into_abi(navigator.associated_media_session(vm))
 }
 
 /// The metadata of the MediaSession that `session` is, or null.
@@ -294,6 +295,12 @@ pub extern "C" fn web_rust_media_session_metadata(session: &InterfaceCell) -> *m
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_session_playback_state(session: &InterfaceCell) -> MediaSessionPlaybackState {
     session.implementation::<MediaSession>().playback_state.get()
+}
+
+/// The string of the action, which the caller owns.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_media_session_action_to_string(action: MediaSessionAction) -> usize {
+    Utf16String::from_utf8(action.as_str()).into_raw()
 }
 
 /// Whether the MediaSession that `session` is has a position state, which goes to the out-parameters if so.

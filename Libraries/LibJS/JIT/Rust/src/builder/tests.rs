@@ -770,6 +770,74 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
 }
 
 #[test]
+fn instanceof_depends_on_the_prototype_chain_of_the_target() {
+    use crate::snapshot::{CellId, GlobalValueSnapshot, OrdinaryHasInstanceSnapshot};
+    let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
+    // Another instruction runs code before the `a0 instanceof target`.
+    let program = assemble(|_| {
+        vec![
+            Instruction::ToString { dst: r(7), value: a(0) },
+            Instruction::GetInitializedBinding {
+                value_feedback: 0,
+                dst: r(5),
+                cache: coordinate,
+            },
+            Instruction::InstanceOf {
+                dst: r(6),
+                lhs: a(0),
+                rhs: r(5),
+            },
+            Instruction::Return { value: r(6) },
+        ]
+    });
+    let function = CellId::from_address(0x1234);
+    let validity = CellId::from_address(0x8000);
+    let graph_for = |prototype_chain_validity: Option<CellId>| {
+        let mut snapshot = snapshot_for(&program, test_layout());
+        snapshot.executables[0].captured_bindings = snapshot.add(&[(
+            coordinate,
+            GlobalValueSnapshot {
+                bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
+                cell: Some(function),
+                intrinsic: None,
+                inline_executable: None,
+                typed_array: None,
+                has_instance: Some(OrdinaryHasInstanceSnapshot {
+                    shape: CellId::from_address(0x100),
+                    dictionary_generation: None,
+                    prototype_chain_validity,
+                    prototype_offset: 1,
+                }),
+            },
+        )]);
+        let graph = optimized_graph(&snapshot);
+        let text = dump(&graph, &test_layout());
+        assert!(text.contains("HasInPrototypeChain"), "{text}");
+        (
+            graph.dependencies.to_vec(),
+            graph.embedded_cells.contains(&validity),
+            text,
+        )
+    };
+
+    // A target that inherits from %Function.prototype% directly.
+    let (dependencies, embeds_validity, text) = graph_for(None);
+    assert!(dependencies.is_empty(), "{text}");
+    assert!(!embeds_validity, "{text}");
+    assert!(!text.contains("AssumeValid"), "{text}");
+
+    // A target with objects in between, like a derived class.
+    let (dependencies, embeds_validity, text) = graph_for(Some(validity));
+    assert_eq!(
+        dependencies,
+        [crate::code::Dependency::WatchpointSetValid(validity)],
+        "{text}"
+    );
+    assert!(embeds_validity, "{text}");
+    assert!(text.contains("AssumeValid"), "{text}");
+}
+
+#[test]
 fn loose_equality_with_null_tests_htmldda_objects_inline() {
     // `return a0 == null`.
     let program = assemble(|_| {
@@ -1241,6 +1309,7 @@ pub(crate) mod property_access {
                         receiver_wrapper: None,
                     })
                 }),
+                host_member: None,
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
             entry.holds_accessor = true;
@@ -1248,7 +1317,6 @@ pub(crate) mod property_access {
                 function: target.function,
                 intrinsic: None,
                 inline_executable: None,
-                cached_value_offset: None,
                 native: Some(target),
             });
             entry
@@ -1298,50 +1366,23 @@ pub(crate) mod property_access {
             assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
             assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
-
-        // A cached value takes precedence over the field read.
-        let mut snapshot = snapshot_for(&program, test_layout());
-        let cached = |shape: u64| {
-            let mut entry = entry(shape, true);
-            entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
-            entry.prototype = Some(CellId::from_address(0x7000));
-            entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-            if let Some(accessor) = entry.accessor_function.as_mut() {
-                accessor.cached_value_offset = Some(2);
-            }
-            entry
-        };
-        let cache = cache(vec![cached(0x100), cached(0x200)]);
-        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
-        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
-        let text = dump(&optimized_graph(&snapshot), &test_layout());
-        assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
     #[test]
-    fn cached_getters_check_identity_and_load_from_the_receiver() {
-        use crate::snapshot::AccessorFunctionSnapshot;
+    fn values_on_receivers_check_the_prototype_chain_and_load_from_the_receiver() {
+        // An entry of the prototype chain without a prototype: the value an
+        // accessor of the chain keeps on the object.
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
-        entry.prototype = Some(CellId::from_address(0x7000));
+        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 2);
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-        entry.holds_accessor = true;
-        entry.accessor_function = Some(AccessorFunctionSnapshot {
-            function: CellId::from_address(0x9000),
-            intrinsic: None,
-            inline_executable: None,
-            cached_value_offset: Some(2),
-            native: None,
-        });
-        let text = dump_with_caches(&program, vec![cache(vec![entry])], Vec::new());
-        assert!(text.contains("CheckShape [0x100]"), "{text}");
-        assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
-        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
-        assert!(text.contains("LoadNamed +2"), "{text}");
-        assert!(!text.contains("CallSlowPath"), "{text}");
-        for kind in [ExitKind::BadShape, ExitKind::UnexpectedValue] {
-            let text = dump_with_caches(&program, vec![cache(vec![entry])], vec![(0, kind)]);
-            assert!(!text.contains("LoadNamed +2"), "{text}");
+        let mut other = own(PropertyCacheEntryType::GetOwnProperty, 0x200, 1);
+        other.property_holds_data = true;
+        for entries in [vec![entry], vec![entry, other]] {
+            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
+            assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
+            assert!(text.contains("LoadNamed +2"), "{text}");
+            assert!(!text.contains("CallSlowPath"), "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
     }
 
@@ -2014,7 +2055,6 @@ pub(crate) mod inlining {
             .enumerate()
             .map(|(index, getter)| PropertyCacheEntrySnapshot {
                 accessor_function: Some(AccessorFunctionSnapshot {
-                    cached_value_offset: None,
                     function: CellId::from_address(*getter),
                     intrinsic: None,
                     inline_executable: Some(1),
@@ -2076,7 +2116,6 @@ pub(crate) mod inlining {
             let entries = (0..if closures { 2 } else { 1 })
                 .map(|index| PropertyCacheEntrySnapshot {
                     accessor_function: Some(AccessorFunctionSnapshot {
-                        cached_value_offset: None,
                         function: CellId::from_address(CALLEE_FUNCTION + index * 0x100),
                         intrinsic: None,
                         inline_executable: Some(1),
@@ -2606,7 +2645,7 @@ pub(crate) mod inlining {
     }
 
     #[test]
-    fn calls_forwarded_through_call_and_bound_functions_are_inlined() {
+    fn calls_forwarded_through_call_apply_and_bound_functions_are_inlined() {
         use crate::builder::tests::property_access::add_caches;
         use crate::builder::tests::property_access::cache;
         use crate::builder::tests::property_access::get_by_id;
@@ -2627,6 +2666,7 @@ pub(crate) mod inlining {
             bound_arguments_start: 0,
             bound_argument_count: 1,
             native_call: None,
+            direct_call: None,
         };
 
         // a0.call(c0, c1), with `call` found on a prototype.
@@ -2662,6 +2702,32 @@ pub(crate) mod inlining {
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CheckClosure"), "{text}");
         assert!(!text.contains("CheckValue 0xfff9000000005000"), "{text}");
+        assert!(text.contains("Return (#10)"), "{text}");
+
+        // a0.apply(c0, [c1]) forwards the initialized element directly.
+        let caller = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                get_by_id(r(6), a(0), 0),
+                Instruction::NewArray {
+                    dst: r(7),
+                    element_count: 1,
+                    elements: crate::test_zone().alloc_slice_copy(&[c(1)]),
+                },
+                call(r(5), r(6), a(0), vec![c(0), r(7)]),
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let mut snapshot = snapshot_with_callee(&caller, &identity, function(true, false));
+        snapshot.runtime.array_allocation.slow_path = 1;
+        entry.prototype_property_intrinsic = Some(Intrinsic::FunctionPrototypeApply);
+        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry])]);
+        let calls = snapshot.executables[0].feedback.call;
+        snapshot[calls][0].target = entry.prototype_property;
+        snapshot[calls][0].inline_executable = None;
+        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Apply));
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(text.contains("CheckValue 0xfff9000000005000"), "{text}");
         assert!(text.contains("Return (#10)"), "{text}");
 
         // A bound function in a0 called with c1, bound to 7.
@@ -2744,7 +2810,7 @@ pub(crate) mod inlining {
         let text = dump(&graph, &test_layout());
         // NB: The callee, the `this` value (the sloppy callee reads it) and
         //     the argument are inputs.
-        let expected = format!("CallDirect @{} (v6, #0, #10) [fs", caller().offsets[1]);
+        let expected = format!("CallDirect @{} of target 0 (v6, #0, #10) [fs", caller().offsets[1]);
         assert!(text.contains(&expected), "{text}");
         // NB: The call's value is its result.
         assert!(!text.contains("LoadSlot r5"), "{text}");
@@ -2768,7 +2834,7 @@ pub(crate) mod inlining {
         many[calls][0].direct_call = Some(target);
         let text = dump(&optimized_graph(&many), &test_layout());
         let expected = format!(
-            "CallDirect @{} storing operands (v6, #0, #10, #10, #10, #10, #10, #10) [fs",
+            "CallDirect @{} storing operands of target 0 (v6, #0, #10, #10, #10, #10, #10, #10) [fs",
             many_arguments.offsets[1]
         );
         assert!(text.contains(&expected), "{text}");
@@ -3131,6 +3197,7 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             typed_array: Some(TypedArraySnapshot {
                 element: TypedArrayElement::Uint16,
                 fixed_length: Some(8),
+                storage: None,
             }),
         },
     )]);
@@ -3140,6 +3207,23 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
     assert!(!text.contains("LoadTypedArrayLength"), "{text}");
     assert!(!text.contains("CheckElements"), "{text}");
     assert!(!text.contains("CheckBounds"), "{text}");
+
+    // Code that knows where the data is depends on it staying there instead.
+    let captured_bindings = snapshot.executables[0].captured_bindings;
+    snapshot[captured_bindings][0].1.typed_array.as_mut().unwrap().storage = Some((object, 0x4000));
+    let graph = optimized_graph(&snapshot);
+    assert!(
+        graph.dependencies.iter().any(|dependency| *dependency
+            == crate::code::Dependency::TypedArrayStorage {
+                array: object,
+                offset: 0x4000
+            }),
+        "the code depends on the storage"
+    );
+    let text = dump(&graph, &test_layout());
+    assert!(text.contains("TypedArrayDataAddress (#pointer:0x4000)"), "{text}");
+    assert!(!text.contains("CheckTypedArrayStorage"), "{text}");
+    assert!(!text.contains("LoadTypedArrayDataOffset"), "{text}");
 
     let captured_bindings = snapshot.executables[0].captured_bindings;
     snapshot[captured_bindings][0]
